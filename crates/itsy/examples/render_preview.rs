@@ -2,7 +2,7 @@
 //! for generating `assets/itsy-preview.gif`.
 //!
 //! Run:
-//!   cargo run --example render_preview -- /tmp/itsy-preview-frames
+//!   cargo run --example render_preview -- /tmp/itsy-preview
 
 use std::env;
 use std::fs;
@@ -21,25 +21,25 @@ fn color_to_hex(c: Color, default_hex: &str) -> String {
     match c {
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
         Color::Reset => default_hex.to_string(),
-        Color::Black => "#15161e".into(),
-        Color::Red => "#f7768e".into(),
-        Color::Green => "#9ece6a".into(),
-        Color::Yellow => "#e0af68".into(),
+        Color::Black => "#111318".into(),
+        Color::Red => "#e06c75".into(),
+        Color::Green => "#8cc265".into(),
+        Color::Yellow => "#d9a962".into(),
         Color::Blue => "#7aa2f7".into(),
         Color::Magenta => "#bb9af7".into(),
         Color::Cyan => "#7dcfff".into(),
         Color::Gray => "#a9b1d6".into(),
-        Color::DarkGray => "#565f89".into(),
-        Color::White => "#c0caf5".into(),
-        Color::Indexed(0) => "#1f2335".into(),
-        Color::Indexed(1) => "#f7768e".into(),
-        Color::Indexed(2) => "#9ece6a".into(),
-        Color::Indexed(3) => "#e0af68".into(),
+        Color::DarkGray => "#565d70".into(),
+        Color::White => "#e2e6f0".into(),
+        Color::Indexed(0) => "#171a22".into(),
+        Color::Indexed(1) => "#e06c75".into(),
+        Color::Indexed(2) => "#8cc265".into(),
+        Color::Indexed(3) => "#d9a962".into(),
         Color::Indexed(4) => "#7aa2f7".into(),
         Color::Indexed(5) => "#bb9af7".into(),
         Color::Indexed(6) => "#7dcfff".into(),
-        Color::Indexed(7) => "#c0caf5".into(),
-        Color::Indexed(8) => "#565f89".into(),
+        Color::Indexed(7) => "#e2e6f0".into(),
+        Color::Indexed(8) => "#565d70".into(),
         _ => default_hex.to_string(),
     }
 }
@@ -58,15 +58,23 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> String {
+fn buffer_to_svg(
+    buf: &Buffer,
+    bg_hex: &str,
+    fg_hex: &str,
+    chrome_bg: &str,
+    border_hex: &str,
+    muted_hex: &str,
+    title: &str,
+) -> String {
     let cols = buf.area.width as usize;
     let rows = buf.area.height as usize;
 
     let cell_w = 8.1f64;
     let cell_h = 18.0f64;
     let pad_x = 18.0f64;
-    let pad_top = 42.0f64;
-    let pad_bottom = 18.0f64;
+    let pad_top = 40.0f64;
+    let pad_bottom = 16.0f64;
 
     let inner_w = cols as f64 * cell_w;
     let inner_h = rows as f64 * cell_h;
@@ -83,11 +91,12 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
   </defs>
   <g clip-path="url(#win)">
     <rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="{bg_hex}"/>
-    <rect x="0" y="0" width="{svg_w}" height="32" fill="#13141c"/>
-    <circle cx="20" cy="16" r="5.5" fill="#f7768e"/>
-    <circle cx="38" cy="16" r="5.5" fill="#e0af68"/>
-    <circle cx="56" cy="16" r="5.5" fill="#9ece6a"/>
-    <text x="{}" y="20" text-anchor="middle" fill="#737aa2" font-family="'JetBrains Mono','DejaVu Sans Mono',monospace" font-size="12">{}</text>
+    <rect x="0" y="0" width="{svg_w}" height="32" fill="{chrome_bg}"/>
+    <line x1="0" y1="32" x2="{svg_w}" y2="32" stroke="{border_hex}" stroke-width="1"/>
+    <circle cx="20" cy="16" r="5" fill="#e06c75" fill-opacity="0.85"/>
+    <circle cx="38" cy="16" r="5" fill="#d9a962" fill-opacity="0.85"/>
+    <circle cx="56" cy="16" r="5" fill="#8cc265" fill-opacity="0.85"/>
+    <text x="{}" y="20" text-anchor="middle" fill="{muted_hex}" font-family="'JetBrains Mono','DejaVu Sans Mono',monospace" font-size="11.5">{}</text>
 "##,
         svg_w / 2,
         xml_escape(title),
@@ -117,14 +126,14 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
         }
     }
 
-    // 2. Crisp SVG vector strokes for box-drawing & progress-bar cells
+    // 2. Crisp vector strokes for box-drawing characters
     let is_vector_sym = |sym: &str| {
         matches!(
             sym,
             "─" | "│" | "╭" | "╮" | "╰" | "╯" | "┌" | "┐" | "└" | "┘" | "█" | "░" | "▒" | "▓" | "┃"
         )
     };
-    s.push_str("    <g stroke-linecap=\"square\" stroke-width=\"1.2\" fill=\"none\">\n");
+    s.push_str("    <g stroke-linecap=\"square\" stroke-width=\"1.1\" fill=\"none\">\n");
     for y in 0..rows {
         let y0 = pad_top + y as f64 * cell_h;
         let ym = y0 + cell_h * 0.5;
@@ -149,7 +158,7 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
 "##
                 )),
                 "┃" => s.push_str(&format!(
-                    r##"      <line x1="{xm:.2}" y1="{y0:.2}" x2="{xm:.2}" y2="{y1:.2}" stroke="{fg}" stroke-width="2.2"/>
+                    r##"      <line x1="{xm:.2}" y1="{y0:.2}" x2="{xm:.2}" y2="{y1:.2}" stroke="{fg}" stroke-width="2"/>
 "##
                 )),
                 "╭" => s.push_str(&format!(
@@ -192,7 +201,7 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
                     cell_h - 6.0
                 )),
                 "░" | "▒" | "▓" => s.push_str(&format!(
-                    r##"      <rect x="{x0:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{fg}" fill-opacity="0.25" stroke="none"/>
+                    r##"      <rect x="{x0:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{fg}" fill-opacity="0.22" stroke="none"/>
 "##,
                     y0 + 3.0,
                     cell_w + 0.3,
@@ -256,7 +265,7 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
     }
     s.push_str("    </g>\n  </g>\n");
     s.push_str(&format!(
-        r##"  <rect x="0.5" y="0.5" width="{}" height="{}" rx="12" ry="12" fill="none" stroke="#3b4261" stroke-width="1"/>
+        r##"  <rect x="0.5" y="0.5" width="{}" height="{}" rx="12" ry="12" fill="none" stroke="{border_hex}" stroke-width="1"/>
 </svg>
 "##,
         svg_w - 1,
@@ -274,9 +283,20 @@ fn render_svg(fs: &Fullscreen, width: u16, height: u16, title: &str) -> String {
     })
     .expect("draw frame");
     let p = fs.state.lock().omp_theme;
-    let bg_hex = color_to_hex(p.bg, "#1a1b26");
-    let fg_hex = color_to_hex(p.text, "#c0caf5");
-    buffer_to_svg(term.backend().buffer(), &bg_hex, &fg_hex, title)
+    let bg_hex = color_to_hex(p.bg, "#111318");
+    let fg_hex = color_to_hex(p.text, "#e2e6f0");
+    let chrome_bg = color_to_hex(p.surface_bg, "#171a22");
+    let border_hex = color_to_hex(p.border, "#2a2f3d");
+    let muted_hex = color_to_hex(p.muted, "#8890a4");
+    buffer_to_svg(
+        term.backend().buffer(),
+        &bg_hex,
+        &fg_hex,
+        &chrome_bg,
+        &border_hex,
+        &muted_hex,
+        title,
+    )
 }
 
 fn base_values(theme: &str) -> ConfigValues {
@@ -299,40 +319,39 @@ fn base_values(theme: &str) -> ConfigValues {
 fn main() {
     let out_dir = PathBuf::from(env::args().nth(1).unwrap_or_else(|| "/tmp/itsy-preview".into()));
     fs::create_dir_all(&out_dir).expect("create output dir");
-    let (w, h) = (112, 32);
+    let (w, h) = (108, 30);
 
-    // Frame 1: Active coding session (Markdown + thinking pill + tools + rounded diff)
+    // Frame 1: Clean active coding session
     let fs_chat = Fullscreen::with_theme_name("tokyo-night");
     fs_chat.set_provider("ollama");
     fs_chat.set_model("mimo-v2.6:latest");
     fs_chat.set_context_window(32_768);
-    fs_chat.set_token_count(8_420, 1_180);
+    fs_chat.set_token_count(7_840, 620);
     fs_chat.set_git_branch(Some("main".into()));
     fs_chat.state.lock().cwd = PathBuf::from("/home/dev/projects/itsy");
-    fs_chat.record_turn();
-    fs_chat.record_tool_call();
-    fs_chat.record_tool_call();
-    fs_chat.record_tool_call();
 
     fs_chat.add_chat(ChatRole::User, "Retry transient 5xx responses in model_client.rs and run the unit tests");
     fs_chat.add_thinking("Checking chat_completion retry loop in crates/itsy/src/model_client.rs");
     fs_chat.add_tool("read_file", "ok", "crates/itsy/src/model_client.rs (4ms)");
-    fs_chat.add_tool("patch", "ok", "edited crates/itsy/src/model_client.rs:214 (11ms)");
+    fs_chat.add_tool("patch", "ok", "crates/itsy/src/model_client.rs:214 (11ms)");
     fs_chat.add_diff(
         "crates/itsy/src/model_client.rs",
         "let retryable = status == StatusCode::TOO_MANY_REQUESTS;",
         "let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();",
         214,
     );
-    fs_chat.add_tool("bash", "ok", "$ cargo test model_client (1.8s · 18 passed)");
+    fs_chat.add_tool("bash", "ok", "cargo test model_client (1.8s · 18 passed)");
     fs_chat.add_chat(
         ChatRole::Assistant,
-        "## Transient 5xx retries enabled\n\n- Updated `chat_completion` to retry on both `429` and `5xx` with exponential backoff.\n- Verified with `cargo test model_client` (**18/18 passed**).\n```rust\nif status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {\n    sleep_backoff(attempt).await;\n}\n```",
+        "Updated `chat_completion` to retry both `429` and `5xx` responses with backoff, and verified all 18 tests in `model_client` pass.\n\n```rust\nif status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {\n    sleep_backoff(attempt).await;\n}\n```",
     );
-    let svg1 = render_svg(&fs_chat, w, h, "itsy · ollama · mimo-v2.6:latest (32k)");
-    fs::write(out_dir.join("01-chat.svg"), svg1).unwrap();
+    fs::write(
+        out_dir.join("01-chat.svg"),
+        render_svg(&fs_chat, w, h, "itsy · ~/projects/itsy"),
+    )
+    .unwrap();
 
-    // Frame 2: Inline `/` slash-command palette in the input box
+    // Frame 2: Clean inline `/` slash palette
     {
         let mut st = fs_chat.state.lock();
         st.input = "/co".into();
@@ -340,31 +359,20 @@ fn main() {
         st.palette_open = true;
         st.palette_selection = 0;
     }
-    let svg2 = render_svg(&fs_chat, w, h, "itsy · inline / command palette");
-    fs::write(out_dir.join("02-palette.svg"), svg2).unwrap();
+    fs::write(
+        out_dir.join("02-palette.svg"),
+        render_svg(&fs_chat, w, h, "itsy · ~/projects/itsy"),
+    )
+    .unwrap();
 
-    // Frame 3: Interactive Config Panel (`Ctrl+,`) with provider presets + 32k context
-    {
-        let mut st = fs_chat.state.lock();
-        st.input.clear();
-        st.input_cursor = 0;
-        st.palette_open = false;
-    }
-    fs_chat.open_config_panel(
-        base_values("tokyo-night"),
-        vec!["mimo-v2.6:latest".into(), "qwen3-coder:30b".into()],
-    );
-    let svg3 = render_svg(&fs_chat, w, h, "itsy · settings panel (Ctrl+,)");
-    fs::write(out_dir.join("03-config.svg"), svg3).unwrap();
-
-    // Frame 4: First-run Quick Setup popup with auto-detected local Ollama (gruvbox-dark theme)
-    let fs_setup = Fullscreen::with_theme_name("gruvbox-dark");
+    // Frame 3: First-run Quick Setup popup with auto-detected local Ollama
+    let fs_setup = Fullscreen::with_theme_name("tokyo-night");
     fs_setup.set_provider("ollama");
     fs_setup.set_model("mimo-v2.6:latest");
     fs_setup.set_context_window(32_768);
     fs_setup.set_git_branch(Some("main".into()));
     fs_setup.state.lock().cwd = PathBuf::from("/home/dev/projects/itsy");
-    fs_setup.open_setup_panel(base_values("gruvbox-dark"), Vec::new());
+    fs_setup.open_setup_panel(base_values("tokyo-night"), Vec::new());
     fs_setup.apply_detected_servers_to_panel(&[DetectedServer {
         preset_id: "ollama",
         label: "Ollama",
@@ -372,8 +380,11 @@ fn main() {
         models: vec!["mimo-v2.6:latest".into(), "qwen3:8b".into()],
         active_context_window: Some(32_768),
     }]);
-    let svg4 = render_svg(&fs_setup, w, h, "itsy · quick setup · gruvbox-dark");
-    fs::write(out_dir.join("04-setup.svg"), svg4).unwrap();
+    fs::write(
+        out_dir.join("03-setup.svg"),
+        render_svg(&fs_setup, w, h, "itsy · ~/projects/itsy"),
+    )
+    .unwrap();
 
-    println!("Wrote 4 SVG preview frames to {}", out_dir.display());
+    println!("Wrote 3 SVG preview frames to {}", out_dir.display());
 }
