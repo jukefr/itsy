@@ -1977,7 +1977,7 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
 /// Spawns the blocking `fullscreen::run_loop_with_events` on a dedicated thread
 /// and handles prompts, slash commands, interactive Config Panel saves, live
 /// model discovery, and background GitHub Release update checks asynchronously.
-async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
+async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Result<()> {
     use itsy::fullscreen::{Fullscreen, UiEvent};
     use itsy::fullscreen_widgets::config_panel::ConfigValues;
     use tokio::sync::mpsc;
@@ -2014,6 +2014,19 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
     }
 
     session.mutable.lock().fullscreen = Some(fs.clone());
+
+    // First-launch / `--init` setup runs directly as a TUI popup overlay with
+    // automatic background discovery of local Ollama/LM Studio/llama.cpp/vLLM servers.
+    if open_setup {
+        let cfg = session.shared.read().config.clone();
+        let vals = ConfigValues::from_config(&cfg);
+        fs.open_setup_panel(vals, Vec::new());
+        let fs_detect = fs.clone();
+        tokio::spawn(async move {
+            let servers = itsy::providers_detect::detect_local_servers().await;
+            fs_detect.apply_detected_servers_to_panel(&servers);
+        });
+    }
 
     // Non-blocking background update check on startup.
     if itsy::settings::get().check_updates {
@@ -2195,7 +2208,7 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
 
 /// Build [`Config`] and [`Flags`] from CLI args, then merge everything into
 /// global [`Settings`]. Exits the process on errors (missing model, bad --set).
-fn build_config_and_settings(cli: &Cli) -> (Config, Flags) {
+fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Flags) {
     let mut endpoint_override = cli.endpoint.clone();
     // Allow `--provider ollama|lmstudio|llamacpp|vllm|...` (or `--endpoint ollama`)
     // to resolve to the preset's default endpoint automatically.
@@ -2242,10 +2255,10 @@ fn build_config_and_settings(cli: &Cli) -> (Config, Flags) {
         config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(e));
     }
 
-    if config.model.name.is_empty() {
+    if config.model.name.is_empty() && !allow_empty_model {
         eprintln!("\n  ✗ No model configured.");
         eprintln!("  Edit {}", itsy::paths::config_file().display());
-        eprintln!("  Run `itsy --init` to re-run the setup wizard.\n");
+        eprintln!("  Run `itsy --init` to configure a provider and model.\n");
         std::process::exit(1);
     }
 
@@ -2440,17 +2453,24 @@ async fn main() -> Result<()> {
         install_timestamped_stdout();
     }
 
-    // First-launch / explicit `--init`: run the interactive wizard before
-    // anything else. The wizard writes ~/.config/itsy/config.toml so the
-    // rest of `main` can boot normally on subsequent runs.
-    if cli.init || (itsy::init_wizard::is_first_launch() && !non_interactive) {
+    let wants_fullscreen = !cli.classic
+        && !non_interactive
+        && cli.positional.iter().all(|s| s.trim().is_empty())
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+
+    let first_launch = itsy::init_wizard::is_first_launch();
+    let needs_tui_setup = (cli.init || first_launch) && wants_fullscreen;
+
+    // Classic text wizard is only used when `--classic` is explicitly requested.
+    // By default, first-launch and `--init` open straight inside the fullscreen
+    // TUI as an interactive Quick Setup popup with live local-server detection.
+    if (cli.init || first_launch) && !non_interactive && !wants_fullscreen {
         match itsy::init_wizard::run() {
             Ok(_) => {
                 if cli.init {
                     return Ok(());
                 }
-                // First-launch path: fall through into normal startup so the
-                // user lands in the REPL right away.
                 println!();
             }
             Err(e) => {
@@ -2460,7 +2480,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (mut config, flags) = build_config_and_settings(&cli);
+    let (mut config, flags) = build_config_and_settings(&cli, wants_fullscreen);
 
     if cli.print_system_prompt {
         println!("{}", build_system_prompt(&config, "", "", "", None));
@@ -2544,8 +2564,9 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let open_setup = needs_tui_setup || session.shared.read().config.model.name.is_empty();
     let res = if use_fullscreen {
-        run_fullscreen_repl(session.clone()).await
+        run_fullscreen_repl(session.clone(), open_setup).await
     } else {
         run_repl(&session).await
     };

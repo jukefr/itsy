@@ -134,6 +134,7 @@ pub struct ConfigPanelState {
     pub editing: bool,
     pub edit_buf: String,
     pub dirty: bool,
+    pub first_run: bool,
     pub notice: Option<String>,
 }
 
@@ -147,8 +148,64 @@ impl ConfigPanelState {
             editing: false,
             edit_buf: String::new(),
             dirty: false,
+            first_run: false,
             notice: None,
         }
+    }
+
+    /// Open the panel in first-run Setup mode (shown automatically on top of
+    /// the TUI when no config exists yet or when launched with `--init`).
+    pub fn open_setup(values: ConfigValues, available_models: Vec<String>) -> Self {
+        Self {
+            original: values.clone(),
+            values,
+            available_models,
+            selected: 0,
+            editing: false,
+            edit_buf: String::new(),
+            dirty: true,
+            first_run: true,
+            notice: Some("Scanning for local Ollama / LM Studio / llama.cpp / vLLM servers…".into()),
+        }
+    }
+
+    /// Populate fields from auto-detected local servers during first-run setup
+    /// (skipped if the user has already started typing/editing).
+    pub fn apply_detected_servers(&mut self, servers: &[providers_detect::DetectedServer]) {
+        if !self.first_run || self.editing {
+            return;
+        }
+        let Some(best) = servers
+            .iter()
+            .find(|s| !s.models.is_empty())
+            .or_else(|| servers.first())
+        else {
+            self.notice = Some(
+                "No local servers running — choose a provider preset with ←→, then press s to save."
+                    .into(),
+            );
+            return;
+        };
+        self.values.provider = best.preset_id.to_string();
+        self.values.base_url = best.base_url.clone();
+        if let Some(first_model) = best.models.first() {
+            self.values.model = first_model.clone();
+        }
+        if let Some(ctx) = best.active_context_window {
+            self.values.context_window = ctx;
+        } else if let Some(preset) = providers_detect::preset_by_id(best.preset_id) {
+            if let Some(ctx) = preset.default_context_window {
+                self.values.context_window = ctx;
+            }
+        }
+        self.available_models = best.models.clone();
+        let ctx_k = self.values.context_window / 1024;
+        self.notice = Some(format!(
+            "✓ Detected {} ({} model(s), {}k ctx) — press s to save & start",
+            best.label,
+            best.models.len(),
+            ctx_k
+        ));
     }
 
     pub fn current_field(&self) -> ConfigField {
@@ -423,6 +480,16 @@ pub fn render_config_panel(
     };
 
     lines.push(Line::from(""));
+    if panel.first_run {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                "Pick your local server or cloud provider, then press s to save & start.",
+                Style::default().fg(theme.text),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
     lines.push(section("PROVIDER & MODEL"));
     push_row(&mut lines, panel, 0, "Provider preset", format_provider(&panel.values.provider), theme);
     push_row(&mut lines, panel, 1, "Endpoint URL", crate::config::redact_url_credentials(&panel.values.base_url), theme);
@@ -479,7 +546,9 @@ pub fn render_config_panel(
         Style::default().fg(theme.muted),
     )));
 
-    let title = if panel.dirty {
+    let title = if panel.first_run {
+        " ◆ Welcome to itsy · Quick Setup "
+    } else if panel.dirty {
         " ◆ Settings · unsaved "
     } else {
         " ◆ Settings "

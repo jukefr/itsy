@@ -400,6 +400,20 @@ impl Fullscreen {
         st.config_panel = Some(ConfigPanelState::open(values, models));
     }
 
+    pub fn open_setup_panel(&self, values: ConfigValues, models: Vec<String>) {
+        let mut st = self.state.lock();
+        st.palette_open = false;
+        st.update_modal_open = false;
+        st.config_panel = Some(ConfigPanelState::open_setup(values, models));
+    }
+
+    pub fn apply_detected_servers_to_panel(&self, servers: &[crate::providers_detect::DetectedServer]) {
+        let mut st = self.state.lock();
+        if let Some(panel) = st.config_panel.as_mut() {
+            panel.apply_detected_servers(servers);
+        }
+    }
+
     pub fn set_config_models(&self, models: Vec<String>) {
         let mut st = self.state.lock();
         if let Some(panel) = st.config_panel.as_mut() {

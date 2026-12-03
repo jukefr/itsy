@@ -67,9 +67,9 @@ PYTHONPATH="$PWD/.agents/skills/terminal-bench-2.1" \
 uv run --with harbor harbor run \
     --dataset NovitaAI/tb21-code-debug \
     --env podman \
-    --agent-import-path itsy_agent:ItsyAgent \
+    --agent itsy_agent:ItsyAgent \
     --model mimo-v2.6:latest \
-    --include-task-name fix-git \
+    --include-task-name terminal-bench/fix-git \
     --n-attempts 1 \
     --n-concurrent 1 \
     --job-name smoke-fix-git \

@@ -25,11 +25,11 @@ JOB_NAME="${1:-tb21-fast-$(date +%Y%m%d-%H%M%S)}"
 #   Medium-Hard: cobol-modernization
 #   Hard:        kv-store-grpc
 TASKS=(
-    fix-git
-    git-leak-recovery
-    pypi-server
-    cobol-modernization
-    kv-store-grpc
+    terminal-bench/fix-git
+    terminal-bench/git-leak-recovery
+    terminal-bench/pypi-server
+    terminal-bench/cobol-modernization
+    terminal-bench/kv-store-grpc
 )
 
 if [ ! -x "$BINARY" ]; then
@@ -62,7 +62,7 @@ PYTHONPATH="$SKILL_DIR" \
 uv run --with harbor harbor run \
     --dataset NovitaAI/tb21-code-debug \
     --env "$ENV_TYPE" \
-    --agent-import-path itsy_agent:ItsyAgent \
+    --agent itsy_agent:ItsyAgent \
     --model "$MODEL" \
     "${TASK_FLAGS[@]}" \
     --n-attempts "$ATTEMPTS" \
