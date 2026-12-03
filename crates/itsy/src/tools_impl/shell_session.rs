@@ -4,8 +4,10 @@
 //! calls: cwd, exported env, shell variables, sourced scripts all persist.
 //!
 //! Architecture:
-//!   * Spawn `bash --norc --noprofile -i` (or `cmd.exe /Q /K` on Windows) with
-//!     piped stdin/stdout/stderr.
+//!   * Spawn `bash --norc --noprofile` (non-interactive persistent shell; or
+//!     `cmd.exe /Q /K` on Windows) with piped stdin/stdout/stderr. Avoids `-i`
+//!     so GNU Readline never echoes wrapped commands or sentinel `printf` lines
+//!     into command output.
 //!   * A background tokio task drains stdout + stderr into a shared buffer.
 //!   * Each `run()` call writes the user command followed by a printf that
 //!     emits `__ITSY_END_<hex>_<exit>_` to mark end-of-output. The dispatcher
@@ -114,7 +116,9 @@ impl ShellSession {
         let (cmd, args): (&str, Vec<&str>) = if cfg!(windows) {
             ("cmd.exe", vec!["/Q", "/K", "echo off & prompt $G"])
         } else {
-            ("bash", vec!["--norc", "--noprofile", "-i"])
+            // Non-interactive persistent bash: cwd, env, and functions persist
+            // across commands without readline echo or prompt/sentinel noise.
+            ("bash", vec!["--norc", "--noprofile"])
         };
 
         let mut child = match Command::new(cmd)

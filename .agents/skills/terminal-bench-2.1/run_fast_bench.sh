@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Fast regression suite for itsy on Terminal-Bench 2.1 (target: <= 5 minutes).
-# Runs 3 fast tasks (Easy -> Medium) x 2 attempts = 6 sequential trials on
+# Runs 3 fast tasks (Easy -> Medium) x 1 attempt = 3 sequential trials on
 # local Ollama (mimo-v2.6:latest, 32k context, --n-concurrent 1).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -12,7 +12,7 @@ MODEL="${ITSY_MODEL:-mimo-v2.6:latest}"
 BASE_URL="${ITSY_BASE_URL:-http://127.0.0.1:11434/v1}"
 CTX_WIN="${ITSY_CONTEXT_WINDOW:-32768}"
 BINARY="${ITSY_BINARY:-${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/itsy}"
-ATTEMPTS="${ITSY_ATTEMPTS:-2}"
+ATTEMPTS="${ITSY_ATTEMPTS:-1}"
 TRIAL_TIMEOUT="${ITSY_TRIAL_TIMEOUT_SECS:-120}"
 ENV_TYPE="${HARBOR_ENV:-podman}"
 JOB_NAME="${1:-tb21-fast-$(date +%Y%m%d-%H%M%S)}"

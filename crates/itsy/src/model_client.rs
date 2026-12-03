@@ -142,9 +142,12 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         {
             Ok(r) => r,
             Err(e) => {
-                if net_retries < 1 && (e.is_timeout() || e.is_connect() || e.is_request()) {
+                if net_retries < MAX_TRANSIENT_RETRIES
+                    && (e.is_timeout() || e.is_connect() || e.is_request())
+                {
                     net_retries += 1;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let backoff_ms = if net_retries == 1 { 500 } else { 1500 };
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
                 eprintln!("  \x1b[31m✗ {e}\x1b[0m");

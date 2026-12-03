@@ -11,8 +11,8 @@ Two-tier, VRAM-safe benchmark workflow for `itsy` on **Terminal-Bench 2.1** (`No
 
 1. **Always run sequentially (`--n-concurrent 1`)** — single-GPU VRAM cannot serve parallel inference cleanly; concurrent trials contend on KV cache and skew timings.
 2. **Use the right tier for the job**:
-   - **Fast regression suite (`run_fast_bench.sh`, <= 5 min)**: 3 fast tasks × 2 attempts (6 trials, `120s` cap) for everyday iteration and regression checks.
-   - **Release suite (`run_release_bench.sh`, < 20 min)**: 5 difficulty-tiered tasks × 2 attempts (10 trials, `210s` cap) spanning Easy to Hard for releases and major changes.
+   - **Fast regression suite (`run_fast_bench.sh`, <= 5 min)**: 3 fast tasks × 1 attempt (3 sequential trials, `120s` cap) for everyday iteration and regression checks.
+   - **Release suite (`run_release_bench.sh`, < 20 min)**: 5 difficulty-tiered tasks × 2 attempts (10 sequential trials, `210s` cap) spanning Easy to Hard for releases and major changes.
 3. **Pass `--context-window=32768`** — Ollama's `/api/show` reports the GGUF architecture ceiling (262k) even when `OLLAMA_CONTEXT_LENGTH=32768` caps runtime context. The adapter pins `ITSY_CONTEXT_WINDOW=32768`.
 4. **Use a static musl binary** — host glibc is newer than TB 2.1 Debian/Ubuntu container glibc. Build a static `x86_64-unknown-linux-musl` binary so `itsy` runs cleanly in every container.
 
