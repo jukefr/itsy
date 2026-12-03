@@ -407,6 +407,11 @@ pub struct PluginsConfig {
     pub spec: Option<String>,
     #[serde(default = "default_plugin_timeout")]
     pub timeout_secs: u64,
+    /// Explicitly allow loading plugins from `<cwd>/.itsy/plugins/`.
+    /// Disabled by default so opening an untrusted repo cannot auto-run
+    /// arbitrary commands or inject system prompts.
+    #[serde(default)]
+    pub allow_project: bool,
 }
 
 impl Default for PluginsConfig {
@@ -414,6 +419,7 @@ impl Default for PluginsConfig {
         Self {
             spec: None,
             timeout_secs: 30,
+            allow_project: false,
         }
     }
 }

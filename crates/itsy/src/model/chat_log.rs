@@ -27,13 +27,7 @@ pub fn record(request: &Value, response: &Value, attempt: u32) {
     }
     let n = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
-    let body = json!({
-        "n": n,
-        "timestamp": ts,
-        "attempt": attempt,
-        "request": request,
-        "response": response,
-    });
+    let body = build_redacted_entry(n, &ts, request, response, attempt);
     match serde_json::to_string(&body) {
         Ok(line) => crate::session_log::log(&format!("[chat] {line}")),
         Err(e) => {
@@ -42,5 +36,43 @@ pub fn record(request: &Value, response: &Value, attempt: u32) {
                 eprintln!("[chat-log] failed to serialise call #{n}: {e}");
             }
         }
+    }
+}
+
+fn build_redacted_entry(
+    n: u64,
+    ts: &str,
+    request: &Value,
+    response: &Value,
+    attempt: u32,
+) -> Value {
+    json!({
+        "n": n,
+        "timestamp": ts,
+        "attempt": attempt,
+        "request": crate::security::redact_value(request),
+        "response": crate::security::redact_value(response),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_log_entry_redacts_secrets_in_request_and_response() {
+        let req = json!({
+            "api_key": "sk-proj-1234567890abcdefghijklmnop",
+            "messages": [{"role": "user", "content": "token is ghp_1234567890abcdefghijklmnopqrstuvwxyz"}]
+        });
+        let resp = json!({
+            "choices": [{"message": {"content": "Bearer abcdefghijklmnopqrstuvwxyz123456"}}]
+        });
+        let entry = build_redacted_entry(1, "2026-01-01T00:00:00Z", &req, &resp, 1);
+        let serialized = serde_json::to_string(&entry).unwrap();
+        assert!(!serialized.contains("sk-proj-1234567890"));
+        assert!(!serialized.contains("ghp_1234567890"));
+        assert!(!serialized.contains("abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(serialized.contains("[REDACTED"));
     }
 }

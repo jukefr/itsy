@@ -349,6 +349,48 @@ pub fn sanitize_tool_output(input: &str) -> String {
     redacted.replace("\r\n", "\n")
 }
 
+/// Ambient environment variable names that must never leak into untrusted
+/// subprocesses (MCP servers, plugins) unless explicitly opted in.
+pub const SECRET_ENV_VARS: &[&str] = &[
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+    "OPENAI_COMPAT_API_KEY", "OPENROUTER_API_KEY",
+    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN",
+    "NPM_TOKEN", "HF_TOKEN", "PYPI_TOKEN", "DATABASE_URL",
+    "SSH_AUTH_SOCK", "ITSY_API_KEY",
+];
+
+/// Returns `true` if `name` looks like an environment variable holding a
+/// secret, credential, API key, or session token.
+pub fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if SECRET_ENV_VARS.iter().any(|k| *k == upper) {
+        return true;
+    }
+    const SECRET_SUFFIXES: &[&str] = &[
+        "_API_KEY",
+        "_SECRET",
+        "_SECRET_KEY",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PRIVATE_KEY",
+        "_CREDENTIALS",
+        "_AUTH_TOKEN",
+    ];
+    SECRET_SUFFIXES.iter().any(|suf| upper.ends_with(suf))
+}
+
+/// Snapshot the current process environment with all secret/credential
+/// variables stripped out, suitable for passing to untrusted child processes
+/// after `.env_clear()`.
+pub fn sanitized_child_env() -> std::collections::HashMap<String, String> {
+    std::env::vars()
+        .filter(|(k, _)| !is_secret_env_name(k))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +472,16 @@ mod tests {
             assert!(tail.len() <= n);
             assert!(s.ends_with(tail));
         }
+    }
+
+    #[test]
+    fn secret_env_name_catches_known_and_pattern_secrets() {
+        assert!(is_secret_env_name("OPENAI_API_KEY"));
+        assert!(is_secret_env_name("CUSTOM_SERVICE_TOKEN"));
+        assert!(is_secret_env_name("my_db_password"));
+        assert!(is_secret_env_name("SSH_AUTH_SOCK"));
+        assert!(!is_secret_env_name("PATH"));
+        assert!(!is_secret_env_name("HOME"));
+        assert!(!is_secret_env_name("RUST_LOG"));
     }
 }

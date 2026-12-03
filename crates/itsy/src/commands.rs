@@ -104,6 +104,7 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/auto-approve" => Ok(CommandResult::Print(cmd_auto_approve(&rest))),
         "/checkpoint" => Ok(CommandResult::Print(cmd_checkpoint(ctx, &rest))),
         "/rollback" => Ok(CommandResult::Print(cmd_rollback(ctx, &rest))),
+        "/version" => Ok(CommandResult::Print(format!("  itsy v{}\n\n", env!("CARGO_PKG_VERSION")))),
 
         "/help" | "/?" => Ok(CommandResult::Print(help_text())),
 
@@ -1129,6 +1130,7 @@ fn help_text() -> String {
   /checkpoint [label]  Manual snapshot
   /rollback [reason]   Restore last snapshot
   /clear               Reset entire session
+  /version             Show itsy version
   /quit                Exit itsy
   /help                This screen
 "

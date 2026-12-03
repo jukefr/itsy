@@ -174,6 +174,8 @@ pub struct SessionTab {
     pub title: String,
     pub chat_lines: Vec<ChatLine>,
     pub scroll: i32, // 0 = pinned to bottom, negative = scrolled up
+    /// Maximum wrapped scroll offset computed on the most recent render frame.
+    pub max_scroll: i32,
     pub streaming: bool,
 }
 
@@ -195,22 +197,24 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec { cmd: "/files", alias: None, desc: "List project files" },
     CommandSpec { cmd: "/diff", alias: None, desc: "Git diff summary" },
     CommandSpec { cmd: "/git", alias: None, desc: "Run git command" },
-    CommandSpec { cmd: "/loop", alias: None, desc: "Validate + auto-fix file" },
     CommandSpec { cmd: "/memory", alias: None, desc: "View project memory" },
     CommandSpec { cmd: "/trace", alias: None, desc: "View execution traces" },
     CommandSpec { cmd: "/eval", alias: None, desc: "Run prompt evaluation" },
     CommandSpec { cmd: "/profile", alias: None, desc: "Model profile + routing" },
-    CommandSpec { cmd: "/cognition", alias: None, desc: "Cognition status" },
-    CommandSpec { cmd: "/mcp", alias: None, desc: "Connected MCP servers" },
-    CommandSpec { cmd: "/skill", alias: None, desc: "Manage reusable skills" },
-    CommandSpec { cmd: "/plugin", alias: None, desc: "Manage plugins" },
+    CommandSpec { cmd: "/skill", alias: Some("/skills"), desc: "Manage reusable skills" },
+    CommandSpec { cmd: "/plugin", alias: Some("/plugins"), desc: "Manage plugins" },
+    CommandSpec { cmd: "/lsp", alias: None, desc: "Language server control" },
+    CommandSpec { cmd: "/web", alias: None, desc: "Toggle web search/fetch" },
+    CommandSpec { cmd: "/auto-approve", alias: None, desc: "Toggle auto-approve" },
+    CommandSpec { cmd: "/checkpoint", alias: None, desc: "Manual snapshot" },
+    CommandSpec { cmd: "/rollback", alias: None, desc: "Restore last snapshot" },
     CommandSpec { cmd: "/sessions", alias: None, desc: "List/resume sessions" },
-    CommandSpec { cmd: "/session", alias: None, desc: "Parallel sessions" },
+    CommandSpec { cmd: "/session", alias: Some("/multi"), desc: "Parallel sessions" },
     CommandSpec { cmd: "/share", alias: None, desc: "Export session" },
     CommandSpec { cmd: "/undo", alias: None, desc: "Revert last edit" },
     CommandSpec { cmd: "/compact", alias: None, desc: "Trim conversation history" },
-    CommandSpec { cmd: "/help", alias: None, desc: "Show all commands" },
     CommandSpec { cmd: "/version", alias: None, desc: "Show itsy version" },
+    CommandSpec { cmd: "/help", alias: Some("/?"), desc: "Show all commands" },
 ];
 
 /// Result returned from a blocking modal.
@@ -237,6 +241,9 @@ const MAX_HISTORY: usize = 500;
 pub static SPINNER_TICK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Condvar signalling modal resolution or quit so `show_modal` never busy-waits.
+static MODAL_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
 #[derive(Debug)]
 pub struct FullscreenState {
     pub theme: Theme,
@@ -260,6 +267,11 @@ pub struct FullscreenState {
     pub modal: Option<PendingModal>,
     pub quit_confirm: bool,
     pub quit: bool,
+    /// True while an agent turn is actively running. Ctrl+C triggers a
+    /// cooperative interrupt first while busy rather than abandoning the turn.
+    pub busy: bool,
+    /// Set by Ctrl+L to force a full terminal clear + repaint on next frame.
+    pub force_redraw: bool,
     /// Whether to render `ChatLine::Thinking(_)` lines. Default off — toggle
     /// with Ctrl+T. When off, thinking content is still stored so flipping
     /// the toggle reveals already-streamed reasoning.
@@ -286,6 +298,12 @@ impl Default for FullscreenState {
     fn default() -> Self {
         let theme_name = env::var("ITSY_THEME").unwrap_or_else(|_| "dark".into());
         let symbol_name = env::var("ITSY_SYMBOLS").unwrap_or_else(|_| "unicode".into());
+        let settings_model = crate::settings::get().model_name.clone();
+        let initial_model = if settings_model.is_empty() {
+            "unknown".to_string()
+        } else {
+            settings_model
+        };
         Self {
             theme: Theme::from_env(),
             sessions: vec![SessionTab { title: "main".into(), ..Default::default() }],
@@ -299,7 +317,7 @@ impl Default for FullscreenState {
             palette_scroll: 0,
             status: String::new(),
             status_set_at: None,
-            model: env::var("ITSY_MODEL").unwrap_or_else(|_| "unknown".into()),
+            model: initial_model,
             token_prompt: 0,
             token_completion: 0,
             task_type: String::new(),
@@ -308,6 +326,8 @@ impl Default for FullscreenState {
             modal: None,
             quit_confirm: false,
             quit: false,
+            busy: false,
+            force_redraw: false,
             show_thinking: env::var("ITSY_SHOW_THINKING").ok().as_deref() == Some("1"),
             omp_theme: crate::fullscreen_widgets::theme::Theme::from_name(&theme_name),
             omp_symbols: crate::fullscreen_widgets::symbols::SymbolTheme::from_name(&symbol_name),
@@ -355,6 +375,20 @@ impl Fullscreen {
 
     pub fn with_theme(theme: Theme) -> Self {
         Self { state: Arc::new(Mutex::new(FullscreenState { theme, ..Default::default() })) }
+    }
+
+    pub fn with_theme_name(name: &str) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FullscreenState {
+                theme: Theme::from_name(name),
+                omp_theme: crate::fullscreen_widgets::theme::Theme::from_name(name),
+                ..Default::default()
+            })),
+        }
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        self.state.lock().busy = busy;
     }
 
     // ── Public API mirroring the JS class ────────────────────────────────
@@ -568,37 +602,37 @@ impl Fullscreen {
         st.active_session = st.sessions.len() - 1;
     }
 
-    /// Request a blocking modal. Returns a token the event loop will resolve
-    /// once the user presses a key. The caller polls `try_take_modal_result`.
+    /// Request a blocking modal. Blocks on a condition variable until the event
+    /// loop resolves the user's choice or the UI quits (returning `Cancelled`).
     pub fn show_modal(&self, prompt: impl Into<String>, options: Vec<String>) -> SelectionResult {
-        {
-            let mut st = self.state.lock();
-            st.modal = Some(PendingModal {
-                prompt: prompt.into(),
-                options,
-                selection: 0,
-                resolved: None,
-            });
+        let mut st = self.state.lock();
+        if st.quit {
+            return SelectionResult::Cancelled;
         }
-        // Spin until the event loop fills in the result. This must be called
-        // from a thread that is NOT the event loop thread.
+        st.modal = Some(PendingModal {
+            prompt: prompt.into(),
+            options,
+            selection: 0,
+            resolved: None,
+        });
         loop {
-            {
-                let mut st = self.state.lock();
-                if let Some(m) = &st.modal {
-                    if m.resolved.is_some() {
-                        let res = st.modal.as_mut().unwrap().resolved.take().unwrap();
-                        st.modal = None;
-                        return res;
-                    }
+            if let Some(m) = st.modal.as_mut() {
+                if let Some(res) = m.resolved.take() {
+                    st.modal = None;
+                    return res;
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            if st.quit {
+                st.modal = None;
+                return SelectionResult::Cancelled;
+            }
+            MODAL_CV.wait(&mut st);
         }
     }
 
     pub fn request_quit(&self) {
         self.state.lock().quit = true;
+        MODAL_CV.notify_all();
     }
 }
 
@@ -664,26 +698,70 @@ fn prev_char_boundary(s: &str, byte_idx: usize) -> usize {
     prev
 }
 
-fn filtered_commands(filter: &str) -> Vec<&'static CommandSpec> {
-    let f = filter.trim_start_matches('/').to_lowercase();
+fn palette_items() -> Vec<crate::fullscreen_widgets::slash_overlay::SlashItem> {
     COMMANDS
         .iter()
-        .filter(|c| {
-            let name = c.cmd.trim_start_matches('/').to_lowercase();
-            let matches_name = name.starts_with(&f) || name.contains(&f);
-            let matches_alias = c
-                .alias
-                .map(|a| {
-                    let a = a.trim_start_matches('/').to_lowercase();
-                    a.starts_with(&f) || a.contains(&f)
-                })
-                .unwrap_or(false);
-            matches_name || matches_alias
+        .map(|c| crate::fullscreen_widgets::slash_overlay::SlashItem {
+            name: c.cmd.into(),
+            description: c.desc.into(),
+            alias: c.alias.map(|s| s.into()),
         })
         .collect()
 }
 
+/// Unified palette match list used by BOTH rendering and keyboard selection
+/// (Up/Down/Enter), so the highlighted row is always the command executed.
+fn palette_matches(filter: &str) -> Vec<crate::fullscreen_widgets::slash_overlay::Match> {
+    let items = palette_items();
+    crate::fullscreen_widgets::slash_overlay::filter(&items, filter)
+}
+
+#[cfg(test)]
+fn filtered_commands(filter: &str) -> Vec<&'static CommandSpec> {
+    palette_matches(filter)
+        .into_iter()
+        .filter_map(|m| COMMANDS.iter().find(|c| c.cmd == m.item.name))
+        .collect()
+}
+
 // ─── Rendering ────────────────────────────────────────────────────────────
+
+/// Compute the wrapped visual row count for a list of `Line`s at `width`
+/// columns (word-wrap aware, matching Ratatui's `Wrap { trim: false }`).
+fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_w = width as usize;
+    if max_w == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for line in lines {
+        let mut col = 0usize;
+        let mut rows = 1usize;
+        let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if full.is_empty() {
+            total += 1;
+            continue;
+        }
+        // Word-wrap simulation matching Ratatui's WordWrapper (`trim: false`).
+        for word in full.split_inclusive(|c: char| c.is_whitespace()) {
+            let w = UnicodeWidthStr::width(word);
+            if col > 0 && col + w > max_w {
+                rows += 1;
+                col = 0;
+            }
+            if w > max_w {
+                // Single word longer than viewport wraps across multiple rows.
+                let extra = w.saturating_sub(1) / max_w;
+                rows += extra;
+                col = ((w - 1) % max_w) + 1;
+            } else {
+                col += w;
+            }
+        }
+        total += rows;
+    }
+    total
+}
 
 fn render_chat_lines<'a>(
     lines: &'a [ChatLine],
@@ -915,21 +993,13 @@ fn render_input<'a>(st: &'a FullscreenState) -> Paragraph<'a> {
 }
 
 fn render_palette(st: &FullscreenState, area: Rect) -> (Paragraph<'static>, Rect) {
-    use crate::fullscreen_widgets::slash_overlay::{filter, render_overlay, SlashItem};
+    use crate::fullscreen_widgets::slash_overlay::render_overlay;
 
-    // Convert the existing `CommandSpec` list into SlashItems and run the
-    // fuzzy filter against the user's current input.
-    let needle = &st.input;
-    let items: Vec<SlashItem> = COMMANDS.iter().map(|c| SlashItem {
-        name: c.cmd.into(),
-        description: c.desc.into(),
-        alias: c.alias.map(|s| s.into()),
-    }).collect();
-    let matches = filter(&items, needle);
+    let matches = palette_matches(&st.input);
 
     // Selection is clamped against the live match count so a narrow filter
     // never points past the end.
-    let visible_max: usize = (area.height.saturating_sub(2).clamp(3, 12)) as usize;
+    let visible_max: usize = (area.y.saturating_sub(2).clamp(3, 12)) as usize;
     let visible = matches.len().min(visible_max);
     let sel = st.palette_selection.min(matches.len().saturating_sub(1));
 
@@ -1050,12 +1120,16 @@ where
 
     let res = (|| -> io::Result<()> {
         loop {
-            let need_quit = {
-                let st = state.lock();
-                st.quit
+            let (need_quit, need_clear) = {
+                let mut st = state.lock();
+                let clear = std::mem::take(&mut st.force_redraw);
+                (st.quit, clear)
             };
             if need_quit {
                 break;
+            }
+            if need_clear {
+                let _ = term.clear();
             }
 
             // Auto-clear status toast after 5s.
@@ -1071,10 +1145,23 @@ where
 
             term.draw(|f| {
                 let area = f.area();
-                let st = state.lock();
+                let mut st = state.lock();
                 let theme = st.theme;
 
-                // Layout: tabs (1) | chat (min) | todo (N or 0) | input (3) | status (1)
+                // Dynamic multi-line input height (3..=6 rows) so wrapped
+                // prompts remain visible instead of overflowing off-screen.
+                let inner_input_w = area.width.saturating_sub(2).max(1) as usize;
+                let prompt_plus_input = format!(" > {}", st.input);
+                let input_visual_lines: usize = prompt_plus_input
+                    .split('\n')
+                    .map(|seg| {
+                        let w = UnicodeWidthStr::width(seg);
+                        w.div_ceil(inner_input_w).max(1)
+                    })
+                    .sum();
+                let input_h = (input_visual_lines as u16 + 2).clamp(3, 6);
+
+                // Layout: tabs (1) | chat (min) | todo (N or 0) | input (3..=6) | status (1)
                 let todo_lines = st.todo.render(&st.omp_theme, &st.omp_symbols);
                 let todo_h = todo_lines.len() as u16;
                 let chunks = Layout::default()
@@ -1083,7 +1170,7 @@ where
                         Constraint::Length(1),
                         Constraint::Min(1),
                         Constraint::Length(todo_h),
-                        Constraint::Length(3),
+                        Constraint::Length(input_h),
                         Constraint::Length(1),
                     ])
                     .split(area);
@@ -1110,25 +1197,36 @@ where
                     .style(Style::default().bg(theme.status_bg));
                 f.render_widget(tabs_widget, chunks[0]);
 
-                // Chat
-                let tab = st.active();
+                // Chat — compute exact wrapped visual line count via Ratatui's
+                // `Paragraph::line_count` so long wrapped replies never clip off
+                // the bottom and PageUp/ScrollUp can reach the true top.
                 let chat_area = chunks[1];
-                let body_lines: Vec<Line> = if tab.chat_lines.is_empty() {
+                let body_lines: Vec<Line<'static>> = if st.active().chat_lines.is_empty() {
                     render_welcome(&theme, chat_area.width)
                 } else {
-                    render_chat_lines(&tab.chat_lines, &theme, st.show_thinking, &st.omp_theme)
+                    render_chat_lines(&st.active().chat_lines, &theme, st.show_thinking, &st.omp_theme)
+                        .into_iter()
+                        .map(|l| Line::from(
+                            l.spans
+                                .into_iter()
+                                .map(|sp| Span::styled(sp.content.into_owned(), sp.style))
+                                .collect::<Vec<_>>(),
+                        ))
+                        .collect()
                 };
-                // Compute scroll: the Paragraph scroll offset is relative to the top.
-                // Pin to bottom unless user scrolled up (negative scroll).
-                let total = body_lines.len() as i32;
+                let total = wrapped_visual_line_count(&body_lines, chat_area.width) as i32;
+                let chat_base = Paragraph::new(body_lines)
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::NONE));
                 let view_h = chat_area.height as i32;
                 let max_top = (total - view_h).max(0);
-                let top = ((max_top) + tab.scroll).clamp(0, max_top) as u16;
-                let chat = Paragraph::new(body_lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((top, 0))
-                    .block(Block::default().borders(Borders::NONE));
-                f.render_widget(chat, chat_area);
+                let top = {
+                    let tab = st.active_mut();
+                    tab.max_scroll = max_top;
+                    tab.scroll = tab.scroll.clamp(-max_top, 0);
+                    (max_top + tab.scroll).clamp(0, max_top) as u16
+                };
+                f.render_widget(chat_base.scroll((top, 0)), chat_area);
 
                 // Todo / plan tracker (between chat and input — empty when no items).
                 if todo_h > 0 {
@@ -1148,13 +1246,26 @@ where
                     .style(Style::default().bg(theme.status_bg));
                 f.render_widget(status_widget, chunks[4]);
 
-                // Cursor position inside the input area.
+                // Cursor position inside the (possibly wrapped/multi-line) input area.
                 let cursor_char_idx = cursor_byte_to_char_idx(&st.input, st.input_cursor);
                 let before_cursor: String = st.input.chars().take(cursor_char_idx).collect();
-                let cursor_visual = UnicodeWidthStr::width(before_cursor.as_str()) as u16;
-                // "│ > " prefix inside the bordered input → x offset = 4.
-                let cursor_x = input_area.x + 4 + cursor_visual;
-                let cursor_y = input_area.y + 1;
+                let before_with_prefix = format!(" > {before_cursor}");
+                let mut cur_row: usize = 0;
+                let mut cur_col: usize = 0;
+                let segs: Vec<&str> = before_with_prefix.split('\n').collect();
+                for (i, seg) in segs.iter().enumerate() {
+                    let w = UnicodeWidthStr::width(*seg);
+                    if i + 1 < segs.len() {
+                        cur_row += w.div_ceil(inner_input_w).max(1);
+                    } else {
+                        cur_row += w / inner_input_w;
+                        cur_col = w % inner_input_w;
+                    }
+                }
+                let inner_max_rows = input_area.height.saturating_sub(2).max(1) as usize;
+                let clamped_row = cur_row.min(inner_max_rows.saturating_sub(1)) as u16;
+                let cursor_x = input_area.x.saturating_add(1).saturating_add(cur_col as u16);
+                let cursor_y = input_area.y.saturating_add(1).saturating_add(clamped_row);
                 let max_x = area.x.saturating_add(area.width.saturating_sub(1));
                 let max_y = area.y.saturating_add(area.height.saturating_sub(1));
                 if area.width > 0 && area.height > 0 {
@@ -1222,7 +1333,7 @@ fn handle_mouse(m: MouseEvent, state: &SharedState) {
     match m.kind {
         MouseEventKind::ScrollUp => {
             let tab = st.active_mut();
-            let max_back = -((tab.chat_lines.len() as i32) - 1).max(0);
+            let max_back = -tab.max_scroll.max((tab.chat_lines.len() as i32) - 1).max(0);
             tab.scroll = (tab.scroll - 3).max(max_back);
         }
         MouseEventKind::ScrollDown => {
@@ -1274,6 +1385,9 @@ where
                 }
                 _ => {}
             }
+            if modal.resolved.is_some() {
+                MODAL_CV.notify_all();
+            }
             return;
         }
     }
@@ -1285,6 +1399,8 @@ where
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     st.quit = true;
+                    crate::interrupt::trigger();
+                    MODAL_CV.notify_all();
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     st.quit_confirm = false;
@@ -1298,8 +1414,23 @@ where
     // Ctrl combos
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('c') | KeyCode::Char('d') => {
+            KeyCode::Char('c') => {
+                let mut st = state.lock();
+                if st.busy && crate::interrupt::pending() == 0 {
+                    crate::interrupt::trigger();
+                    st.status = "Interrupting turn… (Ctrl+C again to quit)".into();
+                    st.status_set_at = Some(Instant::now());
+                } else {
+                    crate::interrupt::trigger();
+                    st.quit = true;
+                    MODAL_CV.notify_all();
+                }
+                return;
+            }
+            KeyCode::Char('d') => {
+                crate::interrupt::trigger();
                 state.lock().quit = true;
+                MODAL_CV.notify_all();
                 return;
             }
             KeyCode::Char('q') => {
@@ -1307,7 +1438,8 @@ where
                 return;
             }
             KeyCode::Char('l') => {
-                // Force redraw — handled by the loop on next tick.
+                // Force full clear + repaint on next frame.
+                state.lock().force_redraw = true;
                 return;
             }
             KeyCode::Char('a') => {
@@ -1366,13 +1498,17 @@ where
         KeyCode::Enter => {
             let payload = {
                 let mut st = state.lock();
-                // Palette select-on-enter
+                // Palette select-on-enter — uses the exact same fuzzy matcher
+                // as `render_palette`.
                 if st.palette_open {
-                    let filtered = filtered_commands(&st.input);
-                    if !filtered.is_empty() {
-                        let sel = st.palette_selection.min(filtered.len() - 1);
-                        st.input = filtered[sel].cmd.to_string();
-                        st.input_cursor = st.input.len();
+                    let has_args = st.input.contains(' ');
+                    if !has_args {
+                        let matches = palette_matches(&st.input);
+                        if !matches.is_empty() {
+                            let sel = st.palette_selection.min(matches.len() - 1);
+                            st.input = matches[sel].item.name.clone();
+                            st.input_cursor = st.input.len();
+                        }
                     }
                     st.palette_open = false;
                     st.palette_selection = 0;
@@ -1410,10 +1546,13 @@ where
             let pos = st.input_cursor;
             let new_pos = remove_prev_char(&mut st.input, pos);
             st.input_cursor = new_pos;
-            st.palette_open = st.input.starts_with('/');
+            st.palette_open = st.input.starts_with('/') && !st.input.contains(' ');
             if !st.palette_open {
                 st.palette_selection = 0;
                 st.palette_scroll = 0;
+            } else {
+                let max = palette_matches(&st.input).len().saturating_sub(1);
+                st.palette_selection = st.palette_selection.min(max);
             }
         }
         KeyCode::Delete => {
@@ -1454,7 +1593,7 @@ where
         KeyCode::Down => {
             let mut st = state.lock();
             if st.palette_open {
-                let max = filtered_commands(&st.input).len().saturating_sub(1);
+                let max = palette_matches(&st.input).len().saturating_sub(1);
                 if st.palette_selection < max {
                     st.palette_selection += 1;
                 }
@@ -1475,7 +1614,7 @@ where
             let mut st = state.lock();
             let h = 10i32;
             let tab = st.active_mut();
-            let max_back = -((tab.chat_lines.len() as i32) - 1).max(0);
+            let max_back = -tab.max_scroll.max((tab.chat_lines.len() as i32) - 1).max(0);
             tab.scroll = (tab.scroll - h).max(max_back);
         }
         KeyCode::PageDown => {
@@ -1491,8 +1630,10 @@ where
             let pos = st.input_cursor;
             insert_str_at(&mut st.input, pos, s);
             st.input_cursor = pos + s.len();
-            if st.input.starts_with('/') {
+            if st.input.starts_with('/') && !st.input.contains(' ') {
                 st.palette_open = true;
+                let max = palette_matches(&st.input).len().saturating_sub(1);
+                st.palette_selection = st.palette_selection.min(max);
             } else {
                 st.palette_open = false;
                 st.palette_selection = 0;
@@ -1877,5 +2018,79 @@ mod tests {
         assert_eq!(cursor_byte_to_char_idx(s, 1), 1);
         // Byte 4 (start of 'b', '日' is 3 bytes) → char 2
         assert_eq!(cursor_byte_to_char_idx(s, 4), 2);
+    }
+
+    #[test]
+    fn show_modal_unblocks_and_cancels_on_request_quit() {
+        let fs = Arc::new(Fullscreen::new());
+        let fs2 = fs.clone();
+        let handle = std::thread::spawn(move || {
+            fs2.show_modal("Continue?", vec!["Yes".into(), "No".into()])
+        });
+        // Wait until modal is installed, then quit.
+        for _ in 0..50 {
+            if fs.state.lock().modal.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs.request_quit();
+        let res = handle.join().unwrap();
+        assert_eq!(res, SelectionResult::Cancelled);
+    }
+
+    #[test]
+    fn slash_command_with_args_is_not_clobbered_by_palette() {
+        let fs = Fullscreen::new();
+        let mut submitted_cmd = String::new();
+        for ch in "/model qwen3".chars() {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &fs.state,
+                &mut |_| {},
+                &mut |cmd| submitted_cmd = cmd,
+            );
+        }
+        assert!(!fs.state.lock().palette_open, "space should dismiss slash palette");
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &fs.state,
+            &mut |_| {},
+            &mut |cmd| submitted_cmd = cmd,
+        );
+        assert_eq!(submitted_cmd, "/model qwen3");
+    }
+
+    #[test]
+    fn palette_enter_executes_same_item_as_fuzzy_renderer() {
+        let fs = Fullscreen::new();
+        let mut submitted_cmd = String::new();
+        for ch in "/mem".chars() {
+            handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &fs.state,
+                &mut |_| {},
+                &mut |cmd| submitted_cmd = cmd,
+            );
+        }
+        let expected = palette_matches("/mem")[0].item.name.clone();
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &fs.state,
+            &mut |_| {},
+            &mut |cmd| submitted_cmd = cmd,
+        );
+        assert_eq!(submitted_cmd, expected);
+    }
+
+    #[test]
+    fn wrapped_visual_line_count_accounts_for_long_lines() {
+        let lines = vec![
+            Line::from("short"),
+            Line::from("a".repeat(25)), // wraps to 3 rows at width 10
+            Line::from(""),
+        ];
+        assert_eq!(wrapped_visual_line_count(&lines, 10), 1 + 3 + 1);
+        assert_eq!(wrapped_visual_line_count(&lines, 0), 0);
     }
 }

@@ -27,19 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 
-use crate::security::sanitize_tool_output;
-
-/// Ambient env vars that should NOT leak into untrusted MCP servers
-/// unless the server's config explicitly opted in via `env`.
-const SECRET_ENV_VARS: &[&str] = &[
-    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
-    "OPENAI_COMPAT_API_KEY", "OPENROUTER_API_KEY",
-    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN",
-    "NPM_TOKEN", "HF_TOKEN", "PYPI_TOKEN", "DATABASE_URL",
-    "SSH_AUTH_SOCK", "ITSY_API_KEY",
-];
+use crate::security::{sanitize_tool_output, sanitized_child_env};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -192,12 +180,7 @@ impl McpClient {
         self.disconnect_async().await;
 
         // Build env: inherit but strip host secrets unless explicitly re-exported
-        let mut env_map: HashMap<String, String> = std::env::vars().collect();
-        for k in SECRET_ENV_VARS {
-            if !self.env.contains_key(*k) {
-                env_map.remove(*k);
-            }
-        }
+        let mut env_map = sanitized_child_env();
         for (k, v) in &self.env {
             env_map.insert(k.clone(), v.clone());
         }

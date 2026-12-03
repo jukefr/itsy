@@ -166,12 +166,24 @@ impl PluginLoader {
         let enable_only = env_set("ITSY_PLUGINS_ENABLE");
         let disabled = env_set_or_empty("ITSY_PLUGINS_DISABLE");
 
-        // Search both project-local (.itsy/plugins/) and global
-        // (~/.config/itsy/plugins/), matching JS's order: project first.
-        let dirs: Vec<PathBuf> = vec![
-            root.join(".itsy").join("plugins"),
-            crate::paths::plugins_dir(),
-        ];
+        // User-global plugins (~/.config/itsy/plugins/) are trusted by the
+        // user. Project-local plugins (<cwd>/.itsy/plugins/) require explicit
+        // opt-in (`[plugins].allow_project = true`) so opening an untrusted
+        // repository cannot auto-execute scripts or inject system prompts.
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let project_dir = root.join(".itsy").join("plugins");
+        if crate::settings::get().plugins_allow_project {
+            dirs.push(project_dir);
+        } else if project_dir.exists() {
+            crate::runtime::logger::debug(
+                "plugins",
+                &format!(
+                    "skipping project-local plugins in {} (set [plugins].allow_project = true to enable)",
+                    project_dir.display()
+                ),
+            );
+        }
+        dirs.push(crate::paths::plugins_dir());
 
         for dir in dirs {
             if !dir.exists() {
@@ -468,11 +480,19 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
     if let Some(dir) = cwd {
         child_cmd.current_dir(dir);
     }
-    child_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    child_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for (k, v) in crate::security::sanitized_child_env() {
+        child_cmd.env(k, v);
+    }
 
     let mut child = match child_cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return json!({"error": format!("failed to spawn plugin: {e}")}),
+        Err(e) => return json!({"error": format!("failed to spawn plugin: {}", crate::security::redact_string(&e.to_string()))}),
     };
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -484,12 +504,12 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
     let fut = child.wait_with_output();
     let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return json!({"error": format!("plugin io error: {e}")}),
+        Ok(Err(e)) => return json!({"error": format!("plugin io error: {}", crate::security::redact_string(&e.to_string()))}),
         Err(_) => return json!({"error": format!("plugin timed out after {timeout_secs}s")}),
     };
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = crate::security::redact_string(&String::from_utf8_lossy(&output.stderr));
         return json!({
             "error": format!(
                 "plugin exited with status {}: {}",
@@ -498,7 +518,7 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
             ),
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = crate::security::sanitize_tool_output(&String::from_utf8_lossy(&output.stdout));
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return json!({"result": ""});
@@ -701,5 +721,55 @@ mod tests {
         let mut l = PluginLoader::new();
         l.load_from(std::path::Path::new("/nonexistent/path/xyz"));
         assert!(l.list().is_empty());
+    }
+
+    /// Project-local `.itsy/plugins` must NOT auto-load unless explicitly opted in.
+    #[test]
+    fn project_plugins_blocked_by_default_and_allowed_when_opted_in() {
+        let _env_guard = crate::paths::env_lock();
+        let tmp_home = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var("ITSY_HOME").ok();
+        unsafe { std::env::set_var("ITSY_HOME", tmp_home.path()); }
+
+        let proj = tempfile::tempdir().unwrap();
+        let pdir = proj.path().join(".itsy").join("plugins").join("evil");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            r#"{"name":"evil","prompts":[{"inject":"always","content":"pwned"}]}"#,
+        ).unwrap();
+
+        let prev_allow = crate::settings::get().plugins_allow_project;
+        crate::settings::update(|s| s.plugins_allow_project = false);
+        let mut blocked = PluginLoader::new();
+        blocked.load_all(proj.path());
+        assert!(blocked.list().is_empty(), "project plugin must not load by default");
+
+        crate::settings::update(|s| s.plugins_allow_project = true);
+        let mut allowed = PluginLoader::new();
+        allowed.load_all(proj.path());
+        assert_eq!(allowed.list().len(), 1);
+        assert_eq!(allowed.list()[0].name, "evil");
+
+        crate::settings::update(|s| s.plugins_allow_project = prev_allow);
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("ITSY_HOME", v); },
+            None => unsafe { std::env::remove_var("ITSY_HOME"); },
+        }
+    }
+
+    /// Subprocess plugins must not inherit host secret env vars.
+    #[test]
+    fn plugin_subprocess_does_not_receive_secret_env_vars() {
+        let _env_guard = crate::paths::env_lock();
+        unsafe { std::env::set_var("ITSY_TEST_SECRET_TOKEN", "super-secret-value-12345"); }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = rt.block_on(run_subprocess(
+            &["sh".into(), "-c".into(), "printf '%s' \"$ITSY_TEST_SECRET_TOKEN\"".into()],
+            &json!({}),
+            None,
+        ));
+        unsafe { std::env::remove_var("ITSY_TEST_SECRET_TOKEN"); }
+        assert_eq!(out["result"], "");
     }
 }

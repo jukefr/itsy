@@ -54,14 +54,26 @@ pub fn filter(items: &[SlashItem], needle: &str) -> Vec<Match> {
 
     let mut out: Vec<Match> = items.iter()
         .filter_map(|item| {
-            // Try matching against the bare command (no leading /).
+            // Try matching against the bare command (no leading /), plus its
+            // alias when present. Take whichever scores higher; only highlight
+            // name bytes when the primary name matched.
             let hay = item.name.trim_start_matches('/');
-            score_match(hay, &needle).map(|(score, indices)| {
-                // Re-anchor indices to include the leading '/'.
+            let name_match = score_match(hay, &needle).map(|(score, indices)| {
                 let offset = item.name.len() - hay.len();
                 let matched = indices.into_iter().map(|i| i + offset).collect();
-                Match { item: item.clone(), score, matched }
-            })
+                (score, matched)
+            });
+            let alias_match = item.alias.as_deref().and_then(|a| {
+                let ah = a.trim_start_matches('/');
+                score_match(ah, &needle).map(|(score, _)| (score, Vec::new()))
+            });
+            let best = match (name_match, alias_match) {
+                (Some(n), Some(a)) => if n.0 >= a.0 { Some(n) } else { Some(a) },
+                (Some(n), None) => Some(n),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            best.map(|(score, matched)| Match { item: item.clone(), score, matched })
         })
         .collect();
     out.sort_by(|a, b| b.score.cmp(&a.score)
@@ -133,10 +145,17 @@ pub fn render_overlay(
             Span::styled("  no matches", Style::default().fg(theme.muted)),
         ])]
     } else {
-        let visible = matches.iter().take(max_visible.max(1));
-        visible.enumerate().map(|(i, m)| {
-            render_item(m, i == selected, theme)
-        }).collect()
+        let max_vis = max_visible.max(1);
+        let sel = selected.min(matches.len().saturating_sub(1));
+        // Keep the selected row visible inside the sliding viewport window.
+        let start = if sel >= max_vis { sel + 1 - max_vis } else { 0 };
+        matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_vis)
+            .map(|(idx, m)| render_item(m, idx == sel, theme))
+            .collect()
     };
 
     let header = if matches.is_empty() {
@@ -358,5 +377,27 @@ mod tests {
             l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()
         }).collect::<Vec<_>>().join("\n");
         assert!(text.contains("(/q)"), "alias must render in parens; got: {text}");
+    }
+
+    #[test]
+    fn filter_matches_alias_when_name_does_not_match() {
+        let list = vec![
+            SlashItem { name: "/session".into(), description: "Parallel".into(), alias: Some("/multi".into()) },
+            SlashItem { name: "/help".into(), description: "Help".into(), alias: Some("/?".into()) },
+        ];
+        let r = filter(&list, "/multi");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].item.name, "/session");
+    }
+
+    #[test]
+    fn overlay_scrolls_window_to_keep_selected_visible() {
+        let r = filter(&items(), ""); // 4 items: /quit, /help, /model, /memory
+        let lines = render_overlay(&r, 3, 60, 2, &t(), &UNICODE);
+        let text: String = lines.iter().map(|l| {
+            l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()
+        }).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("/memory"), "selected item past max_visible must scroll into view: {text}");
+        assert!(text.contains('▶'), "selected item must show cursor: {text}");
     }
 }

@@ -16,7 +16,9 @@
 //! forces us to keep it as an env var. Everything else is config + CLI.
 
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock, RwLockReadGuard};
+use std::sync::OnceLock;
+
+use parking_lot::{RwLock, RwLockReadGuard};
 
 use crate::config::Config;
 
@@ -153,6 +155,8 @@ pub struct Settings {
     // ── plugins (was ITSY_PLUGINS, ITSY_PLUGIN_TIMEOUT_SECS) ────
     pub plugins_spec: Option<String>,
     pub plugin_timeout_secs: u64,
+    /// Opt-in gate for project-local `<cwd>/.itsy/plugins/` (default false).
+    pub plugins_allow_project: bool,
 }
 
 impl Settings {
@@ -239,6 +243,7 @@ impl Settings {
 
             plugins_spec: None,
             plugin_timeout_secs: 30,
+            plugins_allow_project: false,
         }
     }
 
@@ -319,6 +324,13 @@ impl Settings {
             "rtk" => self.rtk = parse_bool(value)?,
 
             // model
+            "model.name" | "model" => self.model_name = value.to_string(),
+            "model.base_url" | "base_url" => {
+                self.base_url = crate::config::normalize_base_url(value);
+            }
+            "context.detected_window" | "detected_window" => {
+                self.detected_window = parse_u32(value)?;
+            }
             "max_output_tokens" => self.max_output_tokens = parse_u32(value)?,
             "thinking_budget" => self.thinking_budget = parse_u32(value)?,
 
@@ -401,6 +413,7 @@ impl Settings {
             // plugins
             "plugins.spec" => self.plugins_spec = Some(value.to_string()),
             "plugins.timeout_secs" => self.plugin_timeout_secs = parse_u64(value)?,
+            "plugins.allow_project" => self.plugins_allow_project = parse_bool(value)?,
 
             unknown => return Err(format!("unknown setting `{unknown}`")),
         }
@@ -414,7 +427,7 @@ impl Settings {
 pub fn init(s: Settings) {
     match SETTINGS.get() {
         Some(lock) => {
-            *lock.write().expect("settings lock poisoned") = s;
+            *lock.write() = s;
         }
         None => {
             let _ = SETTINGS.set(RwLock::new(s));
@@ -430,19 +443,19 @@ fn slot() -> &'static RwLock<Settings> {
 /// uncontended in steady state. Hold the guard only for as long as
 /// needed (or `clone()` the field you need).
 pub fn get() -> RwLockReadGuard<'static, Settings> {
-    slot().read().expect("settings lock poisoned")
+    slot().read()
 }
 
 /// Snapshot a cloned `Settings` for callers that want owned data
 /// without holding a lock guard.
 pub fn snapshot() -> Settings {
-    slot().read().expect("settings lock poisoned").clone()
+    slot().read().clone()
 }
 
 /// Apply a mutation in-place. Used by slash commands like `/web on`
 /// that flip a toggle at runtime.
 pub fn update<F: FnOnce(&mut Settings)>(f: F) {
-    let mut guard = slot().write().expect("settings lock poisoned");
+    let mut guard = slot().write();
     f(&mut guard);
 }
 
@@ -452,10 +465,17 @@ pub fn update<F: FnOnce(&mut Settings)>(f: F) {
 /// freshly-added v2 sections.
 pub fn from_full_config(cfg: &Config) -> Settings {
     let mut s = Settings::from_config(cfg);
-    // limits
+    // limits: honor explicit [limits].request_timeout_ms; otherwise inherit
+    // [model].timeout (seconds) so legacy configs keep their configured timeout.
     s.max_tool_calls_per_turn = cfg.limits.max_tool_calls_per_turn;
     s.max_output_tokens = cfg.limits.max_output_tokens;
-    s.request_timeout_ms = cfg.limits.request_timeout_ms;
+    s.request_timeout_ms = if cfg.limits.request_timeout_ms != 120_000 {
+        cfg.limits.request_timeout_ms
+    } else if cfg.model.timeout > 0 {
+        cfg.model.timeout.saturating_mul(1000)
+    } else {
+        cfg.limits.request_timeout_ms
+    };
     // tools (the new fields)
     s.shell_contain = cfg.tools.shell_contain;
     s.rtk = cfg.tools.rtk;
@@ -496,6 +516,7 @@ pub fn from_full_config(cfg: &Config) -> Settings {
     // plugins
     s.plugins_spec = cfg.plugins.spec.clone();
     s.plugin_timeout_secs = cfg.plugins.timeout_secs;
+    s.plugins_allow_project = cfg.plugins.allow_project;
     // diag
     s.verbose = cfg.diag.verbose;
     s.profile = cfg.diag.profile.clone();

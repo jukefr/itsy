@@ -74,6 +74,13 @@ pub fn pending() -> u32 {
     PRESSED.load(Ordering::SeqCst)
 }
 
+/// Programmatically trigger a cooperative interrupt (used by the fullscreen
+/// TUI when the user presses Ctrl+C in raw mode, where the terminal driver
+/// does not deliver SIGINT).
+pub fn trigger() {
+    PRESSED.fetch_add(1, Ordering::SeqCst);
+}
+
 /// Read-and-clear the pending count. Returns the number of presses since
 /// the previous `take` / `reset`.
 pub fn take() -> u32 {

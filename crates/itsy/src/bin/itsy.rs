@@ -167,7 +167,38 @@ struct Cli {
 
 // ── Helpers: estimation & history compaction ─────────────────────────────────
 
-/// Cheap heuristic token estimator (~4 chars per token).
+/// Emit an informational line: routes cleanly into the fullscreen TUI chat
+/// log when active (stripping raw ANSI escape codes so the alternate screen is
+/// never corrupted), or prints to stdout in classic / non-interactive mode.
+fn emit_line(session: &AgentSession, msg: &str) {
+    let fs = session.mutable.lock().fullscreen.clone();
+    if let Some(fs) = fs {
+        let clean = itsy::security::strip_ansi(msg);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            fs.add_chat(itsy::fullscreen::ChatRole::System, trimmed.to_string());
+        }
+    } else {
+        println!("{msg}");
+    }
+}
+
+/// Emit a warning / error line without corrupting the fullscreen alternate screen.
+fn emit_err(session: &AgentSession, msg: &str) {
+    let fs = session.mutable.lock().fullscreen.clone();
+    if let Some(fs) = fs {
+        let clean = itsy::security::strip_ansi(msg);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            fs.add_chat(itsy::fullscreen::ChatRole::System, trimmed.to_string());
+        }
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+/// Execute one user turn: build prompt, loop chatCompletion + tool calls,
+/// run guards / validation / contract hooks, and surface output to stdout or TUI.
 async fn handle_turn(prompt_in: &str, session: &AgentSession) {
     // Reset early-stop bookkeeping for a fresh turn.
     session.mutable.lock().early_stop.new_turn();
@@ -238,7 +269,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 model_name: &snapshot.1.model.name,
                 base_url: &snapshot.1.model.base_url,
                 api_key: snapshot.1.model.api_key.clone(),
-                timeout: Duration::from_secs(snapshot.1.model.timeout),
+                timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
                 temp_adapt: snapshot.1.features.temp_adapt,
                 conversation: &snapshot.0,
                 tools: Vec::new(),
@@ -273,7 +304,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
                         session.mutable.lock().history
                             .push(json!({"role": "assistant", "content": content}));
-                        println!("{}", tui::render_markdown(content));
+                        let fs_handle = session.mutable.lock().fullscreen.clone();
+                        if let Some(fs) = fs_handle {
+                            fs.add_chat(itsy::fullscreen::ChatRole::Assistant, content.to_string());
+                        } else {
+                            println!("{}", tui::render_markdown(content));
+                        }
                     }
                 }
             }
@@ -368,9 +404,16 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
 
     // 6) Maybe pre-compact the history before the first call.
     {
-        let mut locked = session.mutable.lock();
-        if itsy::session::compaction::maybe_compact(&mut locked.history) {
-            println!("{}", tui::compacted(locked.history.len() as u32));
+        let compacted_len = {
+            let mut locked = session.mutable.lock();
+            if itsy::session::compaction::maybe_compact(&mut locked.history) {
+                Some(locked.history.len() as u32)
+            } else {
+                None
+            }
+        };
+        if let Some(n) = compacted_len {
+            emit_line(session, &tui::compacted(n));
         }
     }
 
@@ -390,7 +433,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
     // 7) Main while-loop.
     loop {
         if state.tool_calls_this_turn >= state.max_tool_calls {
-            println!("\n  \x1b[33m⚠ Reached tool call limit\x1b[0m");
+            emit_line(session, "\n  \x1b[33m⚠ Reached tool call limit\x1b[0m");
             break;
         }
 
@@ -399,7 +442,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         // the model fire off another one.
         if itsy::interrupt::pending() > 0 {
             itsy::interrupt::take();
-            println!("\n  \x1b[33m⚠ Interrupted\x1b[0m");
+            emit_line(session, "\n  \x1b[33m⚠ Interrupted\x1b[0m");
             break;
         }
 
@@ -468,7 +511,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             model_name: &cfg.model.name,
             base_url: &cfg.model.base_url,
             api_key: cfg.model.api_key.clone(),
-            timeout: Duration::from_secs(cfg.model.timeout),
+            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
             temp_adapt: cfg.features.temp_adapt,
             conversation: &hist,
             tools,
@@ -509,7 +552,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         let Some(data) = data else {
             session.mutable.lock().trace
                 .record_error("chat_completion", "no response from model");
-            println!("  \x1b[31m✗ No response from model\x1b[0m");
+            emit_line(session, "  \x1b[31m✗ No response from model\x1b[0m");
             break;
         };
         record_usage(&data, session, false);
@@ -540,8 +583,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         if state.note_response_and_check_stuck(response_content, &tool_calls) {
             if stuck_recoveries_used < MAX_STUCK_RECOVERIES {
                 stuck_recoveries_used += 1;
-                println!(
-                    "\n  \x1b[33m⚠ stuck — same response 3× in a row, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"
+                emit_line(
+                    session,
+                    &format!("\n  \x1b[33m⚠ stuck — same response 3× in a row, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"),
                 );
                 session.mutable.lock().history.push(json!({
                     "role": "user",
@@ -557,8 +601,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 state.recent_response_sigs.clear();
                 continue;
             }
-            println!(
-                "\n  \x1b[31m⚠ stuck — same response 3× in a row after recovery, ending turn\x1b[0m"
+            emit_line(
+                session,
+                "\n  \x1b[31m⚠ stuck — same response 3× in a row after recovery, ending turn\x1b[0m",
             );
             break;
         }
@@ -617,7 +662,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             if let Some(GuardAction::Inject { ref message }) = state.check_quality_monitor(
                 &tool_calls, &known, &mut session.mutable.lock().history,
             ) {
-                eprintln!("  \x1b[33m\u{26a0} {message}\x1b[0m");
+                emit_err(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
                 continue;
             }
 
@@ -650,7 +695,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                 json!({})
                             }
                         } else {
-                            eprintln!("  \x1b[31m✗ Failed to parse args for {name}\x1b[0m");
+                            emit_err(session, &format!("  \x1b[31m✗ Failed to parse args for {name}\x1b[0m"));
                             json!({})
                         }
                     }
@@ -676,7 +721,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if let Some(GuardAction::Inject { ref message }) = state.check_contract_gate(
                     &name, is_mutating, &id, &mut session.mutable.lock().history,
                 ) {
-                    println!("  \x1b[33m\u{26a0} {message}\x1b[0m");
+                    emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
                     continue;
                 }
 
@@ -697,7 +742,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if name == "patch" || name == "read_and_patch" {
                     if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
                         if let Some(signal) = session.mutable.lock().early_stop.check_patch_blocked(path) {
-                            println!("  \x1b[33m⚡ {}\x1b[0m", signal.message);
+                            emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                             session.mutable.lock().history.push(json!({
                                 "role": "tool",
                                 "tool_call_id": id,
@@ -886,7 +931,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         old_str,
                         new_str,
                     ) {
-                        println!("  \x1b[33m⚡ {}\x1b[0m", signal.message);
+                        emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                         session.mutable.lock().history
                             .push(json!({"role": "user", "content": signal.injection}));
                         // Force model to rewrite — break out of the inner tool loop.
@@ -967,12 +1012,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                 .unwrap_or(0)
                                 > 0
                             {
-                                println!(
-                                    "{}",
-                                    tui::improvement_fixed(
+                                emit_line(
+                                    session,
+                                    &tui::improvement_fixed(
                                         &file_path,
                                         state.improvement_attempts[&file_path]
-                                    )
+                                    ),
                                 );
                                 state.improvement_attempts.insert(file_path.clone(), 0);
                             }
@@ -1012,13 +1057,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                 .and_modify(|n| *n += 1)
                                 .or_insert(1);
                             let attempt_n = state.improvement_attempts[&file_path];
-                            println!(
-                                "{}",
-                                tui::improvement_loop(
+                            emit_line(
+                                session,
+                                &tui::improvement_loop(
                                     &errors,
                                     attempt_n,
                                     MAX_IMPROVE_ITERATIONS
-                                )
+                                ),
                             );
                             session.shared.write().token_monitor.record_compaction();
                             let test_hint = if !itsy::model::prompts::get_test_runner_context(&session.ro.cwd).is_empty()
@@ -1065,8 +1110,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                     governor_strategy.instruction.clone(),
                                 )
                             };
-                            println!("  \x1b[33m◇ DECOMPOSE: {reason}\x1b[0m");
-                            println!("  \x1b[90m  Strategy: {kind}\x1b[0m");
+                            emit_line(session, &format!("  \x1b[33m◇ DECOMPOSE: {reason}\x1b[0m"));
+                            emit_line(session, &format!("  \x1b[90m  Strategy: {kind}\x1b[0m"));
                             state.improvement_attempts.insert(file_path.clone(), 0);
                             session.mutable.lock().history.push(json!({
                                 "role": "user",
@@ -1143,9 +1188,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             );
                             (g.kind, g.reason, g.instruction)
                         });
-                        println!(
-                            "  \x1b[33m◇ DECOMPOSE bash: {}\x1b[0m",
-                            strategy.1
+                        emit_line(
+                            session,
+                            &format!("  \x1b[33m◇ DECOMPOSE bash: {}\x1b[0m", strategy.1),
                         );
                         session.mutable.lock().history.push(json!({
                             "role": "user",
@@ -1171,7 +1216,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         .unwrap_or_else(|| if result.get("error").is_none() { 0 } else { 2 });
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(signal) = session.mutable.lock().early_stop.record_bash_result(exit_code, command) {
-                        println!("  \x1b[33m⚡ {}\x1b[0m", signal.message);
+                        emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                         session.mutable.lock().history
                             .push(json!({"role": "user", "content": signal.injection}));
                         break;
@@ -1188,7 +1233,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 batch_had_active_bash, batch_had_fresh_read,
                 session,
             ) {
-                println!("  \x1b[33m\u{26a0} {message}\x1b[0m");
+                emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             }
 
             // Loop back to chat_completion — model may want to call more tools.
@@ -1220,7 +1265,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             if n <= MAX_EMPTY_RETRIES {
                 state.force_disable_thinking = true;
                 state.empty_retry_injected = true;
-                println!("  \x1b[33m⚠ Model returned empty response — retrying ({n}/{MAX_EMPTY_RETRIES}) with thinking disabled\x1b[0m");
+                emit_line(session, &format!("  \x1b[33m⚠ Model returned empty response — retrying ({n}/{MAX_EMPTY_RETRIES}) with thinking disabled\x1b[0m"));
                 session.mutable.lock().history.push(json!({
                     "role": "assistant",
                     "content": content_opt.clone().unwrap_or_default(),
@@ -1232,7 +1277,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 continue;
             }
             // Exhausted retries: surface to user, stop spinning.
-            println!("  \x1b[31m✗ Model returned empty responses {n} times — giving up on this turn.\x1b[0m");
+            emit_line(session, &format!("  \x1b[31m✗ Model returned empty responses {n} times — giving up on this turn.\x1b[0m"));
             session.mutable.lock().trace.record_error("empty_response", &format!("{n} consecutive empty responses"));
             session.mutable.lock().history.push(json!({
                 "role": "assistant",
@@ -1268,14 +1313,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         if let Some(GuardAction::Inject { ref message }) = state.check_text_only_streak(
             content_opt.as_deref(), &mut session.mutable.lock().history,
         ) {
-            println!("  \x1b[33m\u{26a0} {message}\x1b[0m");
+            emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
         }
 
         // Contract close-the-loop guard: refuse to end turn with unclosed assertions.
         if let Some(GuardAction::Inject { ref message }) = state.check_contract_close_loop(
             content_opt.as_deref(), &mut session.mutable.lock().history,
         ) {
-            println!("  \x1b[33m\u{26a0} {message}\x1b[0m");
+            emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             continue;
         }
         // Stream/print the final response.
@@ -1303,11 +1348,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             if let Some(ref fs) = fs_handle {
                 fs.set_streaming(true);
             }
+            let timeout_secs = itsy::settings::get().request_timeout_ms.div_ceil(1000).max(1);
             if let Some(out) = stream_final_response(
                 &cfg.model.name,
                 &cfg.model.base_url,
                 cfg.model.api_key.as_deref(),
-                cfg.model.timeout,
+                timeout_secs,
                 &hist,
                 Some(&mut early),
                 |tok| {
@@ -1338,7 +1384,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
     // sees the model's own scoreboard alongside its text reply.
     if itsy::settings::get().contract {
         if let Some(c) = itsy::session::contract::current() {
-            println!("{}", tui::render_contract(&c));
+            emit_line(session, &tui::render_contract(&c));
         }
     }
 
@@ -1354,12 +1400,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
     }
 
     if state.tool_calls_this_turn > 0 {
-        println!("{}", tui::turn_summary(state.tool_calls_this_turn));
+        emit_line(session, &tui::turn_summary(state.tool_calls_this_turn));
 
         // Auto-commit (Feature: git.auto_commit).
         let auto_commit = itsy::settings::get().auto_commit;
         if auto_commit {
-            try_auto_commit(&session.ro.cwd, &user_msg, &state.edited_files).await;
+            try_auto_commit(session, &session.ro.cwd, &user_msg, &state.edited_files).await;
         }
     }
 
@@ -1476,7 +1522,7 @@ fn print_tool_result(name: &str, result: &Value, elapsed_ms: u64, verbose: bool)
     }
 }
 
-async fn try_auto_commit(cwd: &Path, task: &str, edited: &[String]) {
+async fn try_auto_commit(session: &AgentSession, cwd: &Path, task: &str, edited: &[String]) {
     let status = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(cwd)
@@ -1498,7 +1544,10 @@ async fn try_auto_commit(cwd: &Path, task: &str, edited: &[String]) {
         .map(|s| s.success())
         .unwrap_or(false)
     {
-        println!("  \x1b[32m✓ git commit: {}\x1b[0m", itsy::executor::truncate_short(&msg, 60));
+        emit_line(
+            session,
+            &format!("  \x1b[32m✓ git commit: {}\x1b[0m", itsy::executor::truncate_short(&msg, 60)),
+        );
     }
 }
 
@@ -1633,11 +1682,14 @@ async fn run_evaluator_consensus(
         label: "consensus".into(),
     };
 
-    println!(
-        "  \x1b[36m◆ evaluator round 1: main={} ({} finding(s)), second_opinion={} ({} finding(s)) → synth passed={}\x1b[0m",
-        if r_main.passed { "pass" } else { "fail" }, r_main.findings.len(),
-        if r_second.passed { "pass" } else { "fail" }, r_second.findings.len(),
-        current.passed,
+    emit_line(
+        session,
+        &format!(
+            "  \x1b[36m◆ evaluator round 1: main={} ({} finding(s)), second_opinion={} ({} finding(s)) → synth passed={}\x1b[0m",
+            if r_main.passed { "pass" } else { "fail" }, r_main.findings.len(),
+            if r_second.passed { "pass" } else { "fail" }, r_second.findings.len(),
+            current.passed,
+        ),
     );
 
     // Rounds 2-3: one-shot reviews of the merged synthesis.
@@ -1650,19 +1702,19 @@ async fn run_evaluator_consensus(
 
         match (main_revised, second_revised) {
             (None, None) => {
-                println!("  \x1b[36m◆ evaluator round {round}: both accept — consensus reached\x1b[0m");
+                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: both accept — consensus reached\x1b[0m"));
                 break;
             }
             (Some(r), None) => {
-                println!("  \x1b[36m◆ evaluator round {round}: main revised, second_opinion accepted\x1b[0m");
+                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: main revised, second_opinion accepted\x1b[0m"));
                 current = r;
             }
             (None, Some(r)) => {
-                println!("  \x1b[36m◆ evaluator round {round}: second_opinion revised, main accepted\x1b[0m");
+                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: second_opinion revised, main accepted\x1b[0m"));
                 current = r;
             }
             (Some(a), Some(b)) => {
-                println!("  \x1b[36m◆ evaluator round {round}: both revised — merging\x1b[0m");
+                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: both revised — merging\x1b[0m"));
                 current = EvaluatorRoundResult {
                     passed: a.passed && b.passed,
                     findings: merge_findings(&a.findings, &b.findings),
@@ -1872,15 +1924,20 @@ async fn run_evaluator_round(
     const MAX_BASH_REPETITION: usize = 3;
     let mut recent_bash: std::collections::VecDeque<(String, String)> = Default::default();
 
-    println!("\n  \x1b[36m◆ evaluator round [{label}] starting ({} assertions, model={})\x1b[0m",
-        contract.assertions.len(), model_name);
+    emit_line(
+        session,
+        &format!(
+            "\n  \x1b[36m◆ evaluator round [{label}] starting ({} assertions, model={})\x1b[0m",
+            contract.assertions.len(), model_name,
+        ),
+    );
 
     for turn in 0..MAX_TURNS {
         let ctx = itsy::model_client::ChatContext {
             model_name,
             base_url,
             api_key: api_key.map(String::from),
-            timeout: Duration::from_secs(config.model.timeout),
+            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
             temp_adapt: config.features.temp_adapt,
             conversation: &history,
             tools: tools.clone(),
@@ -1892,7 +1949,7 @@ async fn run_evaluator_round(
         let Some(response) = itsy::model_client::chat_completion(&ctx).await else {
             // #4: API failure is a verdict, not a silent return. The safety
             // net would otherwise be bypassed on evaluator outages.
-            println!("  \x1b[31m✗ evaluator [{label}] API call failed — treating as fail\x1b[0m");
+            emit_line(session, &format!("  \x1b[31m✗ evaluator [{label}] API call failed — treating as fail\x1b[0m"));
             return EvaluatorRoundResult {
                 passed: false,
                 findings: vec![format!("evaluator [{label}] API call failed; verdict unrecorded")],
@@ -1929,7 +1986,7 @@ async fn run_evaluator_round(
                 continue;
             }
             // #4: out of turns with no verdict is also a verdict.
-            println!("  \x1b[33m⚠ evaluator [{label}] reached turn limit without verdict\x1b[0m");
+            emit_line(session, &format!("  \x1b[33m⚠ evaluator [{label}] reached turn limit without verdict\x1b[0m"));
             return EvaluatorRoundResult {
                 passed: false,
                 findings: vec!["evaluation inconclusive: turn limit reached without verdict".into()],
@@ -1963,7 +2020,7 @@ async fn run_evaluator_round(
                         .get("command")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    println!("  \x1b[36m  eval$ {}\x1b[0m", cmd);
+                    emit_line(session, &format!("  \x1b[36m  eval$ {}\x1b[0m", cmd));
                     let out = evaluator_run_bash(cmd, &cwd);
                     recent_bash.push_back((cmd.to_string(), out.clone()));
                     while recent_bash.len() > MAX_BASH_REPETITION {
@@ -1977,13 +2034,13 @@ async fn run_evaluator_round(
                 }
                 "read_original" => {
                     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("  \x1b[36m  eval$ read_original {}\x1b[0m", path);
+                    emit_line(session, &format!("  \x1b[36m  eval$ read_original {}\x1b[0m", path));
                     compared_paths.insert(canonical_compare_key(path, &cwd));
                     evaluator_read_original(path, &cwd)
                 }
                 "diff_from_original" => {
                     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    println!("  \x1b[36m  eval$ diff_from_original {}\x1b[0m", path);
+                    emit_line(session, &format!("  \x1b[36m  eval$ diff_from_original {}\x1b[0m", path));
                     compared_paths.insert(canonical_compare_key(path, &cwd));
                     evaluator_diff_from_original(path, &cwd)
                 }
@@ -2035,9 +2092,12 @@ async fn run_evaluator_round(
             && recent_bash.iter().all(|p| p == &recent_bash[0])
         {
             let (cmd, _) = &recent_bash[0];
-            println!(
-                "  \x1b[33m⚠ evaluator [{label}] stuck repeating `{}` — short-circuiting\x1b[0m",
-                cmd.chars().take(80).collect::<String>(),
+            emit_line(
+                session,
+                &format!(
+                    "  \x1b[33m⚠ evaluator [{label}] stuck repeating `{}` — short-circuiting\x1b[0m",
+                    cmd.chars().take(80).collect::<String>(),
+                ),
             );
             return EvaluatorRoundResult {
                 passed: false,
@@ -2063,10 +2123,13 @@ async fn run_evaluator_round(
                         .map(|p| format!("    · {p}"))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    println!(
-                        "  \x1b[33m⚠ [{label}] overriding passed verdict — evaluator did not \
-                         compare originals on {} edited file(s):\n{}\x1b[0m",
-                        missing.len(), list,
+                    emit_line(
+                        session,
+                        &format!(
+                            "  \x1b[33m⚠ [{label}] overriding passed verdict — evaluator did not \
+                             compare originals on {} edited file(s):\n{}\x1b[0m",
+                            missing.len(), list,
+                        ),
                     );
                     findings.insert(0, format!(
                         "evaluation invalid: passed verdict without diff_from_original \
@@ -2081,7 +2144,7 @@ async fn run_evaluator_round(
     }
 
     // Turn budget exhausted without a verdict — treat as inconclusive fail.
-    println!("  \x1b[33m⚠ evaluator [{label}] exhausted turns without reaching verdict\x1b[0m");
+    emit_line(session, &format!("  \x1b[33m⚠ evaluator [{label}] exhausted turns without reaching verdict\x1b[0m"));
     EvaluatorRoundResult {
         passed: false,
         findings: vec!["evaluation inconclusive: turn limit reached".into()],
@@ -2107,11 +2170,11 @@ fn canonical_compare_key(path: &str, cwd: &str) -> String {
 
 fn evaluator_emit_result(passed: bool, findings: &[String], session: &AgentSession) {
     if passed {
-        println!("  \x1b[32m✓ evaluator passed — all assertions confirmed\x1b[0m");
+        emit_line(session, "  \x1b[32m✓ evaluator passed — all assertions confirmed\x1b[0m");
     } else {
-        println!("  \x1b[31m✗ evaluator failed — {} finding(s)\x1b[0m", findings.len());
+        emit_line(session, &format!("  \x1b[31m✗ evaluator failed — {} finding(s)\x1b[0m", findings.len()));
         for f in findings {
-            println!("    · {f}");
+            emit_line(session, &format!("    · {f}"));
         }
         let findings_text = findings.join("\n  · ");
         session.mutable.lock().history.push(json!({
@@ -2321,7 +2384,7 @@ async fn run_eval(config: &Config, suite_name: &str) -> i32 {
                             model_name: &cfg.model.name,
                             base_url: &cfg.model.base_url,
                             api_key: cfg.model.api_key.clone(),
-                            timeout: Duration::from_secs(cfg.model.timeout),
+                            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
                             temp_adapt: cfg.features.temp_adapt,
                             conversation: &conv,
                             tools: get_all_tools(&cfg, None, &ToolDeps::default()),
@@ -2351,7 +2414,7 @@ async fn run_eval(config: &Config, suite_name: &str) -> i32 {
                             model_name: &cfg.model.name,
                             base_url: &cfg.model.base_url,
                             api_key: cfg.model.api_key.clone(),
-                            timeout: Duration::from_secs(cfg.model.timeout),
+                            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
                             temp_adapt: cfg.features.temp_adapt,
                             conversation: &conv,
                             tools: Vec::new(),
@@ -2619,13 +2682,13 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
 /// task drains, dispatching to `handle_turn` / `handle_command` like the
 /// classic REPL does.
 async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
-    use itsy::fullscreen::{Fullscreen, Theme};
+    use itsy::fullscreen::Fullscreen;
     use tokio::sync::mpsc;
 
     // Build the renderer and stash it on the session so executor + handle_turn
     // can route their output (diffs, tool indicators, streamed tokens).
     let theme_name = session.shared.read().config.tui.theme.clone();
-    let fs = Arc::new(Fullscreen::with_theme(Theme::from_name(&theme_name)));
+    let fs = Arc::new(Fullscreen::with_theme_name(&theme_name));
     {
         // Seed the status bar from the current config + cwd.
         let settings = itsy::settings::get();
@@ -2699,8 +2762,24 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
                 }
             }
         } else {
-            handle_turn(&payload, &session).await;
-            persist_session_after_turn(&session);
+            fs.set_busy(true);
+            let quit_watch = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if fs.state.lock().quit {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = handle_turn(&payload, &session) => {
+                    persist_session_after_turn(&session);
+                }
+                _ = quit_watch => {
+                    break;
+                }
+            }
+            fs.set_busy(false);
         }
     }
 
@@ -2893,16 +2972,13 @@ async fn main() -> Result<()> {
         || cli.non_interactive
         || !std::io::IsTerminal::is_terminal(&std::io::stdin());
 
-    // Prefix every stdout/stderr line with a wall-clock timestamp in
-    // non-interactive / classic modes (bench, scripts, piped runs). Skipped
-    // when the fullscreen TUI will own the terminal — timestamps would
-    // corrupt ratatui's cursor positioning and ANSI sequences.
-    if non_interactive || cli.classic || cli.mcp {
-        // MCP mode speaks JSON-RPC over stdio — timestamps would break the
-        // protocol. Only enable for the human-facing non-interactive modes.
-        if !cli.mcp {
-            install_timestamped_stdout();
-        }
+    // Mirror stdout/stderr lines into the timestamped session log in
+    // non-interactive modes (bench, scripts, piped runs). Skipped in MCP mode
+    // (speaks JSON-RPC over stdio), fullscreen TUI (owns raw terminal), and
+    // interactive `--classic` mode (line-buffered redirection hides partial
+    // interactive prompts like `> ` until newline).
+    if non_interactive && !cli.mcp {
+        install_timestamped_stdout();
     }
 
     // First-launch / explicit `--init`: run the interactive wizard before
@@ -2972,8 +3048,19 @@ async fn main() -> Result<()> {
     let _ = mcp_bridge.start().await;
     let graph_ok = mcp_bridge.init_code_graph(env!("CARGO_PKG_VERSION")).await;
 
+    let use_fullscreen = !cli.classic
+        && !itsy::settings::get().tui_classic
+        && !cli.non_interactive
+        && cli.prompt.is_none()
+        && cli.positional.iter().all(|s| s.trim().is_empty())
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
+
     // Welcome banner reflects the actual state of the native code graph.
-    println!("{}", tui::render_welcome(graph_ok));
+    // Skipped when launching fullscreen TUI (which renders its own welcome screen).
+    if !use_fullscreen {
+        println!("{}", tui::render_welcome(graph_ok));
+    }
 
     let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone(), true));
 
@@ -2993,12 +3080,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Default to the fullscreen ratatui REPL. Fall back to the classic
-    // line-based REPL when `--classic` / `[tui].classic` is set or stdio isn't a TTY.
-    let use_fullscreen = !cli.classic
-        && !itsy::settings::get().tui_classic
-        && io::stdin().is_terminal()
-        && io::stdout().is_terminal();
     let res = if use_fullscreen {
         run_fullscreen_repl(session.clone()).await
     } else {
