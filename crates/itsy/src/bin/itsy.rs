@@ -73,9 +73,12 @@ struct Cli {
     /// Provider (openai-compatible by default)
     #[arg(long)]
     provider: Option<String>,
-    /// Endpoint base URL
+    /// Endpoint base URL (or preset: ollama, lmstudio, llamacpp, vllm, openrouter, openai, anthropic, deepseek)
     #[arg(long)]
     endpoint: Option<String>,
+    /// Override detected context window in tokens (e.g. 32768 for Ollama 32k)
+    #[arg(long, value_name = "TOKENS")]
+    context_window: Option<u32>,
     /// Single prompt for non-interactive mode
     #[arg(short = 'p', long)]
     prompt: Option<String>,
@@ -1743,29 +1746,16 @@ async fn run_eval(config: &Config, suite_name: &str) -> i32 {
 
 // ── Boot helpers ─────────────────────────────────────────────────────────────
 
-/// Probe the llama-server /props endpoint for the configured context window.
-/// Returns `None` when the server doesn't expose /props (non-llama backends).
+/// Probe the server for the active runtime context window using
+/// [`itsy::providers_detect::probe_context_window`] (llama.cpp `/props`,
+/// Ollama `/api/ps` and `/api/show`, and OpenAI-compatible `/models`).
 async fn probe_context_window(config: &Config) -> Option<u32> {
-    let base_url = &config.model.base_url;
-    // Strip /v1 suffix — /props lives at the root of the llama.cpp HTTP server.
-    let root = base_url
-        .trim_end_matches('/')
-        .strip_suffix("/v1")
-        .unwrap_or(base_url.trim_end_matches('/'));
-    let url = format!("{root}/props");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .ok()?;
-    let headers = itsy::config::build_auth_headers(config);
-    let resp = client.get(&url).headers(headers).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let data: serde_json::Value = resp.json().await.ok()?;
-    data.pointer("/default_generation_settings/n_ctx")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as u32)
+    itsy::providers_detect::probe_context_window(
+        &config.model.base_url,
+        &config.model.name,
+        config.model.api_key.as_deref(),
+    )
+    .await
 }
 
 fn build_session(
@@ -2095,15 +2085,42 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
 /// Build [`Config`] and [`Flags`] from CLI args, then merge everything into
 /// global [`Settings`]. Exits the process on errors (missing model, bad --set).
 fn build_config_and_settings(cli: &Cli) -> (Config, Flags) {
+    let mut endpoint_override = cli.endpoint.clone();
+    // Allow `--provider ollama|lmstudio|llamacpp|vllm|...` (or `--endpoint ollama`)
+    // to resolve to the preset's default endpoint automatically.
+    if let Some(ref ep) = endpoint_override {
+        if let Some(preset) = itsy::providers_detect::preset_by_id(ep) {
+            if !preset.default_url.is_empty() {
+                endpoint_override = Some(if preset.id == "ollama" {
+                    itsy::providers_detect::default_ollama_base_url()
+                } else {
+                    preset.default_url.to_string()
+                });
+            }
+        }
+    } else if let Some(ref prov) = cli.provider {
+        if let Some(preset) = itsy::providers_detect::preset_by_id(prov) {
+            if !preset.default_url.is_empty() {
+                endpoint_override = Some(if preset.id == "ollama" {
+                    itsy::providers_detect::default_ollama_base_url()
+                } else {
+                    preset.default_url.to_string()
+                });
+            }
+        }
+    }
     let flags = Flags {
         model: cli.model.clone(),
         provider: cli.provider.clone(),
-        endpoint: cli.endpoint.clone(),
-        base_url: cli.endpoint.clone(),
+        endpoint: endpoint_override.clone(),
+        base_url: endpoint_override,
         classic: cli.classic,
         verbose: cli.verbose,
     };
     let mut config = load_config(&flags);
+    if let Some(win) = cli.context_window {
+        config.context.detected_window = win;
+    }
 
     if let Some(m) = cli.second_opinion_model.clone() {
         config.second_opinion.model = Some(m);
@@ -2326,10 +2343,19 @@ async fn main() -> Result<()> {
 
     let _reachable = check_endpoint(&mut config).await;
 
-    // Auto-detect context window from llama-server /props endpoint.
-    // Falls back to the configured value when the server doesn't expose /props.
-    if let Some(n_ctx) = probe_context_window(&config).await {
-        config.context.detected_window = n_ctx;
+    // Auto-detect active runtime context window from the server unless
+    // explicitly pinned via `--context-window`. For Ollama endpoints whose
+    // model is not loaded yet, default to 32k instead of the generic 128k
+    // fallback so local VRAM-capped Ollama configs never overflow context.
+    if cli.context_window.is_none() {
+        if let Some(n_ctx) = probe_context_window(&config).await {
+            config.context.detected_window = n_ctx;
+        } else if (itsy::providers_detect::is_ollama_url(&config.model.base_url)
+            || config.model.provider.eq_ignore_ascii_case("ollama"))
+            && config.context.detected_window == 128_000
+        {
+            config.context.detected_window = 32_768;
+        }
     }
     // Keep global settings in sync with the probed context window.
     itsy::settings::update(|s| {

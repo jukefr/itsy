@@ -50,7 +50,7 @@ pub fn thinking_budget(task_type: &str, message_len: usize) -> u32 {
 // without false-matching e.g. `gpt-4o3-something`.
 static REASONING_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(^|[/\-_])(o1|o3|o4|qwen3|qwq|deepseek-r|deepseek-v3-reason|claude-3-7|claude-4)",
+        r"(?i)(^|[/\-_])(o1|o3|o4|qwen3|qwq|mimo|deepseek-r|deepseek-v3-reason|claude-3-7|claude-4)",
     )
     .expect("reasoning model regex compiles")
 });

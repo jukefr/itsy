@@ -107,58 +107,46 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
 
 async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
     if rest.is_empty() {
-        let (model_name, base_url, headers) = {
+        let (model_name, base_url, api_key) = {
             let cfg = ctx.config.lock();
             (
                 cfg.model.name.clone(),
                 cfg.model.base_url.clone(),
-                crate::config::build_auth_headers(&cfg),
+                cfg.model.api_key.clone(),
             )
         };
         let display_url = crate::config::redact_url_credentials(&base_url);
         let mut out = format!("  Current: {}\n  Endpoint: {}\n\n", model_name, display_url);
-        out.push_str("  Fetching available models... ");
-
-        let url = format!("{}/models", base_url.trim_end_matches('/'));
-        match reqwest::Client::new()
-            .get(&url)
-            .headers(headers)
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(data) => {
-                    let models = data
-                        .get("data")
-                        .or_else(|| data.get("models"))
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    out.push_str(&format!("{} found\n\n", models.len()));
-                    for m in &models {
-                        let id = m
-                            .get("id")
-                            .or_else(|| m.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let marker = if id == model_name { " ← active" } else { "" };
-                        out.push_str(&format!("    {id}{marker}\n"));
-                    }
-                    out.push_str("\n  Switch: /model <name>\n");
-                }
-                Err(e) => out.push_str(&format!("error: {e}\n")),
-            },
-            Ok(resp) => out.push_str(&format!("failed (HTTP {})\n", resp.status().as_u16())),
-            Err(e) => out.push_str(&format!("error: {e}\n")),
+        let models =
+            crate::providers_detect::fetch_models_for_endpoint(&base_url, api_key.as_deref()).await;
+        if models.is_empty() {
+            out.push_str("  No models returned by endpoint.\n\n");
+        } else {
+            out.push_str(&format!("  Available models ({}):\n", models.len()));
+            for id in &models {
+                let marker = if id == &model_name { " ← active" } else { "" };
+                out.push_str(&format!("    {id}{marker}\n"));
+            }
+            out.push_str("\n  Switch: /model <name>\n\n");
         }
-        out.push('\n');
         out
     } else {
         let new_model = rest.join(" ");
-        let mut cfg = ctx.config.lock();
-        cfg.model.name = new_model.clone();
+        let (base_url, api_key) = {
+            let mut cfg = ctx.config.lock();
+            cfg.model.name = new_model.clone();
+            (cfg.model.base_url.clone(), cfg.model.api_key.clone())
+        };
         crate::settings::update(|s| s.model_name = new_model.clone());
+        // Refresh context window from the server when switching models.
+        if let Some(n_ctx) =
+            crate::providers_detect::probe_context_window(&base_url, &new_model, api_key.as_deref())
+                .await
+        {
+            ctx.config.lock().context.detected_window = n_ctx;
+            crate::settings::update(|s| s.detected_window = n_ctx);
+            return format!("  ✓ Switched to {new_model} (context: {n_ctx})\n\n");
+        }
         format!("  ✓ Switched to {new_model}\n\n")
     }
 }
@@ -166,14 +154,45 @@ async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
 fn cmd_endpoint(ctx: &CommandCtx, rest: &[&str]) -> String {
     if rest.is_empty() {
         let cfg = ctx.config.lock();
+        let presets: Vec<&str> = crate::providers_detect::PRESETS
+            .iter()
+            .filter(|p| !p.default_url.is_empty())
+            .map(|p| p.id)
+            .collect();
         format!(
-            "  Current: {}\n  Switch: /endpoint http://host:port/v1\n\n",
-            crate::config::redact_url_credentials(&cfg.model.base_url)
+            "  Current:  {}\n  Provider: {}\n  Presets:  {}\n  Switch:   /endpoint <preset|url>\n\n",
+            crate::config::redact_url_credentials(&cfg.model.base_url),
+            cfg.model.provider,
+            presets.join(", "),
         )
     } else {
-        let normalized = crate::config::normalize_base_url(rest[0]);
+        let arg = rest[0];
+        let (provider_id, normalized, preset_ctx) =
+            if let Some(preset) = crate::providers_detect::preset_by_id(arg) {
+                let url = if preset.id == "ollama" {
+                    crate::providers_detect::default_ollama_base_url()
+                } else {
+                    preset.default_url.to_string()
+                };
+                (Some(preset.id.to_string()), url, preset.default_context_window)
+            } else {
+                let url = crate::config::normalize_base_url(arg);
+                let inferred = crate::providers_detect::preset_for_url(&url);
+                (
+                    inferred.map(|p| p.id.to_string()),
+                    url,
+                    inferred.and_then(|p| p.default_context_window),
+                )
+            };
         let mut cfg = ctx.config.lock();
         cfg.model.base_url = normalized.clone();
+        if let Some(pid) = provider_id {
+            cfg.model.provider = pid;
+        }
+        if let Some(win) = preset_ctx {
+            cfg.context.detected_window = win;
+            crate::settings::update(|s| s.detected_window = win);
+        }
         crate::settings::update(|s| s.base_url = normalized.clone());
         format!(
             "  ✓ Endpoint: {}\n\n",

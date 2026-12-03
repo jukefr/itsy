@@ -103,7 +103,13 @@ pub static KNOWN_PROFILES: Lazy<HashMap<&'static str, Profile>> = Lazy::new(|| {
         tq: 0.72, if_: 0.74, cq: 0.68,
     });
 
-    // ── Qwen ─────────────────────────────────────────────────────────
+    // ── MiMo / Qwen ──────────────────────────────────────────────────
+    m.insert("mimo", prof! {
+        ctx: 32768, out: 8192, tools: true, fmt: "native",
+        s: &["reasoning","code_generation","tool_use"],
+        w: &["verbosity"],
+        tq: 0.84, if_: 0.84, cq: 0.82,
+    });
     m.insert("qwen3", prof! {
         ctx: 32768, out: 8192, tools: true, fmt: "hermes",
         s: &["reasoning","code_generation","planning"],

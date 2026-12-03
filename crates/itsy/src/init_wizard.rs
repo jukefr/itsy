@@ -4,38 +4,31 @@
 //! prompting.
 
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
 
 use anyhow::Result;
 use once_cell::sync::Lazy;
 use regex::Regex;
-use serde::Deserialize;
 
 use crate::config::{
     ConfigFile, ContextConfig, GitConfig, ModelConfig, ToolsConfig, TuiConfig,
     CURRENT_CONFIG_VERSION,
 };
 use crate::paths;
+use crate::providers_detect::{self, DetectedServer, ProviderPreset, PRESETS};
 
-#[derive(Debug, Clone, Copy)]
-struct Provider {
-    /// Display name shown in the wizard banner. Constructed but not
-    /// read in the current code path — kept for completeness so future
-    /// banner tweaks don't have to redefine the table.
-    #[allow(dead_code)]
-    name: &'static str,
-    default_url: &'static str,
-    needs_key: bool,
-}
-
-fn provider_for(choice: &str) -> (&'static str, Provider) {
-    match choice {
-        "1" => ("lmstudio", Provider { name: "LM Studio", default_url: "http://localhost:1234/v1", needs_key: false }),
-        "2" => ("ollama", Provider { name: "Ollama", default_url: "http://localhost:11434/v1", needs_key: false }),
-        "3" => ("openrouter", Provider { name: "OpenRouter", default_url: "https://openrouter.ai/api/v1", needs_key: true }),
-        "4" => ("openai", Provider { name: "OpenAI", default_url: "https://api.openai.com/v1", needs_key: true }),
-        _ => ("custom", Provider { name: "Custom", default_url: "", needs_key: false }),
+fn provider_for(choice: &str) -> (&'static str, &'static ProviderPreset) {
+    let trimmed = choice.trim();
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        if idx >= 1 && idx <= PRESETS.len() {
+            let p = &PRESETS[idx - 1];
+            return (p.id, p);
+        }
     }
+    if let Some(p) = providers_detect::preset_by_id(trimmed) {
+        return (p.id, p);
+    }
+    let custom = providers_detect::preset_by_id("custom").expect("custom preset exists");
+    (custom.id, custom)
 }
 
 fn ask(prompt: &str, default: &str) -> String {
@@ -103,7 +96,7 @@ static DENSE_RE: Lazy<Regex> =
 static REASONING_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?ix)
-        (?: (?:^|[^a-z]) (?: o1 | o3 | o4 | qwen3 | qwq | deepseek-r | deepseek-v3-reason ) (?:[^a-z]|$) )
+        (?: (?:^|[^a-z]) (?: o1 | o3 | o4 | qwen3 | qwq | mimo | deepseek-r | deepseek-v3-reason ) (?:[^a-z]|$) )
         |
         (?: claude (?: -[a-z]+ )* - (?: 3[._-]7 | 4 ) (?: [^a-z] | $ ) )
         ",
@@ -112,7 +105,7 @@ static REASONING_RE: Lazy<Regex> = Lazy::new(|| {
 });
 
 const FAMILIES: &[&str] = &[
-    "gemma", "qwen", "llama", "mistral", "phi", "deepseek", "codellama", "claude", "gpt",
+    "gemma", "qwen", "mimo", "llama", "mistral", "phi", "deepseek", "codellama", "claude", "gpt",
 ];
 
 fn quant_tier_for(marker: &str) -> &'static str {
@@ -190,74 +183,34 @@ pub fn detect_model_hints(model_name: &str) -> ModelHints {
 }
 
 // ---------------------------------------------------------------------------
-// /models probe
+// Async-to-sync helpers for interactive wizard
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct ModelsListEnvelope {
-    #[serde(default)]
-    data: Vec<ModelsListEntry>,
+fn run_async<F, T>(fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        Some(tokio::task::block_in_place(|| handle.block_on(fut)))
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        Some(rt.block_on(fut))
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct ModelsListEntry {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    context_length: Option<u32>,
-    #[serde(default)]
-    max_context_length: Option<u32>,
-    // Some servers (OpenRouter, LM Studio) nest extras like this.
-    #[serde(default)]
-    top_provider: Option<TopProvider>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TopProvider {
-    #[serde(default)]
-    context_length: Option<u32>,
-}
-
-/// Probe an OpenAI-compatible `/models` endpoint to discover the actual
-/// context length the server advertises. Returns None on network failure
-/// or when the server does not surface a context length.
+/// Probe the server for the actual runtime context length of `model_name`.
 pub async fn probe_context_window(base_url: &str, model_name: &str) -> Option<u32> {
-    let base = base_url.trim_end_matches('/');
-    let url = format!("{base}/models");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let env: ModelsListEnvelope = resp.json().await.ok()?;
-    let needle = model_name.to_lowercase();
-    // Prefer exact ID match; fall back to substring match.
-    let mut exact: Option<&ModelsListEntry> = None;
-    let mut fuzzy: Option<&ModelsListEntry> = None;
-    for entry in &env.data {
-        if let Some(id) = entry.id.as_deref() {
-            let id_l = id.to_lowercase();
-            if id_l == needle {
-                exact = Some(entry);
-                break;
-            } else if !needle.is_empty() && (id_l.contains(&needle) || needle.contains(&id_l)) {
-                fuzzy.get_or_insert(entry);
-            }
-        }
-    }
-    let pick = exact.or(fuzzy)?;
-    pick.context_length
-        .or(pick.max_context_length)
-        .or_else(|| pick.top_provider.as_ref().and_then(|tp| tp.context_length))
+    providers_detect::probe_context_window(base_url, model_name, None).await
 }
 
 fn family_default_window(family: Option<&str>, model_name_lower: &str) -> u32 {
     match family {
         Some("gemma") if model_name_lower.contains("4") => 32_768,
         Some("qwen") if model_name_lower.contains("qwen3") => 32_768,
+        Some("mimo") => 32_768,
         Some("mistral") if model_name_lower.contains("nemo") => 128_000,
         _ => 8_192,
     }
@@ -277,23 +230,32 @@ fn routing_for(window: u32) -> &'static str {
     if window <= 16_000 { "two_stage" } else { "direct" }
 }
 
-fn synchronous_probe(base_url: &str, model_name: &str) -> Option<u32> {
-    // Wizard is called from a tokio runtime context (#[tokio::main]).
-    // Use block_in_place + the current handle so we can stay synchronous
-    // here without spawning a fresh runtime.
+fn synchronous_probe(base_url: &str, model_name: &str, api_key: Option<&str>) -> Option<u32> {
     if model_name.is_empty() {
         return None;
     }
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(probe_context_window(base_url, model_name)))
-    } else {
-        // Fallback: spin up a single-thread runtime just for the probe.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        rt.block_on(probe_context_window(base_url, model_name))
+    run_async(providers_detect::probe_context_window(base_url, model_name, api_key)).flatten()
+}
+
+fn pick_model_interactive(models: &[String]) -> String {
+    if models.is_empty() {
+        return ask("  Model name (as shown by the server)", "");
     }
+    println!("\n  Available models:");
+    for (idx, m) in models.iter().take(15).enumerate() {
+        println!("    {:>2}) {m}", idx + 1);
+    }
+    if models.len() > 15 {
+        println!("    ... ({} more — type any model name directly)", models.len() - 15);
+    }
+    println!();
+    let ans = ask("  Choose model (number or name)", "1");
+    if let Ok(n) = ans.trim().parse::<usize>() {
+        if n >= 1 && n <= models.len() {
+            return models[n - 1].clone();
+        }
+    }
+    ans
 }
 
 fn print_detected(hints: &ModelHints, window: u32, source: &str) {
@@ -323,6 +285,28 @@ fn print_detected(hints: &ModelHints, window: u32, source: &str) {
     }
 }
 
+fn choose_preset_manually() -> (&'static str, &'static ProviderPreset, String, Vec<String>, Option<u32>) {
+    println!("  Providers:");
+    for (idx, preset) in PRESETS.iter().enumerate() {
+        println!("    {:>2}) {:<14} ({})", idx + 1, preset.label, preset.hint);
+    }
+    println!();
+
+    let choice = ask(&format!("  Choose provider (1-{})", PRESETS.len()), "1");
+    let (provider_id, prov) = provider_for(&choice);
+    let default_url = if prov.id == "ollama" {
+        providers_detect::default_ollama_base_url()
+    } else {
+        prov.default_url.to_string()
+    };
+    let base_url = if default_url.is_empty() {
+        ask("  Base URL (e.g. http://host:port/v1)", "http://localhost:11434/v1")
+    } else {
+        ask("  Base URL", &default_url)
+    };
+    (provider_id, prov, base_url, Vec::new(), None)
+}
+
 /// Run the wizard interactively, write the resulting config to disk, and
 /// return the populated [`ConfigFile`].
 pub fn run() -> Result<ConfigFile> {
@@ -333,43 +317,100 @@ pub fn run() -> Result<ConfigFile> {
 
     println!("\n  ⚡ itsy Setup");
     println!("  ─────────────────────────────────\n");
-    println!("  No config found at {}.", paths::config_file().display());
-    println!("  Let's create one.  (Ctrl+C cancels.)\n");
+    println!("  Config path: {}", paths::config_file().display());
+    println!("  Tip: you can change any of these later inside the TUI with Ctrl+, (/config).\n");
 
-    println!("  Providers:");
-    println!("    1) LM Studio       (local, default port 1234)");
-    println!("    2) Ollama          (local, default port 11434)");
-    println!("    3) OpenRouter      (cloud — needs API key)");
-    println!("    4) OpenAI          (cloud — needs API key)");
-    println!("    5) Custom endpoint");
-    println!();
+    // Auto-detect running local model servers (Ollama, LM Studio, llama.cpp, vLLM, Jan).
+    let detected: Vec<DetectedServer> =
+        run_async(providers_detect::detect_local_servers()).unwrap_or_default();
 
-    let choice = ask("  Choose provider (1-5)", "1");
-    let (provider_id, prov) = provider_for(&choice);
+    let (provider_id, prov, base_url, discovered_models, detected_server_ctx) =
+        if !detected.is_empty() {
+            println!("  Running local servers detected:");
+            for (idx, srv) in detected.iter().enumerate() {
+                let model_summary = if srv.models.is_empty() {
+                    "no models loaded".to_string()
+                } else {
+                    format!(
+                        "{} model(s): {}",
+                        srv.models.len(),
+                        srv.models.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                    )
+                };
+                println!("    {}) {:<12} ({}) — {}", idx + 1, srv.label, srv.base_url, model_summary);
+            }
+            let other_idx = detected.len() + 1;
+            println!("    {}) Choose another local or cloud provider\n", other_idx);
 
-    let base_url = if prov.default_url.is_empty() {
-        ask("  Base URL (e.g. http://host:port/v1)", "http://localhost:1234/v1")
+            let pick = ask(&format!("  Choose (1-{other_idx})"), "1");
+            if let Ok(n) = pick.trim().parse::<usize>() {
+                if n >= 1 && n <= detected.len() {
+                    let srv = &detected[n - 1];
+                    let p = providers_detect::preset_by_id(srv.preset_id)
+                        .expect("detected preset id exists");
+                    (
+                        p.id,
+                        p,
+                        srv.base_url.clone(),
+                        srv.models.clone(),
+                        srv.active_context_window,
+                    )
+                } else {
+                    choose_preset_manually()
+                }
+            } else {
+                choose_preset_manually()
+            }
+        } else {
+            choose_preset_manually()
+        };
+
+    let normalized_base = crate::config::normalize_base_url(&base_url);
+
+    let api_key = if prov.needs_api_key {
+        let k = ask("  API key", "");
+        if k.is_empty() {
+            println!("  ⚠ No API key entered. You can set it later in /config or via env.");
+        }
+        if k.is_empty() { None } else { Some(k) }
+    } else if !prov.is_local && ask_bool("Does your server require an API key?", false) {
+        let k = ask("  API key", "");
+        if k.is_empty() { None } else { Some(k) }
     } else {
-        ask("  Base URL", prov.default_url)
+        None
     };
 
-    let model_name = ask("  Model name (as shown by the server)", "");
+    let models = if !discovered_models.is_empty() {
+        discovered_models
+    } else {
+        run_async(providers_detect::fetch_models_for_endpoint(
+            &normalized_base,
+            api_key.as_deref(),
+        ))
+        .unwrap_or_default()
+    };
+
+    let model_name = pick_model_interactive(&models);
     if model_name.is_empty() {
-        println!("  ⚠ No model specified. /model later, or set ITSY_MODEL.");
+        println!("  ⚠ No model specified. Use /model or Ctrl+, (/config) later.");
     }
 
-    // Detect hints from the model name and probe the server for a real
-    // context length. The probe is best-effort: a network failure just
-    // falls back to the family default.
+    // Detect hints from the model name and probe the server for the active
+    // runtime context length (llama.cpp /props, Ollama /api/ps, /models).
     let hints = detect_model_hints(&model_name);
-    let normalized_base = crate::config::normalize_base_url(&base_url);
     let lower_name = model_name.to_lowercase();
     let family_default = family_default_window(hints.family.as_deref(), &lower_name);
 
-    let (detected_window, window_source) = match synchronous_probe(&normalized_base, &model_name) {
-        Some(w) => (w, "from /models"),
-        None => (family_default, "family default"),
-    };
+    let (detected_window, window_source) =
+        if let Some(w) = synchronous_probe(&normalized_base, &model_name, api_key.as_deref()) {
+            (w, "detected from server")
+        } else if let Some(w) = detected_server_ctx {
+            (w, "detected from server")
+        } else if let Some(w) = prov.default_context_window {
+            (w, "provider default")
+        } else {
+            (family_default, "family default")
+        };
 
     print_detected(&hints, detected_window, window_source);
 
@@ -386,22 +427,9 @@ pub fn run() -> Result<ConfigFile> {
         );
     }
 
-    let api_key = if prov.needs_key {
-        let k = ask("  API key", "");
-        if k.is_empty() {
-            println!("  ⚠ No API key. Set OPENAI_API_KEY in env later.");
-        }
-        if k.is_empty() { None } else { Some(k) }
-    } else if ask_bool("Does your server require an API key?", false) {
-        let k = ask("  API key", "");
-        if k.is_empty() { None } else { Some(k) }
-    } else {
-        None
-    };
-
     let auto_approve = ask_bool("Auto-approve tool calls? (no = ask each time)", false);
     let auto_commit = ask_bool("Auto-commit changes after each turn?", false);
-    let theme = ask("  Theme (dark / light)", "dark");
+    let theme = ask("  Theme (tokyo-night / catppuccin-mocha / dracula / gruvbox-dark / rose-pine / adaptive / light / minimal)", "tokyo-night");
 
     // Override prompts for the smart-detected values so users can tweak.
     let budget_str = ask(

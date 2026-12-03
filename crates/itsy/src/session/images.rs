@@ -114,6 +114,7 @@ pub fn model_supports_vision(model: &str) -> bool {
         || m.contains("gpt-5")
         || m.contains("claude")
         || m.contains("qwen")
+        || m.contains("mimo")
         || m.contains("llava")
         || m.contains("pixtral")
 }
