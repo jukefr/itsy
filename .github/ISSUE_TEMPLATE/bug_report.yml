@@ -1,0 +1,84 @@
+name: Bug report
+description: Report a TUI rendering glitch, keybinding bug, provider issue, or crash
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+
+        **If the issue is repeatable, please capture a short session recording with `itsy record`.** It logs keystrokes, terminal resizes, rendered frames, LLM turn token counts and latency, tool calls, and environment details into one redacted JSON file so the bug can be diagnosed directly:
+
+        ```bash
+        itsy record --note "short description of what you are trying"
+        # reproduce the bug, then exit (or run `/record note "pressed ctrl+, here"` inside itsy)
+        ```
+
+        You can also toggle recording from inside the TUI with `/record` (look for the red `● REC` badge in the footer).
+
+        > Recordings automatically redact API keys and secrets, but still include chat text and tool summaries unless `--no-content` is passed. Run `itsy record inspect <file>` to review the summary before attaching, or pass `--no-content` to capture only keys, sizes, timings, and metadata.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected to happen instead.
+      placeholder: e.g. Pressing Ctrl+, did not open the Settings panel, or text bled over the prompt line.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we trigger this?
+      placeholder: |
+        1. Run `itsy` with ...
+        2. Send / press ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: recording
+    attributes:
+      label: Session recording (`itsy record`)
+      description: Drag and drop the saved `itsy-report-*.json` file from `~/.config/itsy/recordings/` here, or paste the output of `itsy record inspect <file>`. Skip this if the bug happens before `itsy` starts.
+      placeholder: Drop itsy-report-*.json here or paste `itsy record inspect` output...
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: itsy version
+      description: Output of `itsy --version`
+      placeholder: itsy 0.2.2
+    validations:
+      required: true
+
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model
+      description: Local server or cloud provider, model name, and context window.
+      placeholder: e.g. Ollama, mimo-v2.6:latest, 32k context
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Terminal, shell, and desktop / WM
+      description: Terminal emulator, shell, distro, and compositor or window manager.
+      placeholder: e.g. Ghostty / Alacritty, bash, Arch Linux, Hyprland (Wayland)
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Config or extra context
+      description: Optional screenshots, redacted `~/.config/itsy/config.toml` snippets, or anything else that helps.
+    validations:
+      required: false

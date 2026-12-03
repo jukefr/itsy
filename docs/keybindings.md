@@ -6,7 +6,7 @@
 | --- | --- |
 | `/` | Open inline slash-command palette in the input box |
 | `Ctrl+P` | Toggle slash-command palette from anywhere |
-| `Ctrl+,` | Open interactive Settings & Provider panel |
+| `Ctrl+,` / `Alt+,` / `F2` | Open interactive Settings & Provider panel |
 | `Ctrl+T` | Toggle expanded model thinking / reasoning blocks |
 | `Ctrl+U` | Open Update popup (when update available and input is empty) or clear input line |
 | `Ctrl+L` | Force full terminal redraw |
@@ -56,7 +56,8 @@
 | `/share [json\|html\|md\|<path>]` | Export the current conversation |
 | `/web [on\|off]` | Toggle `web_search` and `web_fetch` tools |
 | `/auto-approve [on\|off]` | Toggle automatic tool approval |
-| `/update [install]` | Check GitHub Releases or install the latest update |
+| `/update [install]` | Check GitHub Releases or open update confirmation popup |
+| `/record [start\|stop\|note\|status\|list]` | Record session trace (`● REC`) for bug reports |
 | `/version` | Print the installed version |
 | `/help` (`/?`) | Show all slash commands |
 | `/quit` (`/q`) | Exit `itsy` |

@@ -42,6 +42,7 @@ itsy --classic                                    # line-based REPL for SSH or b
 itsy --resume                                     # resume the last session for this directory
 itsy --mcp                                        # run as an MCP JSON-RPC 2.0 server over stdio
 itsy --update                                     # download, verify, and install the latest release
+itsy record                                       # record a redacted session report for GitHub issues
 ```
 
 Inside the TUI, type `/` for commands, press `Ctrl+,` to change providers, models, context windows, or themes, and press `Ctrl+T` to toggle model reasoning blocks.
