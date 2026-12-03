@@ -340,6 +340,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         };
         let mut r = EvalRunner::new(&cfg);
@@ -370,6 +371,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         };
         let mut r = EvalRunner::new(&cfg);
@@ -407,6 +409,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         };
         let mut r = EvalRunner::new(&cfg);
@@ -438,6 +441,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         };
         let r = EvalRunner::new(&cfg);

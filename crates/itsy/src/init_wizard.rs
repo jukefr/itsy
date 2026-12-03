@@ -563,6 +563,7 @@ pub fn run() -> Result<ConfigFile> {
         dedup: Some(crate::config::DedupConfig::default()),
         plugins: Some(crate::config::PluginsConfig::default()),
         diag: Some(crate::config::DiagConfig::default()),
+        updates: Some(crate::config::UpdatesConfig::default()),
         second_opinion: None,
     };
 
@@ -622,6 +623,7 @@ pub fn write_default() -> Result<ConfigFile> {
         dedup: Some(crate::config::DedupConfig::default()),
         plugins: Some(crate::config::PluginsConfig::default()),
         diag: Some(crate::config::DiagConfig::default()),
+        updates: Some(crate::config::UpdatesConfig::default()),
         second_opinion: None,
     };
     paths::ensure_config_dirs()?;

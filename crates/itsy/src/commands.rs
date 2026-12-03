@@ -95,6 +95,7 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/auto-approve" => Ok(CommandResult::Print(cmd_auto_approve(&rest))),
         "/checkpoint" => Ok(CommandResult::Print(cmd_checkpoint(ctx, &rest))),
         "/rollback" => Ok(CommandResult::Print(cmd_rollback(ctx, &rest))),
+        "/update" => Ok(CommandResult::Print(cmd_update(&rest).await)),
         "/version" => Ok(CommandResult::Print(format!("  itsy v{}\n\n", env!("CARGO_PKG_VERSION")))),
 
         "/help" | "/?" => Ok(CommandResult::Print(help_text())),
@@ -895,6 +896,41 @@ fn cmd_plugin(ctx: &CommandCtx, rest: &[&str]) -> String {
     }
 }
 
+async fn cmd_update(rest: &[&str]) -> String {
+    let current = env!("CARGO_PKG_VERSION");
+    let install = rest.first().copied() == Some("install");
+    match crate::updater::check_github_releases(current).await {
+        Ok(Some(info)) => {
+            if install {
+                match std::env::current_exe() {
+                    Ok(exe) => match crate::updater::download_and_install_update(&info, &exe).await {
+                        Ok(dest) => format!(
+                            "  ✓ Updated itsy v{} -> v{} at {}\n  Restart itsy to run the new version.\n\n",
+                            info.current_version,
+                            info.latest_version,
+                            dest.display()
+                        ),
+                        Err(e) => format!("  ✗ Update install failed: {e}\n\n"),
+                    },
+                    Err(e) => format!("  ✗ Cannot determine executable path: {e}\n\n"),
+                }
+            } else {
+                let mut out = format!(
+                    "  Update available: v{} -> v{}\n",
+                    info.current_version, info.latest_version
+                );
+                for note in info.notes.iter().take(4) {
+                    out.push_str(&format!("    • {note}\n"));
+                }
+                out.push_str("  Run `/update install` (or `itsy --update`) to install.\n\n");
+                out
+            }
+        }
+        Ok(None) => format!("  ✓ itsy v{current} is already up to date.\n\n"),
+        Err(e) => format!("  ✗ Update check failed: {e}\n\n"),
+    }
+}
+
 fn cmd_web(rest: &[&str]) -> String {
     match rest.first().copied() {
         Some("on") | Some("enable") => {
@@ -996,6 +1032,7 @@ fn help_text() -> String {
   /auto-approve [on|off]   Toggle auto-approve
   /checkpoint [label]  Manual snapshot
   /rollback [reason]   Restore last snapshot
+  /update [install]    Check for or install updates
   /clear               Reset entire session
   /version             Show itsy version
   /quit                Exit itsy
@@ -1025,6 +1062,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         }
     }

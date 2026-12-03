@@ -376,6 +376,7 @@ mod tests {
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         }
     }

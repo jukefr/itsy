@@ -52,5 +52,6 @@ pub mod tools;
 pub mod tools_impl;
 pub mod trace_recorder;
 pub mod tui;
+pub mod updater;
 
 pub use config::Config;

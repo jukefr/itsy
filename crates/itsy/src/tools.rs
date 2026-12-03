@@ -240,6 +240,7 @@ mod tests {
             dedup: crate::config::DedupConfig::default(),
             plugins: crate::config::PluginsConfig::default(),
             diag: crate::config::DiagConfig::default(),
+            updates: crate::config::UpdatesConfig::default(),
             second_opinion: crate::config::SecondOpinionConfig::default(),
         }
     }

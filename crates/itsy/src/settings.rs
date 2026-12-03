@@ -153,6 +153,9 @@ pub struct Settings {
     pub plugin_timeout_secs: u64,
     /// Opt-in gate for project-local `<cwd>/.itsy/plugins/` (default false).
     pub plugins_allow_project: bool,
+
+    // ── updates ──────────────────────────────────────────────────
+    pub check_updates: bool,
 }
 
 impl Settings {
@@ -236,6 +239,7 @@ impl Settings {
             plugins_spec: None,
             plugin_timeout_secs: 30,
             plugins_allow_project: false,
+            check_updates: true,
         }
     }
 
@@ -399,6 +403,9 @@ impl Settings {
             "plugins.timeout_secs" => self.plugin_timeout_secs = parse_u64(value)?,
             "plugins.allow_project" => self.plugins_allow_project = parse_bool(value)?,
 
+            // updates
+            "updates.check" | "check_updates" => self.check_updates = parse_bool(value)?,
+
             unknown => return Err(format!("unknown setting `{unknown}`")),
         }
         Ok(())
@@ -505,6 +512,8 @@ pub fn from_full_config(cfg: &Config) -> Settings {
     s.debug_sigtstp = cfg.diag.debug_sigtstp;
     // tui
     s.tui_classic = cfg.tui.classic;
+    // updates
+    s.check_updates = cfg.updates.check;
     s
 }
 

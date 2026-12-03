@@ -428,6 +428,20 @@ impl SecondOpinionConfig {
     }
 }
 
+/// Automatic update check settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Check GitHub Releases in the background on interactive TUI startup.
+    #[serde(default = "default_true")]
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
+}
+
 /// Diagnostic / dev knobs that aren't worth a wizard prompt.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiagConfig {
@@ -475,6 +489,8 @@ pub struct Config {
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub diag: DiagConfig,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
     #[serde(default)]
     pub second_opinion: SecondOpinionConfig,
 }
@@ -526,6 +542,8 @@ pub struct ConfigFile {
     pub plugins: Option<PluginsConfig>,
     #[serde(default)]
     pub diag: Option<DiagConfig>,
+    #[serde(default)]
+    pub updates: Option<UpdatesConfig>,
     #[serde(default)]
     pub second_opinion: Option<SecondOpinionConfig>,
 }
@@ -720,6 +738,9 @@ impl ConfigFile {
         if let Some(v) = self.diag.clone() {
             config.diag = v;
         }
+        if let Some(v) = self.updates.clone() {
+            config.updates = v;
+        }
         if let Some(v) = self.second_opinion.clone() {
             config.second_opinion = v;
         }
@@ -748,6 +769,7 @@ impl From<&Config> for ConfigFile {
             dedup: Some(c.dedup.clone()),
             plugins: Some(c.plugins.clone()),
             diag: Some(c.diag.clone()),
+            updates: Some(c.updates.clone()),
             second_opinion: if c.second_opinion.model.is_some() || c.second_opinion.endpoint.is_some() {
                 Some(c.second_opinion.clone())
             } else {
@@ -820,6 +842,7 @@ pub fn load_config(flags: &Flags) -> Config {
         dedup: DedupConfig::default(),
         plugins: PluginsConfig::default(),
         diag: DiagConfig::default(),
+        updates: UpdatesConfig::default(),
         second_opinion: SecondOpinionConfig::default(),
     };
 
@@ -1330,6 +1353,7 @@ temp_adapt = true
             tests: Default::default(), traces: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
+            updates: Default::default(),
             second_opinion: Default::default(),
         };
         assert_eq!(resolve_api_key(&cfg).as_deref(), Some("cfg-key"));

@@ -94,6 +94,12 @@ struct Cli {
     /// Run interactive setup wizard
     #[arg(long)]
     init: bool,
+    /// Check GitHub Releases for a newer version of itsy and exit
+    #[arg(long)]
+    check_update: bool,
+    /// Download and install the latest release of itsy and exit
+    #[arg(long)]
+    update: bool,
     /// Run an eval suite (classify_accuracy, tool_selection, response_quality)
     #[arg(long, value_name = "SUITE")]
     eval: Option<String>,
@@ -2278,6 +2284,38 @@ async fn main() -> Result<()> {
     // `/logs/agent/itsy.log` under harbor, or `<traces_dir>/itsy-<ts>.log`
     // for local runs.
     itsy::session_log::init();
+
+    // Self-update / update check short-circuits before config or TUI boot.
+    if cli.check_update || cli.update {
+        let current = env!("CARGO_PKG_VERSION");
+        match itsy::updater::check_github_releases(current).await {
+            Ok(Some(info)) => {
+                println!(
+                    "itsy v{} -> v{} available ({})",
+                    info.current_version, info.latest_version, info.tag
+                );
+                for note in info.notes.iter().take(6) {
+                    println!("  - {note}");
+                }
+                if cli.update {
+                    let exe = std::env::current_exe()?;
+                    let dest = itsy::updater::download_and_install_update(&info, &exe).await?;
+                    println!("Updated itsy to v{} at {}", info.latest_version, dest.display());
+                } else {
+                    println!("Run `itsy --update` to install.");
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                println!("itsy v{current} is already up to date.");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Non-interactive modes never run the wizard: CI, `-p "..."`, `--eval`,
     // `--mcp`, and `--print-system-prompt` all need to be scriptable.
