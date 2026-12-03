@@ -1,6 +1,6 @@
 # itsy
 
-A Rust terminal coding agent with a fullscreen TUI built for local LLMs via Ollama, LM Studio, llama.cpp, vLLM, and OpenAI-compatible endpoints.
+A Rust terminal coding agent with a fullscreen TUI built specifically for small local models (8B to 35B) via Ollama, LM Studio, llama.cpp, vLLM, and OpenAI-compatible endpoints.
 
 [![Release](https://img.shields.io/github/v/release/jukefr/itsy?style=flat-square&color=2EA44F)](https://github.com/jukefr/itsy/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
