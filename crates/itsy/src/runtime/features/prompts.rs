@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -19,35 +19,55 @@ pub const MULTI_FILE_EDIT: &str = include_str!("../../assets/prompts/multi_file_
 pub const SEMANTIC_MERGE: &str = include_str!("../../assets/prompts/semantic_merge.txt");
 pub const ERROR_DIAGNOSIS: &str = include_str!("../../assets/prompts/error_diagnosis.txt");
 
-// ─── Config helpers (mirrors crate::config patterns) ────────────────────────
+// ─── Config helpers (reads global Settings, falls back to env for tests) ────
 
 fn base_url() -> String {
-    let raw = env::var("ITSY_BASE_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("OLLAMA_HOST").ok().map(|h| format!("{h}/v1")))
-        .unwrap_or_else(|| "http://localhost:1234/v1".to_string());
+    let from_settings = crate::settings::get().base_url.clone();
+    let raw = if !from_settings.trim().is_empty() {
+        from_settings
+    } else {
+        env::var("ITSY_BASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| env::var("OLLAMA_HOST").ok().map(|h| format!("{h}/v1")))
+            .unwrap_or_else(|| "http://localhost:1234/v1".to_string())
+    };
     crate::config::normalize_base_url(&raw)
 }
 
 fn model_name() -> Option<String> {
+    let from_settings = crate::settings::get().model_name.clone();
+    if !from_settings.trim().is_empty() {
+        return Some(from_settings);
+    }
     env::var("ITSY_MODEL").ok().filter(|s| !s.is_empty())
 }
 
-fn build_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let api_key = env::var("OPENAI_API_KEY")
-        .or_else(|_| env::var("ANTHROPIC_API_KEY"))
-        .or_else(|_| env::var("DEEPSEEK_API_KEY"))
-        .ok()
-        .filter(|s| !s.is_empty());
-    if let Some(k) = api_key {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {k}")) {
-            headers.insert(AUTHORIZATION, v);
-        }
+fn build_headers(base_url: &str) -> HeaderMap {
+    let api_key = crate::settings::get().api_key.clone();
+    crate::config::build_auth_headers_for(api_key.as_deref(), base_url)
+}
+
+fn apply_helper_body_fields(body: &mut Value, base_url: &str, model: &str) {
+    let url_lower = base_url.to_ascii_lowercase();
+    let model_lower = model.to_ascii_lowercase();
+    let is_openai_reasoning = url_lower.contains("api.openai.com")
+        && (model_lower.starts_with("o1")
+            || model_lower.starts_with("o3")
+            || model_lower.starts_with("o4")
+            || model_lower.starts_with("gpt-5")
+            || model_lower.contains("/o1")
+            || model_lower.contains("/o3")
+            || model_lower.contains("/o4"));
+    if is_openai_reasoning {
+        body["max_completion_tokens"] = json!(512);
+    } else {
+        body["temperature"] = json!(0.1);
+        body["max_tokens"] = json!(512);
     }
-    headers
+    // Disable thinking on tiny 1-line helper calls so reasoning models don't
+    // burn the entire 512-token cap on scratchpad before answering.
+    crate::model::thinking_budget::apply_thinking_budget(body, base_url, 0, true);
 }
 
 // ─── In-memory cache (sha256(name + rendered) → value with TTL) ─────────────
@@ -162,16 +182,15 @@ fn timeout_for(name: &str) -> Duration {
 
 async fn chat(rendered: &str, timeout: Duration) -> Result<String> {
     let base = base_url();
-    let model = model_name().ok_or_else(|| anyhow!("ITSY_MODEL not set — cannot call model"))?;
+    let model = model_name().ok_or_else(|| anyhow!("No model configured — cannot call helper prompt"))?;
     let client = reqwest::Client::builder().timeout(timeout).build()?;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [{"role": "user", "content": rendered}],
-        "temperature": 0.1,
-        "max_tokens": 512,
     });
+    apply_helper_body_fields(&mut body, &base, &model);
     let url = format!("{base}/chat/completions");
-    let res = client.post(&url).headers(build_headers()).json(&body).send().await
+    let res = client.post(&url).headers(build_headers(&base)).json(&body).send().await
         .with_context(|| format!("POST {url}"))?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
@@ -220,14 +239,13 @@ pub async fn call_prompt_with_endpoint(
         return Ok(hit);
     }
     let client = reqwest::Client::builder().timeout(timeout_for(name)).build()?;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [{"role": "user", "content": rendered}],
-        "temperature": 0.1,
-        "max_tokens": 512,
     });
+    apply_helper_body_fields(&mut body, base_url, model);
     let url = format!("{base_url}/chat/completions");
-    let res = client.post(&url).headers(build_headers()).json(&body).send().await
+    let res = client.post(&url).headers(build_headers(base_url)).json(&body).send().await
         .with_context(|| format!("POST {url}"))?;
     if !res.status().is_success() {
         let status = res.status().as_u16();

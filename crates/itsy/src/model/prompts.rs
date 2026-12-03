@@ -140,9 +140,6 @@ pub fn build_contract_proposal_prompt(cwd_path: &Path, cwd: &str) -> String {
 
 /// Contract-mode prompt for turn 2+ (contract is active). The
 /// assertions and their current states ARE the prompt.
-/// Assemble the full per-call system prompt. Builds the contract-shaped prompt
-/// when the contract feature is active, otherwise layers memory, skills,
-/// plugins, knowledge, code-graph hits, test-runner hints, and tool guidance
 pub fn build_contract_active_prompt(
     c: &crate::session::contract::Contract,
     cwd_path: &Path,
@@ -163,6 +160,125 @@ pub fn build_contract_active_prompt(
         body = body,
         verification = verification,
     )
+}
+
+/// Result of splitting the system prompt into a KV-cache-stable static prefix
+/// (`system`, placed in `messages[0]`) and query-dependent per-turn context
+/// (`dynamic_context`, attached to the latest user message via
+/// [`apply_dynamic_context`]). Ports upstream `0becea2` (`CACHE_SPLIT`).
+#[derive(Debug, Clone)]
+pub struct SplitPrompt {
+    pub system: String,
+    pub dynamic_context: String,
+}
+
+/// Build a KV-cache-friendly split prompt: static base instructions + plugin
+/// prompts stay in `system` (`messages[0]`) so local servers like `llama.cpp`
+/// reuse their KV-cache checkpoints across turns instead of re-prefilling the
+/// entire conversation whenever query-dependent memory/skills/knowledge change.
+pub fn build_split_system_prompt(
+    config: &Config,
+    task_type: &str,
+    messages: &[Value],
+    memory: &MemoryStore,
+    skills: &SkillManager,
+    plugins: &PluginLoader,
+    cwd: &Path,
+) -> SplitPrompt {
+    if crate::settings::get().contract
+        && !matches!(task_type, "explanation" | "respond")
+    {
+        let active = crate::session::contract::current();
+        let cwd_path = std::env::current_dir().unwrap_or_else(|_| cwd.to_path_buf());
+        let cwd_str = cwd_path.to_string_lossy().into_owned();
+        let system = if let Some(c) = active {
+            build_contract_active_prompt(&c, &cwd_path, &cwd_str)
+        } else {
+            build_contract_proposal_prompt(&cwd_path, &cwd_str)
+        };
+        return SplitPrompt { system, dynamic_context: String::new() };
+    }
+
+    let plugin_ctx = get_plugin_prompts(plugins, Some(task_type));
+    let system = build_system_prompt(config, "", "", &plugin_ctx, Some(task_type));
+
+    let mut dyn_parts: Vec<String> = Vec::new();
+    let mem_ctx = get_memory_context(messages, memory);
+    if !mem_ctx.trim().is_empty() {
+        dyn_parts.push(mem_ctx.trim().to_string());
+    }
+    let skill_ctx = get_skill_context(messages, skills);
+    if !skill_ctx.trim().is_empty() {
+        dyn_parts.push(skill_ctx.trim().to_string());
+    }
+    let know = get_knowledge_context(messages);
+    if !know.trim().is_empty() {
+        dyn_parts.push(know.trim().to_string());
+    }
+    if config.features.context_retrieval {
+        if let Some(last_user) = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        {
+            if last_user.len() > 200 {
+                if let Some(graph) = crate::code_graph::try_get_code_graph() {
+                    if let Ok(hits) = graph.search_graph(last_user, 1500) {
+                        if !hits.is_empty() {
+                            let mut g = String::from("Relevant code from the project:\n");
+                            for h in hits.iter().take(5) {
+                                g.push_str(&format!("- {} ({} at {}:{})\n", h.name, h.kind, h.file, h.line));
+                                if let Some(sig) = &h.signature {
+                                    g.push_str(&format!("    {sig}\n"));
+                                }
+                            }
+                            dyn_parts.push(g.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SplitPrompt {
+        system,
+        dynamic_context: dyn_parts.join("\n\n"),
+    }
+}
+
+/// Clone `messages` and, when `dynamic_context` is non-empty, attach it as a
+/// `<itsy:context>` prefix on the latest real `role: "user"` message so the
+/// leading system message remains KV-cache invariant without mutating stored
+/// session history.
+pub fn apply_dynamic_context(messages: &[Value], dynamic_context: &str) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    if dynamic_context.trim().is_empty() {
+        return out;
+    }
+    // Prefer the most recent user message that isn't an internal `[SYSTEM]` steer.
+    let target_idx = out
+        .iter()
+        .rposition(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("user")
+                && m.get("content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| !s.starts_with("[SYSTEM]") && !s.starts_with("[AUTO-"))
+                    .unwrap_or(false)
+        })
+        .or_else(|| {
+            out.iter()
+                .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        });
+
+    if let Some(idx) = target_idx {
+        if let Some(orig) = out[idx].get("content").and_then(|c| c.as_str()).map(String::from) {
+            out[idx]["content"] = serde_json::json!(format!(
+                "<itsy:context>\n{dynamic_context}\n</itsy:context>\n\n{orig}"
+            ));
+        }
+    }
+    out
 }
 
 /// Assemble the full per-call system prompt. Builds the contract-shaped prompt
@@ -376,5 +492,26 @@ mod tests {
         assert!(p.contains("Wire login") || p.contains("A.001"),
             "active prompt must reference contract content; got: {p}");
         assert!(p.contains(&cwd));
+    }
+
+    #[test]
+    fn split_prompt_keeps_system_stable_and_attaches_dynamic_context_to_user() {
+        let dir = tempdir().unwrap();
+        let mem = MemoryStore::new_json_only(dir.path());
+        let skills = SkillManager::new();
+        let plugins = crate::plugins::loader::PluginLoader::new();
+        let cfg = crate::config::load_config(&crate::config::Flags::default());
+
+        let m1 = vec![serde_json::json!({"role": "user", "content": "explain main"})];
+        let m2 = vec![serde_json::json!({"role": "user", "content": "explain auth"})];
+        let s1 = build_split_system_prompt(&cfg, "explanation", &m1, &mem, &skills, &plugins, dir.path());
+        let s2 = build_split_system_prompt(&cfg, "explanation", &m2, &mem, &skills, &plugins, dir.path());
+        assert_eq!(s1.system, s2.system, "system prompt must stay KV-cache stable across turns");
+
+        let applied = apply_dynamic_context(&m1, "Relevant project memory:\n- use sqlx");
+        let text = applied[0]["content"].as_str().unwrap();
+        assert!(text.contains("<itsy:context>"));
+        assert!(text.contains("use sqlx"));
+        assert!(text.ends_with("explain main"));
     }
 }

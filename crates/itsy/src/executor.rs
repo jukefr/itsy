@@ -90,7 +90,7 @@ pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
     format!(
         "{head}\n\n\
          [Output truncated — {} chars total. \
-         Use bash+grep or read_file with offset/limit to target a specific range. \
+         Use bash+grep or read_file with start_line/end_line to target a specific range. \
          Do not re-read the full result.]",
         content.len()
     )
@@ -112,19 +112,19 @@ pub async fn execute_tool(name: &str, mut args: Value, ctx: &ExecCtx<'_>) -> Val
     sanitize_args(&mut args);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match name {
-        "read_file" => exec_read_file(&args, &cwd).await,
-        "read_original" => exec_read_original(&args, &cwd).await,
+        "read_file" => exec_read_file_with_ctx(&args, &cwd, Some(ctx)).await,
+        "read_original" => exec_read_original_with_ctx(&args, &cwd, Some(ctx)).await,
         "write_file" => exec_write_file(&args, &cwd, ctx).await,
-        "append_file" => exec_append_file(&args, &cwd).await,
-        "patch" => exec_read_and_patch(&args, &cwd).await,
+        "append_file" => exec_append_file_with_ctx(&args, &cwd, Some(ctx)).await,
+        "patch" => exec_read_and_patch_with_ctx(&args, &cwd, Some(ctx)).await,
         "bash" => exec_bash(&args, &cwd, ctx).await,
         "search" => exec_search(&args, &cwd).await,
         "find_files" => exec_find_files(&args, &cwd).await,
         "list_projects" => exec_list_projects(ctx, &cwd).await,
         "graph_search" => exec_graph_search(&args, ctx, &cwd).await,
         "explain_symbol" => exec_explain_symbol(&args, ctx, &cwd).await,
-        "read_and_patch" => exec_read_and_patch(&args, &cwd).await,
-        "create_and_run" => exec_create_and_run(&args, &cwd).await,
+        "read_and_patch" => exec_read_and_patch_with_ctx(&args, &cwd, Some(ctx)).await,
+        "create_and_run" => exec_create_and_run_with_ctx(&args, &cwd, Some(ctx)).await,
         "find_and_read" => exec_find_and_read(&args, &cwd).await,
         "search_and_read" => exec_search_and_read(&args, &cwd).await,
         "run" => exec_run(&args, &cwd).await,
@@ -166,7 +166,12 @@ fn sanitize_args(args: &mut Value) {
     }
 }
 
+#[cfg(test)]
 async fn exec_read_file(args: &Value, cwd: &Path) -> Value {
+    exec_read_file_with_ctx(args, cwd, None).await
+}
+
+async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "read_file rejected: path missing"});
     };
@@ -177,16 +182,27 @@ async fn exec_read_file(args: &Value, cwd: &Path) -> Value {
     if !safe.full_path.exists() {
         return json!({"error": format!("File not found: {path}")});
     }
-    let read_tracker = get_read_tracker();
-    read_tracker.record_read(&safe.full_path, cwd);
+    if let Some(c) = ctx {
+        c.read_tracker.record_read(&safe.full_path, cwd);
+    }
+    get_read_tracker().record_read(&safe.full_path, cwd);
     let content = match fs::read_to_string(&safe.full_path) {
         Ok(c) => c,
         Err(e) => return json!({"error": e.to_string()}),
     };
     let lines: Vec<&str> = content.split('\n').collect();
     let total = lines.len();
-    let start = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n.saturating_sub(1) as usize).unwrap_or(0);
-    let end = args.get("end_line").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(total);
+    // Primary parameters are `start_line`/`end_line` (1-indexed); also tolerate
+    // `offset`/`limit` as fallback aliases when a model supplies those instead.
+    let start_opt = args.get("start_line").or_else(|| args.get("offset")).and_then(|v| v.as_u64());
+    let end_opt = args.get("end_line").and_then(|v| v.as_u64()).or_else(|| {
+        args.get("limit").and_then(|v| v.as_u64()).map(|lim| {
+            let s = start_opt.unwrap_or(1).max(1);
+            s.saturating_add(lim).saturating_sub(1)
+        })
+    });
+    let start = start_opt.map(|n| n.saturating_sub(1) as usize).unwrap_or(0);
+    let end = end_opt.map(|n| n as usize).unwrap_or(total);
     let slice = &lines[start.min(total)..end.min(total)];
     let safe_slice: Vec<String> = slice.iter().map(|l| sanitize_tool_output(l)).collect();
     let numbered: String = safe_slice
@@ -196,8 +212,14 @@ async fn exec_read_file(args: &Value, cwd: &Path) -> Value {
         .collect::<Vec<_>>()
         .join("\n");
 
-    if args.get("start_line").is_none() && args.get("end_line").is_none() {
-        match get_file_state_tracker().record(&safe.full_path, &content) {
+    if start_opt.is_none() && end_opt.is_none() {
+        let global_res = get_file_state_tracker().record(&safe.full_path, &content);
+        let rec = if let Some(c) = ctx {
+            c.file_state.record(&safe.full_path, &content)
+        } else {
+            global_res
+        };
+        match rec {
             crate::session::file_state::RecordResult::Unchanged => {
                 return json!({"result": format!("{path} ({total} lines — unchanged since last read, no diff)")});
             }
@@ -220,7 +242,12 @@ async fn exec_read_file(args: &Value, cwd: &Path) -> Value {
     json!({"result": format!("{path} ({total} lines):\n{numbered}")})
 }
 
+#[cfg(test)]
 async fn exec_read_original(args: &Value, cwd: &Path) -> Value {
+    exec_read_original_with_ctx(args, cwd, None).await
+}
+
+async fn exec_read_original_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "read_original rejected: path missing"});
     };
@@ -228,7 +255,10 @@ async fn exec_read_original(args: &Value, cwd: &Path) -> Value {
         Ok(s) => s,
         Err(e) => return json!({"error": format!("read_original rejected: {e}")}),
     };
-    match get_file_state_tracker().get_original(&safe.full_path) {
+    let orig = ctx
+        .and_then(|c| c.file_state.get_original(&safe.full_path))
+        .or_else(|| get_file_state_tracker().get_original(&safe.full_path));
+    match orig {
         Some(content) => {
             let total = content.split('\n').count();
             let numbered: String = content
@@ -248,7 +278,7 @@ async fn exec_read_original(args: &Value, cwd: &Path) -> Value {
     }
 }
 
-async fn exec_write_file(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
+async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "write_file rejected: path missing"});
     };
@@ -281,17 +311,25 @@ async fn exec_write_file(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value 
             )
         });
     }
+    ctx.snapshot_manager.note(&safe.full_path, None);
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, None);
     if let Err(e) = fs::write(&safe.full_path, content) {
         return json!({"error": e.to_string()});
     }
+    ctx.read_tracker.record_write(&safe.full_path, cwd);
     get_read_tracker().record_write(&safe.full_path, cwd);
-    get_file_state_tracker().record_write(&safe.full_path, content);
+    ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
+    get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
     let lines = content.split('\n').count();
     json!({"result": format!("Created {path} ({lines} lines)"), "action": "Created", "path": path, "lines": lines})
 }
 
+#[cfg(test)]
 async fn exec_append_file(args: &Value, cwd: &Path) -> Value {
+    exec_append_file_with_ctx(args, cwd, None).await
+}
+
+async fn exec_append_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "append_file rejected: path missing"});
     };
@@ -307,13 +345,20 @@ async fn exec_append_file(args: &Value, cwd: &Path) -> Value {
         return json!({"error": format!("append_file: file not found: {path}. Create it first with write_file.")});
     }
     let before = fs::read_to_string(&safe.full_path).unwrap_or_default();
+    if let Some(c) = ctx {
+        c.snapshot_manager.note(&safe.full_path, Some(before.clone()));
+    }
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(before.clone()));
     let sep = if !before.is_empty() && !before.ends_with('\n') { "\n" } else { "" };
     let new = format!("{before}{sep}{content}");
     if let Err(e) = fs::write(&safe.full_path, &new) {
         return json!({"error": e.to_string()});
     }
-    get_file_state_tracker().record_write(&safe.full_path, &new);
+    if let Some(c) = ctx {
+        c.file_state.record_write_with_original(&safe.full_path, Some(&before), &new);
+        c.read_tracker.record_write(&safe.full_path, cwd);
+    }
+    get_file_state_tracker().record_write_with_original(&safe.full_path, Some(&before), &new);
     get_read_tracker().record_write(&safe.full_path, cwd);
     let total = new.split('\n').count();
     let added = content.split('\n').count();
@@ -692,7 +737,12 @@ async fn exec_explain_symbol(args: &Value, ctx: &ExecCtx<'_>, cwd: &Path) -> Val
     json!({"result": sanitize_tool_output(&format!("References to {symbol}:\n{}", truncate(&out, 2000)))})
 }
 
+#[cfg(test)]
 async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
+    exec_read_and_patch_with_ctx(args, cwd, None).await
+}
+
+async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "read_and_patch rejected: path missing"});
     };
@@ -709,6 +759,9 @@ async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
     };
     let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
     let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
+    if old_str.is_empty() {
+        return json!({"error": "read_and_patch rejected: old_str must be non-empty"});
+    }
     let count = content.matches(old_str).count();
     if count == 0 {
         return json!({"error": format!("old_str not found in {path}")});
@@ -716,16 +769,34 @@ async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
     if count > 1 {
         return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
     }
+    if let Some(c) = ctx {
+        c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
+    }
+    get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(content.clone()));
     let new_content = content.replacen(old_str, new_str, 1);
     if let Err(e) = fs::write(&safe.full_path, &new_content) {
         return json!({"error": e.to_string()});
     }
+    if let Some(c) = ctx {
+        c.file_state.record_write_with_original(&safe.full_path, Some(&content), &new_content);
+        c.read_tracker.record_write(&safe.full_path, cwd);
+    }
+    get_file_state_tracker().record_write_with_original(&safe.full_path, Some(&content), &new_content);
+    get_read_tracker().record_write(&safe.full_path, cwd);
     let prefix = new_content.split(new_str).next().unwrap_or("");
     let line_num = prefix.split('\n').count();
+    if let Some(fs_tui) = ctx.and_then(|c| c.fullscreen.as_ref()) {
+        fs_tui.add_diff(path, old_str, new_str, line_num as u32);
+    }
     json!({"result": format!("Read and patched {path} at line {line_num}"), "action": "Edited", "path": path, "line": line_num})
 }
 
+#[cfg(test)]
 async fn exec_create_and_run(args: &Value, cwd: &Path) -> Value {
+    exec_create_and_run_with_ctx(args, cwd, None).await
+}
+
+async fn exec_create_and_run_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "create_and_run rejected: path missing"});
     };
@@ -740,9 +811,21 @@ async fn exec_create_and_run(args: &Value, cwd: &Path) -> Value {
     if content.len() > 8000 {
         return json!({"error": format!("create_and_run: content too large ({} lines). Use write_file (skeleton) + append_file (sections) + bash to run.", content.split('\n').count())});
     }
+    let before = fs::read_to_string(&safe.full_path).ok();
+    if let Some(c) = ctx {
+        c.snapshot_manager.note(&safe.full_path, before.clone());
+    }
+    get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, before.clone());
     if let Err(e) = fs::write(&safe.full_path, content) {
         return json!({"error": e.to_string()});
     }
+    let orig = before.as_deref().or(Some(""));
+    if let Some(c) = ctx {
+        c.file_state.record_write_with_original(&safe.full_path, orig, content);
+        c.read_tracker.record_write(&safe.full_path, cwd);
+    }
+    get_file_state_tracker().record_write_with_original(&safe.full_path, orig, content);
+    get_read_tracker().record_write(&safe.full_path, cwd);
     let lines = content.split('\n').count();
     let mut output = format!("Created {path} ({lines} lines)");
     let mut cmd_error = false;
@@ -1946,5 +2029,59 @@ mod tests {
         let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
         let r = exec_memory("memory_list", &json!({}), &ctx).await;
         assert!(r["result"].as_str().unwrap().to_lowercase().contains("no memory"));
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_records_original_and_edited_paths_in_ctx_file_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+        let r = exec_read_and_patch_with_ctx(
+            &json!({"path": file.to_str().unwrap(), "old_str": "world", "new_str": "rust"}),
+            dir.path(),
+            Some(&ctx),
+        ).await;
+        assert!(r.get("error").is_none(), "patch failed: {r}");
+        let edited = fs_tracker.edited_paths();
+        assert_eq!(edited.len(), 1, "ctx.file_state must record patched file");
+        assert_eq!(fs_tracker.get_original(&edited[0]).as_deref(), Some("hello world\n"));
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_rejects_empty_old_str() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.txt");
+        std::fs::write(&file, "abc\n").unwrap();
+        let r = exec_read_and_patch(
+            &json!({"path": file.to_str().unwrap(), "old_str": "", "new_str": "x"}),
+            dir.path(),
+        ).await;
+        assert!(r.get("error").is_some(), "empty old_str must be rejected");
+    }
+
+    #[tokio::test]
+    async fn read_file_accepts_offset_limit_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lines.txt");
+        std::fs::write(&file, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let r = exec_read_file(
+            &json!({"path": file.to_str().unwrap(), "offset": 2, "limit": 2}),
+            dir.path(),
+        ).await;
+        let out = r["result"].as_str().unwrap();
+        assert!(out.contains("l2") && out.contains("l3"));
+        assert!(!out.contains("l1") && !out.contains("l4"));
     }
 }

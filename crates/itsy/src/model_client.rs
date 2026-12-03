@@ -124,8 +124,13 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         /* disable = */ ctx.force_disable_thinking,
     );
 
-    // Mirrors upstream: one POST, one transient-error retry on 4xx.
+    // Retry transient server/rate-limit errors (429, 5xx) up to 2 times and
+    // transient transport errors once. Permanent client errors (400/401/403/404)
+    // fail immediately without wasting backoff time.
+    const MAX_TRANSIENT_RETRIES: u32 = 2;
     let mut attempt: u32 = 0;
+    let mut net_retries: u32 = 0;
+    let mut length_retried = false;
     loop {
         attempt += 1;
         let res = match client
@@ -137,6 +142,11 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         {
             Ok(r) => r,
             Err(e) => {
+                if net_retries < 1 && (e.is_timeout() || e.is_connect() || e.is_request()) {
+                    net_retries += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
                 eprintln!("  \x1b[31m✗ {e}\x1b[0m");
                 return None;
             }
@@ -144,10 +154,17 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
 
         if !res.status().is_success() {
             let status = res.status().as_u16();
+            let retry_after_ms = res
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| secs.min(5) * 1000);
             let text = res.text().await.unwrap_or_default();
-            if (400..500).contains(&status) && attempt == 1 {
-                // One transient-error retry on 4xx, matches upstream.
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            let is_transient = status == 429 || (500..600).contains(&status);
+            if is_transient && attempt <= MAX_TRANSIENT_RETRIES {
+                let backoff_ms = retry_after_ms.unwrap_or(if attempt == 1 { 500 } else { 1500 });
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 continue;
             }
             let redacted = crate::security::redact_string(&text);
@@ -171,7 +188,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             .pointer("/choices/0/finish_reason")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if finish_reason == "length" && tokens > 0 && attempt == 1 {
+        if finish_reason == "length" && tokens > 0 && !length_retried {
+            length_retried = true;
             eprintln!(
                 "  \x1b[33m⚠ finish_reason=length with thinking enabled — \
                  retrying with thinking disabled\x1b[0m"
@@ -228,6 +246,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                     );
                 }
             }
+            // Issue #49: promote final answers stuck in `reasoning_content`
+            // when `content` is empty and there are no tool calls.
+            recover_reasoning_answer(msg);
         }
 
         return Some(value);
@@ -312,13 +333,17 @@ pub async fn chat_completion_streaming(
         .json(&body).send().await
     {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("  \x1b[31m✗ {e}\x1b[0m");
-            return None;
+        Err(_) => {
+            return fallback_non_streaming(ctx, &mut on_event).await;
         }
     };
     if !res.status().is_success() {
         let status = res.status().as_u16();
+        // Transient server/rate-limit errors or servers that reject `stream: true`
+        // fall back cleanly to `chat_completion` (which includes transient retry).
+        if status == 429 || (500..600).contains(&status) || matches!(status, 400 | 405 | 501) {
+            return fallback_non_streaming(ctx, &mut on_event).await;
+        }
         let text = res.text().await.unwrap_or_default();
         let redacted = crate::security::redact_string(&text);
         eprintln!(
@@ -447,13 +472,43 @@ pub async fn chat_completion_streaming(
         value["usage"] = u;
     }
 
-    // Same normalisation chat_completion does — handle Qwen3 XML tool calls.
+    // Same normalisation chat_completion does — handle Qwen3 XML tool calls
+    // and promote final answers stuck in reasoning_content when content is empty.
     if let Some(msg) = value.pointer_mut("/choices/0/message") {
         extract_xml_tool_calls(msg);
+        if recover_reasoning_answer(msg) {
+            if let Some(promoted) = msg.get("content").and_then(|v| v.as_str()) {
+                on_event(StreamEvent::Content(promoted.to_string()));
+            }
+        }
     }
 
     crate::model::chat_log::record(&body, &value, 1);
     Some(value)
+}
+
+async fn fallback_non_streaming(
+    ctx: &ChatContext<'_>,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Option<Value> {
+    let val = chat_completion(ctx).await?;
+    if let Some(msg) = val.pointer("/choices/0/message") {
+        if let Some(blocks) = msg.get("_itsy_thinking_blocks").and_then(|v| v.as_array()) {
+            for b in blocks {
+                if let Some(s) = b.as_str() {
+                    if !s.is_empty() {
+                        on_event(StreamEvent::Thinking(s.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+            if !c.is_empty() {
+                on_event(StreamEvent::Content(c.to_string()));
+            }
+        }
+    }
+    Some(val)
 }
 
 #[derive(Debug, Default)]
@@ -870,6 +925,55 @@ fn extract_xml_tool_calls(msg: &mut Value) {
     }
 }
 
+/// Recover a final answer placed in `reasoning_content` (or extracted
+/// `_itsy_thinking_blocks`) when `content` is empty and no `tool_calls` were
+/// emitted (upstream #49 `d29699f`). Mutates `msg` in place and returns `true`
+/// when a promotion happened.
+pub fn recover_reasoning_answer(msg: &mut Value) -> bool {
+    let has_tool_calls = msg
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if has_tool_calls {
+        return false;
+    }
+    let content_non_empty = msg
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if content_non_empty {
+        return false;
+    }
+    let reasoning = msg
+        .get("reasoning_content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            msg.get("_itsy_thinking_blocks")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+        });
+    let Some(answer) = reasoning else {
+        return false;
+    };
+    if let Some(obj) = msg.as_object_mut() {
+        obj.insert("content".into(), Value::String(answer));
+        return true;
+    }
+    false
+}
+
 /// Collapse all `role: "system"` messages into a single leading message at
 /// index 0 (preserving order and deduplicating consecutive identical blocks).
 ///
@@ -1221,14 +1325,12 @@ mod tests {
         assert_eq!(v["choices"][0]["message"]["content"], "hello");
     }
 
-    /// 4xx on first attempt triggers ONE retry. The mock asserts that the
-    /// endpoint was hit exactly twice — first failure + retry success.
+    /// Transient 5xx error triggers retry and recovers when the server comes back.
     #[tokio::test]
-    async fn chat_completion_retries_once_on_4xx() {
+    async fn chat_completion_retries_on_5xx() {
         let server = MockServer::start().await;
-        // First call: 400. Subsequent calls: 200.
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
             .up_to_n_times(1)
             .mount(&server).await;
         Mock::given(method("POST")).and(path("/chat/completions"))
@@ -1239,33 +1341,30 @@ mod tests {
 
         let convo = vec![json!({"role": "user", "content": "hi"})];
         let r = chat_completion(&chat_ctx(&server.uri(), vec![], &convo)).await;
-        let v = r.expect("must recover after one retry");
+        let v = r.expect("must recover after transient 503");
         assert_eq!(v["choices"][0]["message"]["content"], "recovered");
     }
 
-    /// 5xx error fails immediately without retry — anti-regression for
-    /// double-retry that would amplify backend overload.
+    /// Permanent 4xx client error (400/401/404) fails immediately without retry.
     #[tokio::test]
-    async fn chat_completion_does_not_retry_5xx() {
+    async fn chat_completion_does_not_retry_permanent_4xx() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
-            .expect(1) // wiremock will FAIL the test if called more or fewer times
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .expect(1)
             .mount(&server).await;
         let convo = vec![json!({"role": "user", "content": "hi"})];
         let r = chat_completion(&chat_ctx(&server.uri(), vec![], &convo)).await;
-        assert!(r.is_none(), "5xx must return None without retry");
-        // wiremock asserts `expect(1)` on drop.
+        assert!(r.is_none(), "permanent 400 must return None without retry");
     }
 
-    /// Sustained 4xx (both attempts) returns None — anti-regression for the
-    /// retry loop running forever.
+    /// Sustained 429 retries up to MAX_TRANSIENT_RETRIES (3 total calls) then returns None.
     #[tokio::test]
-    async fn chat_completion_returns_none_after_4xx_retries_exhausted() {
+    async fn chat_completion_returns_none_after_429_retries_exhausted() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
-            .expect(2) // exactly two attempts: original + one retry
+            .expect(3)
             .mount(&server).await;
         let convo = vec![json!({"role": "user", "content": "hi"})];
         let r = chat_completion(&chat_ctx(&server.uri(), vec![], &convo)).await;
@@ -1708,6 +1807,60 @@ mod tests {
         apply_token_and_temp_fields(&mut local_body, "http://localhost:8080/v1", "o3-local", 4096, 0.2);
         assert_eq!(local_body["max_tokens"], 4096);
         assert_eq!(local_body["temperature"], 0.2);
+    }
+
+    #[test]
+    fn recover_reasoning_answer_promotes_only_when_content_empty_and_no_tools() {
+        let mut msg = json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "The answer is 42."
+        });
+        assert!(recover_reasoning_answer(&mut msg));
+        assert_eq!(msg["content"], "The answer is 42.");
+
+        // Does NOT overwrite existing content.
+        let mut msg2 = json!({
+            "role": "assistant",
+            "content": "Visible answer",
+            "reasoning_content": "scratchpad"
+        });
+        assert!(!recover_reasoning_answer(&mut msg2));
+        assert_eq!(msg2["content"], "Visible answer");
+
+        // Does NOT promote when tool_calls are present.
+        let mut msg3 = json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "calling bash",
+            "tool_calls": [{"id": "1", "function": {"name": "bash", "arguments": "{}"}}]
+        });
+        assert!(!recover_reasoning_answer(&mut msg3));
+        assert_eq!(msg3["content"], "");
+    }
+
+    #[tokio::test]
+    async fn streaming_falls_back_to_non_streaming_on_5xx() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+            .up_to_n_times(1)
+            .mount(&server).await;
+        Mock::given(method("POST")).and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"index":0,"message":{"role":"assistant","content":"fallback ok"},"finish_reason":"stop"}]
+            })))
+            .mount(&server).await;
+
+        let convo = vec![json!({"role":"user","content":"hi"})];
+        let mut emitted = String::new();
+        let v = chat_completion_streaming(&chat_ctx(&server.uri(), vec![], &convo), |ev| {
+            if let StreamEvent::Content(s) = ev {
+                emitted.push_str(&s);
+            }
+        }).await.expect("must fall back cleanly");
+        assert_eq!(v["choices"][0]["message"]["content"], "fallback ok");
+        assert_eq!(emitted, "fallback ok");
     }
 }
 

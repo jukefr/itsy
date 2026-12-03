@@ -456,7 +456,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         }
 
         // Build the request snapshot.
-        let (cfg, hist, tools) = {
+        let (cfg, hist, tools, full_known_tools) = {
             let cfg = session.shared.read().config.clone();
             let hist = session.mutable.lock().history.clone();
             let deps = {
@@ -466,6 +466,18 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     mcp_tools: Vec::new(),
                 }
             };
+            // Full tool registry for quality-monitor hallucination checks
+            // (upstream 767d178): never reject real tools just because the
+            // two-stage router narrowed the active category.
+            let mut full_known: Vec<String> = get_all_tools(&cfg, None, &deps)
+                .iter()
+                .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
+                .collect();
+            for alias in ["patch", "select_category"] {
+                if !full_known.iter().any(|n| n == alias) {
+                    full_known.push(alias.to_string());
+                }
+            }
             let mut tools = get_all_tools(&cfg, state.current_category.as_deref(), &deps);
             // Contract-first: when the feature is on, the task is
             // action-y, and there's no active contract yet, strip the
@@ -496,27 +508,34 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     !mutating.contains(&name)
                 });
             }
-            (cfg, hist, tools)
+            (cfg, hist, tools, full_known)
         };
 
-        let system_prompt = {
+        // KV-cache split (upstream 0becea2): keep `system_prompt` invariant
+        // across turns and attach query-dependent memory/skills/knowledge to
+        // the outgoing user message without mutating stored history.
+        let split_prompt = {
             let shared = session.shared.read();
             let mem = shared.memory.lock();
-            itsy::model::prompts::build_full_system_prompt(
+            itsy::model::prompts::build_split_system_prompt(
                 &cfg, task_type, &hist,
                 &mem, &shared.skills, &shared.plugins, &session.ro.cwd,
             )
         };
+        let req_hist = itsy::model::prompts::apply_dynamic_context(
+            &hist,
+            &split_prompt.dynamic_context,
+        );
         let chat_ctx = ChatContext {
             model_name: &cfg.model.name,
             base_url: &cfg.model.base_url,
             api_key: cfg.model.api_key.clone(),
             timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
             temp_adapt: cfg.features.temp_adapt,
-            conversation: &hist,
+            conversation: &req_hist,
             tools,
             current_task_type: Some(task_type),
-            system_prompt,
+            system_prompt: split_prompt.system,
             force_disable_thinking: state.force_disable_thinking,
         };
 
@@ -654,17 +673,23 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             // Push the assistant message verbatim.
             session.mutable.lock().history.push(msg.clone());
 
-            // Quality monitor: validate tool names before executing.
-            let known: Vec<&str> = chat_ctx.tools
-                .iter()
-                .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
-                .collect();
+            // Quality monitor: validate tool names against the FULL registry
+            // (upstream 767d178) so real tools from other categories are never
+            // falsely rejected as hallucinated.
+            let known: Vec<&str> = full_known_tools.iter().map(|s| s.as_str()).collect();
             if let Some(GuardAction::Inject { ref message }) = state.check_quality_monitor(
                 &tool_calls, &known, &mut session.mutable.lock().history,
             ) {
                 emit_err(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
                 continue;
             }
+
+            // Buffer any mid-batch `role: "user"` steering messages so they are
+            // always appended AFTER every `role: "tool"` reply in this batch.
+            // Also track which `tool_call_id`s received a reply so an early
+            // `break` never leaves orphaned tool calls in history.
+            let mut deferred_user_msgs: Vec<Value> = Vec::new();
+            let mut replied_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
             for tc in &tool_calls {
                 state.tool_calls_this_turn += 1;
@@ -721,6 +746,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if let Some(GuardAction::Inject { ref message }) = state.check_contract_gate(
                     &name, is_mutating, &id, &mut session.mutable.lock().history,
                 ) {
+                    replied_ids.insert(id.clone());
                     emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
                     continue;
                 }
@@ -729,6 +755,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if let Some(_action) = state.check_loop_detection(
                     &name, &args, &id, &mut session.mutable.lock(),
                 ) {
+                    replied_ids.insert(id.clone());
                     state.consecutive_blocks += 1;
                     if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
                         break;
@@ -750,6 +777,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                     "result": signal.injection
                                 })).unwrap_or_default()
                             }));
+                            replied_ids.insert(id.clone());
                             state.consecutive_blocks += 1;
                             if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
                                 break;
@@ -763,6 +791,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if state.check_idempotent_write(
                     &name, &args, &id, &mut session.mutable.lock().history,
                 ).is_some() {
+                    replied_ids.insert(id.clone());
                     continue;
                 }
 
@@ -932,9 +961,18 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         new_str,
                     ) {
                         emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
-                        session.mutable.lock().history
-                            .push(json!({"role": "user", "content": signal.injection}));
-                        // Force model to rewrite — break out of the inner tool loop.
+                        // Still emit this call's tool reply before breaking, and defer
+                        // the user injection until all tool_call_ids are answered.
+                        let err_text = result.get("error").and_then(|v| v.as_str())
+                            .or_else(|| result.get("result").and_then(|v| v.as_str()))
+                            .unwrap_or("patch stopped by early-stop guard");
+                        session.mutable.lock().history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": err_text,
+                        }));
+                        replied_ids.insert(id.clone());
+                        deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
                 }
@@ -961,6 +999,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     "tool_call_id": id,
                     "content": capped,
                 }));
+                replied_ids.insert(id.clone());
 
                 // Recency-weighted tool guidance: when the same tool fails
                 // ≥2 times consecutively, inject a brief actionable hint.
@@ -979,7 +1018,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             .and_modify(|c| *c += 1)
                             .or_insert(1);
                         if *n == 2 {
-                            session.mutable.lock().history.push(json!({
+                            deferred_user_msgs.push(json!({
                                 "role": "user",
                                 "content": format!(
                                     "[SYSTEM] `{name}` has failed {n} times in a row. {}",
@@ -1039,7 +1078,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                         let msg = format!(
                                             "[SEMANTIC-REVIEW] The edit to {file_path} may need follow-up:\n  - {issues}"
                                         );
-                                        session.mutable.lock().history.push(json!({
+                                        deferred_user_msgs.push(json!({
                                             "role": "user",
                                             "content": msg,
                                         }));
@@ -1077,7 +1116,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                 "[AUTO-VALIDATE] Errors in {file_path} (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{test_hint}\n\nFix these errors. Do NOT repeat the same approach that failed before.",
                                 errors.join("\n"),
                             );
-                            session.mutable.lock().history.push(json!({
+                            deferred_user_msgs.push(json!({
                                 "role": "user",
                                 "content": fix_prompt,
                             }));
@@ -1113,7 +1152,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             emit_line(session, &format!("  \x1b[33m◇ DECOMPOSE: {reason}\x1b[0m"));
                             emit_line(session, &format!("  \x1b[90m  Strategy: {kind}\x1b[0m"));
                             state.improvement_attempts.insert(file_path.clone(), 0);
-                            session.mutable.lock().history.push(json!({
+                            deferred_user_msgs.push(json!({
                                 "role": "user",
                                 "content": format!("[DECOMPOSE] After {MAX_IMPROVE_ITERATIONS} failed fix attempts, changing strategy.\n\n{instruction}\n\nFile length: {lines} lines."),
                             }));
@@ -1155,7 +1194,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             .chars()
                             .take(800)
                             .collect::<String>();
-                        session.mutable.lock().history.push(json!({
+                        deferred_user_msgs.push(json!({
                             "role": "user",
                             "content": format!("[AUTO-FIX] The command FAILED (attempt {attempt_n}/2). Do NOT claim success. The error was:\n{err}\n\nRead the error, identify the bug, and fix it."),
                         }));
@@ -1192,7 +1231,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             session,
                             &format!("  \x1b[33m◇ DECOMPOSE bash: {}\x1b[0m", strategy.1),
                         );
-                        session.mutable.lock().history.push(json!({
+                        deferred_user_msgs.push(json!({
                             "role": "user",
                             "content": format!("[DECOMPOSE] The command has failed 3 times. STOP retrying the same approach.\n\n{}", strategy.2),
                         }));
@@ -1217,11 +1256,27 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     if let Some(signal) = session.mutable.lock().early_stop.record_bash_result(exit_code, command) {
                         emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
-                        session.mutable.lock().history
-                            .push(json!({"role": "user", "content": signal.injection}));
+                        deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
                 }
+            }
+            // Guarantee every `tool_call_id` emitted by the assistant has a
+            // matching `role: "tool"` reply before any `role: "user"` steering
+            // messages are appended (prevents HTTP 400 orphaned-tool-call errors).
+            {
+                let mut locked = session.mutable.lock();
+                for tc in &tool_calls {
+                    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !replied_ids.contains(id) {
+                        locked.history.push(json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": "[SKIPPED] Tool call skipped because an earlier call in this batch stopped execution.",
+                        }));
+                    }
+                }
+                locked.history.extend(deferred_user_msgs);
             }
             // Reset the text-only streak counter whenever a tool-call batch fires.
             state.per_turn_repeats.insert("__text_only_streak".into(), 0);
@@ -1314,6 +1369,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             content_opt.as_deref(), &mut session.mutable.lock().history,
         ) {
             emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
+            continue;
         }
 
         // Contract close-the-loop guard: refuse to end turn with unclosed assertions.

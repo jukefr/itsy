@@ -225,15 +225,25 @@ impl TurnState {
         }
 
         let tool_list = known.join(", ");
-        for (id, name) in &bad {
-            let err = if name.is_empty() {
+        // Emit a `role: "tool"` reply for EVERY call in the assistant batch so
+        // valid sibling tool_call_ids are never orphaned before the user steer
+        // (which causes HTTP 400 on strict OpenAI / Anthropic / Jinja servers).
+        for tc in tool_calls {
+            let name = tc
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if name.is_empty() {
                 format!("Error: tool name is empty. Available tools: {tool_list}.")
-            } else {
+            } else if !known.contains(&name) {
                 format!(
                     "Error: `{name}` is not a valid tool. Available tools: {tool_list}."
                 )
+            } else {
+                "Skipped: another tool call in this batch had an invalid tool name; re-issue valid calls together.".to_string()
             };
-            history.push(json!({"role": "tool", "tool_call_id": id, "content": err}));
+            history.push(json!({"role": "tool", "tool_call_id": id, "content": reply}));
         }
         history.push(json!({
             "role": "user",
@@ -377,7 +387,10 @@ impl TurnState {
             .and_modify(|n| *n += 1)
             .or_insert(1);
         const MAX_STREAK: u32 = 3;
-        if n < MAX_STREAK || self.current_category.as_deref() == Some("respond") {
+        const MAX_NUDGES: u32 = 2;
+        if !(MAX_STREAK..MAX_STREAK + MAX_NUDGES).contains(&n)
+            || self.current_category.as_deref() == Some("respond")
+        {
             return None;
         }
         if let Some(content) = content_opt {
@@ -721,6 +734,27 @@ mod tests {
         // Third time: no GuardAction.
         assert!(s.check_quality_monitor(&bad, &known, &mut history).is_none(),
             "third call must NOT keep nudging — model is hopelessly stuck");
+    }
+
+    /// Mixed batch (1 valid + 1 invalid tool call) must emit `role: "tool"`
+    /// replies for BOTH tool_call_ids before pushing the user steer.
+    #[test]
+    fn quality_monitor_replies_to_all_tool_call_ids_in_mixed_batch() {
+        let mut s = fresh_state();
+        let mut history = Vec::new();
+        let known = ["bash", "read_file"];
+        let mixed = vec![
+            json!({"id":"call_ok","function":{"name":"read_file","arguments":"{}"}}),
+            json!({"id":"call_bad","function":{"name":"nonexistent","arguments":"{}"}}),
+        ];
+        let action = s.check_quality_monitor(&mixed, &known, &mut history);
+        assert!(matches!(action, Some(GuardAction::Inject { .. })));
+        assert_eq!(history.len(), 3, "expected 2 tool replies + 1 user steer");
+        assert_eq!(history[0]["role"], "tool");
+        assert_eq!(history[0]["tool_call_id"], "call_ok");
+        assert_eq!(history[1]["role"], "tool");
+        assert_eq!(history[1]["tool_call_id"], "call_bad");
+        assert_eq!(history[2]["role"], "user");
     }
 
     // ── TurnState::check_idempotent_write ──────────────────────────────────

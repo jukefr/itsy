@@ -220,6 +220,28 @@ impl FileStateTracker {
         );
     }
 
+    /// Record a write when the caller already read `original_before` prior to
+    /// mutating the file on disk. Preserves the pre-write baseline in
+    /// `originals` even if the file was never passed through `read_file`.
+    pub fn record_write_with_original(
+        &self,
+        path: &Path,
+        original_before: Option<&str>,
+        content: &str,
+    ) {
+        if let Some(before) = original_before {
+            let mut orig = self.originals.lock();
+            orig.entry(path.to_path_buf()).or_insert_with(|| before.to_string());
+        }
+        let hash = hash_content(content);
+        let mut g = self.known.lock();
+        let read_count = g.get(path).map(|e| e.read_count).unwrap_or(0);
+        g.insert(
+            path.to_path_buf(),
+            Entry { content: content.to_string(), hash, read_count, recorded_at: Instant::now() },
+        );
+    }
+
     /// Drop tracked state for `path` (e.g. after deletion).
     pub fn forget(&self, path: &Path) {
         self.known.lock().remove(path);

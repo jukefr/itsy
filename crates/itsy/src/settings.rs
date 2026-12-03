@@ -46,6 +46,8 @@ pub struct Settings {
     pub model_name: String,
     /// Endpoint base URL (was `ITSY_BASE_URL`).
     pub base_url: String,
+    /// Optional explicit API key from `[model].api_key`.
+    pub api_key: Option<String>,
     /// Optional "strong" model name for higher-quality tiers
     /// (was `ITSY_MODEL_STRONG`). Falls back to `model_name` if unset.
     pub model_strong: Option<String>,
@@ -172,6 +174,7 @@ impl Settings {
 
             model_name: String::new(),
             base_url: "http://localhost:1234/v1".into(),
+            api_key: None,
             model_strong: None,
 
             max_tool_calls_per_turn: 250,
@@ -254,6 +257,7 @@ impl Settings {
         let mut s = Self::defaults();
         s.model_name = cfg.model.name.clone();
         s.base_url = cfg.model.base_url.clone();
+        s.api_key = cfg.model.api_key.clone();
         s.model_strong = cfg.models.as_ref().map(|m| m.strong.clone());
         s.detected_window = cfg.context.detected_window;
         s.max_budget_pct = cfg.context.max_budget_pct;
