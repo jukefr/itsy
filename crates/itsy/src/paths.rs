@@ -67,6 +67,10 @@ pub fn skills_dir() -> PathBuf {
     config_dir().join("skills")
 }
 
+pub fn recordings_dir() -> PathBuf {
+    config_dir().join("recordings")
+}
+
 /// Project-keyed state root for `cwd`.
 pub fn project_dir(cwd: &Path) -> PathBuf {
     config_dir().join("projects").join(project_id(cwd))

@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEvent, MouseEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -183,6 +184,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec { cmd: "/web", alias: None, desc: "Toggle web search/fetch" },
     CommandSpec { cmd: "/auto-approve", alias: None, desc: "Toggle tool auto-approve" },
     CommandSpec { cmd: "/update", alias: None, desc: "Check or install updates" },
+    CommandSpec { cmd: "/record", alias: None, desc: "Record session for bug report (start/stop/note/list)" },
     CommandSpec { cmd: "/version", alias: None, desc: "Show itsy version" },
     CommandSpec { cmd: "/help", alias: Some("/?"), desc: "Show all commands" },
     CommandSpec { cmd: "/quit", alias: Some("/q"), desc: "Exit itsy" },
@@ -225,6 +227,9 @@ pub static SPINNER_TICK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 static FULLSCREEN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static KITTY_KEYBOARD_PUSHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Returns `true` while the fullscreen Ratatui alternate-screen event loop owns
@@ -1220,6 +1225,13 @@ fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'sta
     // so narrow terminals (~80 cols) never drop the live context counter.
     let build_left = |detail: u8| -> Vec<Span<'static>> {
         let mut left: Vec<Span<'static>> = vec![Span::raw("  ")];
+        if crate::recorder::is_recording() {
+            left.push(Span::styled(
+                "● REC ",
+                Style::default().fg(p.error).add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled("· ", Style::default().fg(p.dim)));
+        }
         if st.busy || st.active().streaming {
             let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
             let label = if !st.status.is_empty() {
@@ -1883,7 +1895,11 @@ struct FullscreenTerminalGuard;
 impl FullscreenTerminalGuard {
     fn restore() {
         FULLSCREEN_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let mut stdout = io::stdout();
+        if KITTY_KEYBOARD_PUSHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
 }
@@ -1931,8 +1947,25 @@ where
     let _term_guard = FullscreenTerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    // Enable Kitty keyboard protocol (same as `paneo`) so terminals like
+    // Ghostty, Alacritty, Kitty, Foot, and WezTerm report `Ctrl+,` distinctly.
+    let term_env = env::var("TERM").unwrap_or_default();
+    let allow_kitty = !matches!(term_env.as_str(), "" | "dumb" | "linux" | "vt100");
+    if allow_kitty
+        && execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KITTY_KEYBOARD_PUSHED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend)?;
+    if let Ok(sz) = term.size() {
+        crate::recorder::record_session_start(sz.width, sz.height);
+    }
+    let mut need_frame_capture = true;
 
     let res = (|| -> io::Result<()> {
         loop {
@@ -1958,10 +1991,28 @@ where
                 }
             }
 
+            let mut captured_frame: Option<(u16, u16, u16, u16, Vec<String>)> = None;
+            let capture_now = need_frame_capture && crate::recorder::is_recording();
             term.draw(|f| {
                 let mut st = state.lock();
                 render_frame(&mut st, f);
+                if capture_now {
+                    let buf = f.buffer_mut();
+                    let area = buf.area;
+                    let mut rows_text = Vec::with_capacity(area.height as usize);
+                    for y in 0..area.height {
+                        let line: String = (0..area.width)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect();
+                        rows_text.push(line.trim_end().to_string());
+                    }
+                    captured_frame = Some((area.width, area.height, 0, 0, rows_text));
+                }
             })?;
+            if let Some((w, h, cx, cy, lines)) = captured_frame {
+                crate::recorder::record_frame_snapshot(w, h, cx, cy, lines);
+                need_frame_capture = false;
+            }
 
             if !event::poll(Duration::from_millis(50))? {
                 continue;
@@ -1969,12 +2020,18 @@ where
 
             match event::read()? {
                 Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
+                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                         continue;
                     }
+                    crate::recorder::record_key(
+                        format!("{:?}", key.code),
+                        format!("{:?}", key.modifiers),
+                    );
                     handle_key_event(key, &state, &mut on_event);
+                    need_frame_capture = true;
                 }
                 Event::Paste(text) => {
+                    crate::recorder::record_paste(&text);
                     let mut st = state.lock();
                     if st.modal.is_none()
                         && st.config_panel.is_none()
@@ -1987,9 +2044,16 @@ where
                         st.input.insert_str(pos, &cleaned);
                         st.input_cursor = pos + cleaned.len();
                     }
+                    need_frame_capture = true;
                 }
-                Event::Mouse(m) => handle_mouse(m, &state),
-                Event::Resize(_, _) => {}
+                Event::Mouse(m) => {
+                    handle_mouse(m, &state);
+                    need_frame_capture = true;
+                }
+                Event::Resize(cols, rows) => {
+                    crate::recorder::record_resize(cols, rows);
+                    need_frame_capture = true;
+                }
                 _ => {}
             }
         }
@@ -2188,10 +2252,21 @@ where
         }
     }
 
-    // 5. Ctrl combos
+    // 5. Settings universal shortcuts (Alt+, / Alt+Shift+, / F2 work even in
+    // legacy terminals that don't support Kitty's Ctrl+, encoding).
+    if key.code == KeyCode::F(2)
+        || (key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char(',' | '<')))
+    {
+        crate::recorder::record_action("open_config");
+        on_event(UiEvent::OpenConfig);
+        return;
+    }
+
+    // 6. Ctrl combos
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
-            KeyCode::Char('c') => {
+            KeyCode::Char('c' | 'C') => {
                 let mut st = state.lock();
                 if st.busy && crate::interrupt::pending() == 0 {
                     crate::interrupt::trigger();
@@ -2218,7 +2293,8 @@ where
                 state.lock().force_redraw = true;
                 return;
             }
-            KeyCode::Char(',') => {
+            KeyCode::Char(',' | '<') => {
+                crate::recorder::record_action("open_config");
                 on_event(UiEvent::OpenConfig);
                 return;
             }

@@ -41,6 +41,7 @@ pub mod model_client;
 pub mod paths;
 pub mod plugins;
 pub mod providers_detect;
+pub mod recorder;
 pub mod runtime;
 pub mod security;
 pub mod session;

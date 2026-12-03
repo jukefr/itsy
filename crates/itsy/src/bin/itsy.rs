@@ -12,7 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 
@@ -62,9 +62,45 @@ const MAX_IMPROVE_ITERATIONS: u32 = 4;
 
 #[derive(Debug, Parser)]
 #[command(
+    name = "itsy record",
+    about = "Record a session trace for GitHub bug reports (keys, resizes, frames, LLM turns, and tool calls)"
+)]
+struct RecordCli {
+    /// Output JSON file path (defaults to ~/.config/itsy/recordings/itsy-report-<ts>.json)
+    #[arg(short = 'o', long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// Short note describing what you are testing or reproducing
+    #[arg(short = 'n', long, value_name = "TEXT")]
+    note: Option<String>,
+    /// Record metadata, keys, sizes, and timings only (omit frame text and tool summaries)
+    #[arg(long)]
+    no_content: bool,
+    #[command(subcommand)]
+    cmd: Option<RecordSubCmd>,
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordSubCmd {
+    /// List saved session recordings under ~/.config/itsy/recordings/
+    List,
+    /// Print a readable diagnostic summary and event timeline from a saved recording
+    Inspect {
+        /// Path to an itsy-report-*.json file
+        file: PathBuf,
+    },
+}
+
+struct PendingRecordStart {
+    output: Option<PathBuf>,
+    note: Option<String>,
+    include_content: bool,
+}
+
+#[derive(Debug, Parser)]
+#[command(
     name = "itsy",
     version,
-    about = "AI coding agent optimized for small LLMs (8B-35B parameters)"
+    about = "Rust terminal coding agent with a fullscreen TUI for local LLMs"
 )]
 struct Cli {
     /// Model name
@@ -500,6 +536,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         // lines hidden behind Ctrl+T). Otherwise fall back to the
         // non-streaming path which prints once at the end.
         let fs_for_stream = session.mutable.lock().fullscreen.clone();
+        let llm_started = Instant::now();
+        let used_streaming = fs_for_stream.is_some();
         let data = if let Some(fs) = fs_for_stream {
             fs.set_streaming(true);
             let fs_clone = fs.clone();
@@ -515,17 +553,26 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         } else {
             chat_completion(&chat_ctx).await
         };
+        let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
         let Some(data) = data else {
+            itsy::recorder::record_llm_turn(
+                &cfg.model.name,
+                0,
+                0,
+                llm_elapsed_ms,
+                used_streaming,
+                0,
+                Some("no response from model".into()),
+            );
             session.mutable.lock().trace
                 .record_error("chat_completion", "no response from model");
             emit_line(session, "  \x1b[31m✗ No response from model\x1b[0m");
             break;
         };
         record_usage(&data, session, false);
-        state.last_prompt_tokens = data
-            .pointer("/usage/prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(state.last_prompt_tokens);
+        let turn_pt = data.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let turn_ct = data.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        state.last_prompt_tokens = if turn_pt > 0 { turn_pt } else { state.last_prompt_tokens };
 
         let Some(msg) = data.pointer("/choices/0/message").cloned() else {
             break;
@@ -535,6 +582,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        itsy::recorder::record_llm_turn(
+            &cfg.model.name,
+            turn_pt,
+            turn_ct,
+            llm_elapsed_ms,
+            used_streaming,
+            tool_calls.len(),
+            None,
+        );
         let response_content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
         let response_has_content = !response_content.trim().is_empty();
 
@@ -759,13 +815,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     }
                 }
 
-                // Trace step.
+                // Trace + session bug-report recorder step.
                 session.mutable.lock().trace.record_tool_call(
                     &name,
                     &args,
                     &result,
                     elapsed_ms,
                 );
+                let (rec_status, rec_summary) = tool_result_summary(&name, &result, elapsed_ms);
+                itsy::recorder::record_tool_call(&name, rec_status, &rec_summary, elapsed_ms);
 
                 // Fullscreen tool-call counter.
                 let fs_handle = session.mutable.lock().fullscreen.clone();
@@ -2224,7 +2282,14 @@ async fn run_fullscreen_repl(
                 });
             }
             UiEvent::Command(payload) => {
-                if payload.trim().eq_ignore_ascii_case("/update") {
+                let trimmed = payload.trim();
+                if trimmed == "/record" || trimmed.starts_with("/record ") {
+                    let arg = trimmed.strip_prefix("/record").unwrap_or("").trim();
+                    let msg = handle_record_slash_command(arg, &session);
+                    fs.add_chat(itsy::fullscreen::ChatRole::System, msg);
+                    continue;
+                }
+                if trimmed.eq_ignore_ascii_case("/update") {
                     fs.set_status("Checking GitHub releases…");
                     let fs_upd = fs.clone();
                     tokio::spawn(async move {
@@ -2491,11 +2556,154 @@ fn install_timestamped_stdout() {
     }
 }
 
+fn handle_record_slash_command(arg: &str, session: &AgentSession) -> String {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    let sub = parts.first().copied().unwrap_or("");
+    match sub {
+        "" => {
+            if itsy::recorder::is_recording() {
+                stop_and_format_recording(None)
+            } else {
+                let cfg = session.shared.read().config.clone();
+                let path = itsy::recorder::start(&cfg, None, None, true);
+                format!(
+                    "● Recording started -> {}\nReproduce the issue, then run `/record stop` (or `/record note <text>`).",
+                    path.display()
+                )
+            }
+        }
+        "start" => {
+            if itsy::recorder::is_recording() {
+                let p = itsy::recorder::active_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                return format!("Already recording -> {p}");
+            }
+            let mut include_content = true;
+            let mut note_parts = Vec::new();
+            for tok in parts.iter().skip(1) {
+                if *tok == "--no-content" {
+                    include_content = false;
+                } else {
+                    note_parts.push(*tok);
+                }
+            }
+            let note = if note_parts.is_empty() {
+                None
+            } else {
+                Some(note_parts.join(" "))
+            };
+            let cfg = session.shared.read().config.clone();
+            let path = itsy::recorder::start(&cfg, None, note, include_content);
+            format!(
+                "● Recording started -> {}\nReproduce the issue, then run `/record stop`.",
+                path.display()
+            )
+        }
+        "stop" => {
+            let note = if parts.len() > 1 {
+                Some(parts[1..].join(" "))
+            } else {
+                None
+            };
+            stop_and_format_recording(note)
+        }
+        "note" => {
+            let text = parts.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+            if text.is_empty() {
+                "Usage: /record note <description>".into()
+            } else if itsy::recorder::add_note(&text) {
+                format!("Added recording note: {text}")
+            } else {
+                "Not currently recording. Start one with `/record start`.".into()
+            }
+        }
+        "status" => {
+            if let Some(p) = itsy::recorder::active_path() {
+                format!("● Recording active -> {}", p.display())
+            } else {
+                "No active recording. Run `/record` to start one.".into()
+            }
+        }
+        "list" => {
+            let files = itsy::recorder::list_saved_recordings();
+            if files.is_empty() {
+                format!(
+                    "No saved recordings in {}.",
+                    itsy::recorder::default_recordings_dir().display()
+                )
+            } else {
+                let mut out = String::from("Saved session recordings:\n");
+                for p in files.iter().take(10) {
+                    out.push_str(&format!("  {}\n", p.display()));
+                }
+                out.push_str("Inspect with: itsy record inspect <file>");
+                out
+            }
+        }
+        _ => "Usage: /record [start [--no-content] [note] | stop [note] | note <text> | status | list]".into(),
+    }
+}
+
+fn stop_and_format_recording(note: Option<String>) -> String {
+    match itsy::recorder::stop(note) {
+        Ok(Some(saved)) => format!(
+            "Saved session recording ({} events, {:.1}s) -> {}\nInspect with: itsy record inspect {}",
+            saved.event_count,
+            saved.duration_ms as f64 / 1000.0,
+            saved.path.display(),
+            saved.path.display()
+        ),
+        Ok(None) => "No active recording.".into(),
+        Err(e) => format!("Failed to save recording: {e}"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     load_dotenv();
     itsy::interrupt::install();
-    let cli = Cli::parse();
+
+    // Handle `itsy record [list | inspect <file> | --output ... --note ... --no-content]`
+    // cleanly without conflicting with positional prompt arguments.
+    let mut pending_record: Option<PendingRecordStart> = None;
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cli = if raw_args.get(1).map(|s| s.as_str()) == Some("record") {
+        let mut rec_args = vec!["itsy record".to_string()];
+        rec_args.extend(raw_args.iter().skip(2).cloned());
+        let rec = RecordCli::parse_from(rec_args);
+        match rec.cmd {
+            Some(RecordSubCmd::List) => {
+                let files = itsy::recorder::list_saved_recordings();
+                if files.is_empty() {
+                    println!(
+                        "No saved recordings found in {}",
+                        itsy::recorder::default_recordings_dir().display()
+                    );
+                } else {
+                    for p in files {
+                        println!("{}", p.display());
+                    }
+                }
+                return Ok(());
+            }
+            Some(RecordSubCmd::Inspect { file }) => {
+                let report = itsy::recorder::load_report(&file)?;
+                print!("{}", itsy::recorder::format_report_summary(&report));
+                return Ok(());
+            }
+            None => {
+                pending_record = Some(PendingRecordStart {
+                    output: rec.output,
+                    note: rec.note,
+                    include_content: !rec.no_content,
+                });
+                Cli::parse_from(["itsy"])
+            }
+        }
+    } else {
+        Cli::parse()
+    };
 
     // Open the always-on session log file before anything else runs. Every
     // mode (bench, classic, fullscreen TUI) appends to this. Lands at
@@ -2653,6 +2861,11 @@ async fn main() -> Result<()> {
 
     let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone(), true));
 
+    if let Some(rec) = pending_record.take() {
+        let cfg = session.shared.read().config.clone();
+        let _ = itsy::recorder::start(&cfg, rec.output, rec.note, rec.include_content);
+    }
+
     if cli.resume {
         if let Some(record) = session.shared.write().sessions.resume() {
             session.mutable.lock().history.extend(record.messages.iter().cloned());
@@ -2683,6 +2896,23 @@ async fn main() -> Result<()> {
         run_repl(&session).await
     };
     mcp_bridge.kill();
+
+    // If a session recording was active (from `itsy record` or `/record`),
+    // flush and save it cleanly on exit so nothing is lost.
+    if itsy::recorder::is_recording() {
+        if let Ok(Some(saved)) = itsy::recorder::stop(None) {
+            println!(
+                "Saved session recording ({} events, {:.1}s) -> {}",
+                saved.event_count,
+                saved.duration_ms as f64 / 1000.0,
+                saved.path.display()
+            );
+            println!(
+                "Review summary with: itsy record inspect {}",
+                saved.path.display()
+            );
+        }
+    }
 
     if let Some(new_bin) = relaunch_exe {
         let has_history = !session.mutable.lock().history.is_empty();
