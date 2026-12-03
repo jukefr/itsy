@@ -511,7 +511,15 @@ pub fn render_config_panel(
 
     lines.push(Line::from(""));
     lines.push(section("Appearance"));
-    push_row(&mut lines, panel, 5, "Theme", panel.values.theme.clone(), theme, inner_w);
+    push_row(
+        &mut lines,
+        panel,
+        5,
+        "Theme",
+        format!("◀ {} ▶", panel.values.theme),
+        theme,
+        inner_w,
+    );
 
     lines.push(Line::from(""));
     lines.push(section("Behavior"));
@@ -599,13 +607,17 @@ fn push_row(
         theme.surface_bg
     };
     let marker = if selected { " ▸ " } else { "   " };
-    let marker_style = Style::default()
-        .fg(theme.accent)
-        .bg(row_bg)
-        .add_modifier(Modifier::BOLD);
+    let marker_style = if selected {
+        Style::default()
+            .fg(theme.selected_accent)
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.accent).bg(row_bg)
+    };
     let label_style = if selected {
         Style::default()
-            .fg(theme.text)
+            .fg(theme.selected_fg)
             .bg(row_bg)
             .add_modifier(Modifier::BOLD)
     } else {
@@ -613,12 +625,12 @@ fn push_row(
     };
     let val_style = if is_editing {
         Style::default()
-            .fg(theme.warning)
+            .fg(theme.selected_fg)
             .bg(row_bg)
-            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else if selected {
         Style::default()
-            .fg(theme.accent)
+            .fg(theme.selected_accent)
             .bg(row_bg)
             .add_modifier(Modifier::BOLD)
     } else {
@@ -629,12 +641,31 @@ fn push_row(
     let used = 3 + label_col.chars().count() + shown_value.chars().count();
     let pad = " ".repeat(inner_w.saturating_sub(used));
 
-    lines.push(Line::from(vec![
+    // When a multi-select value includes a parenthetical hint like
+    // `◀ Ollama ▶  (local · port 11434)`, render the hint with selected_muted
+    // so both the active choice and its hint stay high-contrast on selected_bg.
+    let mut spans = vec![
         Span::styled(marker.to_string(), marker_style),
         Span::styled(label_col, label_style),
-        Span::styled(shown_value, val_style),
-        Span::styled(pad, Style::default().bg(row_bg)),
-    ]));
+    ];
+    if !is_editing {
+        if let Some((main, hint)) = shown_value.split_once("  (") {
+            let hint_style = if selected {
+                Style::default().fg(theme.selected_muted).bg(row_bg)
+            } else {
+                Style::default().fg(theme.muted).bg(row_bg)
+            };
+            spans.push(Span::styled(main.to_string(), val_style));
+            spans.push(Span::styled(format!("  ({hint}"), hint_style));
+        } else {
+            spans.push(Span::styled(shown_value, val_style));
+        }
+    } else {
+        spans.push(Span::styled(shown_value, val_style));
+    }
+    spans.push(Span::styled(pad, Style::default().bg(row_bg)));
+
+    lines.push(Line::from(spans));
 }
 
 fn format_provider(id: &str) -> String {

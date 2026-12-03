@@ -226,6 +226,20 @@ pub static SPINNER_TICK: std::sync::atomic::AtomicUsize =
 
 static MODAL_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
+/// Interactive update prompt state machine (matching `paneo`'s confirmation popup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePromptPhase {
+    Confirm { selected_button: usize },
+    Installing,
+    Error { message: String, selected_button: usize },
+}
+
+impl Default for UpdatePromptPhase {
+    fn default() -> Self {
+        Self::Confirm { selected_button: 0 }
+    }
+}
+
 #[derive(Debug)]
 pub struct FullscreenState {
     pub theme_name: String,
@@ -253,6 +267,9 @@ pub struct FullscreenState {
     pub config_panel: Option<ConfigPanelState>,
     pub available_update: Option<UpdateInfo>,
     pub update_modal_open: bool,
+    pub update_phase: UpdatePromptPhase,
+    /// When set on exit, the CLI cleanly `exec`s into this newly installed binary.
+    pub relaunch_exe: Option<PathBuf>,
     pub quit_confirm: bool,
     pub quit: bool,
     pub busy: bool,
@@ -307,6 +324,8 @@ impl Default for FullscreenState {
             config_panel: None,
             available_update: None,
             update_modal_open: false,
+            update_phase: UpdatePromptPhase::default(),
+            relaunch_exe: None,
             quit_confirm: false,
             quit: false,
             busy: false,
@@ -390,7 +409,56 @@ impl Fullscreen {
     }
 
     pub fn set_available_update(&self, info: Option<UpdateInfo>) {
-        self.state.lock().available_update = info;
+        let mut st = self.state.lock();
+        st.available_update = info;
+        if st.available_update.is_none() {
+            st.update_modal_open = false;
+            st.update_phase = UpdatePromptPhase::default();
+        }
+    }
+
+    /// Record a newly discovered GitHub release and automatically pop open the
+    /// confirmation modal (like `paneo`) when the user is idle and no setup/modal
+    /// overlay is currently active.
+    pub fn notify_available_update(&self, info: UpdateInfo) {
+        let mut st = self.state.lock();
+        let can_auto_open = st.config_panel.is_none()
+            && st.modal.is_none()
+            && !st.quit_confirm
+            && !st.busy
+            && st.input.is_empty();
+        st.available_update = Some(info);
+        st.update_phase = UpdatePromptPhase::Confirm { selected_button: 0 };
+        if can_auto_open {
+            st.palette_open = false;
+            st.update_modal_open = true;
+        }
+    }
+
+    pub fn set_update_installing(&self) {
+        let mut st = self.state.lock();
+        st.update_phase = UpdatePromptPhase::Installing;
+        st.update_modal_open = true;
+    }
+
+    pub fn set_update_error(&self, message: impl Into<String>) {
+        let mut st = self.state.lock();
+        st.update_phase = UpdatePromptPhase::Error {
+            message: message.into(),
+            selected_button: 0,
+        };
+        st.update_modal_open = true;
+    }
+
+    pub fn request_relaunch(&self, exe: PathBuf) {
+        let mut st = self.state.lock();
+        st.relaunch_exe = Some(exe);
+        st.quit = true;
+        MODAL_CV.notify_all();
+    }
+
+    pub fn take_relaunch_exe(&self) -> Option<PathBuf> {
+        self.state.lock().relaunch_exe.take()
     }
 
     pub fn open_config_panel(&self, values: ConfigValues, models: Vec<String>) {
@@ -424,6 +492,8 @@ impl Fullscreen {
     pub fn open_update_modal(&self) {
         let mut st = self.state.lock();
         if st.available_update.is_some() {
+            st.palette_open = false;
+            st.update_phase = UpdatePromptPhase::Confirm { selected_button: 0 };
             st.update_modal_open = true;
         }
     }
@@ -1289,12 +1359,18 @@ fn render_palette(st: &FullscreenState, input_area: Rect) -> (Paragraph<'static>
             lines.push(Line::from(vec![
                 Span::styled(
                     marker.to_string(),
-                    Style::default().fg(p.accent).bg(row_bg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(if is_sel { p.selected_accent } else { p.accent })
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     cmd_col,
                     if is_sel {
-                        Style::default().fg(p.accent).bg(row_bg).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(p.selected_accent)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(p.text).bg(row_bg)
                     },
@@ -1302,7 +1378,7 @@ fn render_palette(st: &FullscreenState, input_area: Rect) -> (Paragraph<'static>
                 Span::styled(
                     desc.clone(),
                     Style::default()
-                        .fg(if is_sel { p.text } else { p.muted })
+                        .fg(if is_sel { p.selected_muted } else { p.muted })
                         .bg(row_bg),
                 ),
                 Span::styled(pad, Style::default().bg(row_bg)),
@@ -1366,55 +1442,153 @@ fn render_modal<'a>(modal: &'a PendingModal, area: Rect, p: &Palette) -> (Paragr
     (par, Rect { x, y, width: w, height: h })
 }
 
-fn render_update_modal(info: &UpdateInfo, area: Rect, p: &Palette) -> (Paragraph<'static>, Rect) {
+fn render_update_modal(
+    info: &UpdateInfo,
+    phase: &UpdatePromptPhase,
+    area: Rect,
+    p: &Palette,
+    tick: usize,
+) -> (Paragraph<'static>, Rect) {
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(""),
         Line::from(vec![
             Span::raw("  "),
+            Span::styled("itsy ", Style::default().fg(p.muted)),
             Span::styled(
-                format!("itsy v{}  →  v{}", info.current_version, info.latest_version),
+                format!("v{}", info.current_version),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  →  ", Style::default().fg(p.muted)),
+            Span::styled(
+                format!("v{}", info.latest_version),
                 Style::default().fg(p.success).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(""),
     ];
-    for note in info.notes.iter().take(5) {
-        lines.push(Line::from(vec![
-            Span::styled("  • ", Style::default().fg(p.accent)),
-            Span::styled(note.clone(), Style::default().fg(p.text)),
-        ]));
-    }
-    if info.notes.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  New release available on GitHub.",
-            Style::default().fg(p.muted),
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            " Enter ",
-            Style::default()
-                .fg(p.accent_fg)
-                .bg(p.success)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" Install update    ", Style::default().fg(p.text)),
-        Span::styled(" Esc ", Style::default().fg(p.text).bg(p.selected_bg)),
-        Span::styled(" Later", Style::default().fg(p.muted)),
-    ]));
 
+    match phase {
+        UpdatePromptPhase::Confirm { selected_button } => {
+            let max_notes = if area.height >= 20 { 4 } else { 2 };
+            let shown = info.notes.len().min(max_notes);
+            for note in info.notes.iter().take(shown) {
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(p.muted)),
+                    Span::styled(note.clone(), Style::default().fg(p.text)),
+                ]));
+            }
+            if info.notes.len() > shown {
+                let extra = info.notes.len() - shown;
+                lines.push(Line::from(Span::styled(
+                    format!("    +{extra} more in release notes"),
+                    Style::default().fg(p.dim),
+                )));
+            } else if info.notes.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  A new release is available on GitHub.",
+                    Style::default().fg(p.muted),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Verifies SHA-256 and relaunches automatically.",
+                Style::default().fg(p.dim),
+            )));
+            lines.push(Line::from(""));
+            let btn_primary = if *selected_button == 0 {
+                Style::default()
+                    .fg(p.selected_fg)
+                    .bg(p.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted)
+            };
+            let btn_secondary = if *selected_button == 1 {
+                Style::default()
+                    .fg(p.selected_fg)
+                    .bg(p.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted)
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" Update now ", btn_primary),
+                Span::raw("   "),
+                Span::styled(" Later ", btn_secondary),
+            ]));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ←→ select   Enter confirm   Esc dismiss",
+                Style::default().fg(p.dim),
+            )));
+        }
+        UpdatePromptPhase::Installing => {
+            let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("{spinner} "), Style::default().fg(p.accent)),
+                Span::styled(
+                    format!("Downloading v{} and verifying SHA-256…", info.latest_version),
+                    Style::default().fg(p.text),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  itsy will relaunch automatically once installed.",
+                Style::default().fg(p.dim),
+            )));
+        }
+        UpdatePromptPhase::Error { message, selected_button } => {
+            lines.push(Line::from(vec![
+                Span::styled("  ✗ ", Style::default().fg(p.error)),
+                Span::styled(message.clone(), Style::default().fg(p.error)),
+            ]));
+            lines.push(Line::from(""));
+            let btn_retry = if *selected_button == 0 {
+                Style::default()
+                    .fg(p.selected_fg)
+                    .bg(p.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted)
+            };
+            let btn_close = if *selected_button == 1 {
+                Style::default()
+                    .fg(p.selected_fg)
+                    .bg(p.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.muted)
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" Retry ", btn_retry),
+                Span::raw("   "),
+                Span::styled(" Close ", btn_close),
+            ]));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  ←→ select   Enter confirm   Esc close",
+                Style::default().fg(p.dim),
+            )));
+        }
+    }
+
+    let border_col = match phase {
+        UpdatePromptPhase::Error { .. } => p.error,
+        _ => p.border,
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.success))
+        .border_style(Style::default().fg(border_col))
         .style(Style::default().bg(p.surface_bg))
         .title(Span::styled(
-            " ↑ Update available ",
-            Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+            " update available ",
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ));
-    let w = area.width.saturating_sub(4).clamp(44, 68);
+    let w = area.width.saturating_sub(4).clamp(46, 66);
     let h = (lines.len() as u16 + 3).min(area.height.saturating_sub(2)).max(9);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -1432,14 +1606,20 @@ fn render_quit_confirm<'a>(area: Rect, p: &Palette) -> (Paragraph<'a>, Rect) {
         Line::from(""),
         Line::from(Span::styled(
             "Quit itsy?",
-            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" y ", Style::default().fg(p.accent_fg).bg(p.warning).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " y ",
+                Style::default()
+                    .fg(p.selected_fg)
+                    .bg(p.selected_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" quit    ", Style::default().fg(p.text)),
-            Span::styled(" n / Esc ", Style::default().fg(p.text).bg(p.selected_bg)),
-            Span::styled(" cancel", Style::default().fg(p.muted)),
+            Span::styled(" n / Esc ", Style::default().fg(p.muted)),
+            Span::styled(" cancel", Style::default().fg(p.dim)),
         ]),
     ];
     let block = Block::default()
@@ -1586,7 +1766,7 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Update modal
     if st.update_modal_open {
         if let Some(info) = &st.available_update {
-            let (par, rect) = render_update_modal(info, area, &p);
+            let (par, rect) = render_update_modal(info, &st.update_phase, area, &p, tick);
             f.render_widget(Clear, rect);
             f.render_widget(par, rect);
         }
@@ -1851,18 +2031,40 @@ where
         let install_info = {
             let mut st = state.lock();
             if st.update_modal_open {
-                match key.code {
-                    KeyCode::Enter => {
-                        st.update_modal_open = false;
-                        st.status = "Downloading update…".into();
-                        st.status_set_at = Some(Instant::now());
-                        Some(st.available_update.clone())
-                    }
-                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                        st.update_modal_open = false;
+                match &mut st.update_phase {
+                    UpdatePromptPhase::Installing => {
+                        // Do not dismiss mid-download.
                         Some(None)
                     }
-                    _ => Some(None),
+                    UpdatePromptPhase::Confirm { selected_button }
+                    | UpdatePromptPhase::Error { selected_button, .. } => match key.code {
+                        KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Tab
+                        | KeyCode::Char('h')
+                        | KeyCode::Char('l') => {
+                            *selected_button = if *selected_button == 0 { 1 } else { 0 };
+                            Some(None)
+                        }
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            st.update_phase = UpdatePromptPhase::Installing;
+                            Some(st.available_update.clone())
+                        }
+                        KeyCode::Enter => {
+                            if *selected_button == 0 {
+                                st.update_phase = UpdatePromptPhase::Installing;
+                                Some(st.available_update.clone())
+                            } else {
+                                st.update_modal_open = false;
+                                Some(None)
+                            }
+                        }
+                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                            st.update_modal_open = false;
+                            Some(None)
+                        }
+                        _ => Some(None),
+                    },
                 }
             } else {
                 None

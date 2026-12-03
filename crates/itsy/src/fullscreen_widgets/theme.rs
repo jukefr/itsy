@@ -41,6 +41,9 @@ pub struct Theme {
     pub bg: Color,
     pub surface_bg: Color,
     pub selected_bg: Color,
+    pub selected_fg: Color,
+    pub selected_accent: Color,
+    pub selected_muted: Color,
     pub user_message_bg: Color,
     pub custom_message_bg: Color,
     pub tool_pending_bg: Color,
@@ -117,6 +120,9 @@ impl Theme {
             bg: Color::Rgb(0x11, 0x13, 0x18),
             surface_bg: Color::Rgb(0x17, 0x1a, 0x22),
             selected_bg: Color::Rgb(0x22, 0x27, 0x34),
+            selected_fg: Color::Rgb(0xf0, 0xf3, 0xfa),
+            selected_accent: Color::Rgb(0x89, 0xb4, 0xfa),
+            selected_muted: Color::Rgb(0xb8, 0xc2, 0xd9),
             user_message_bg: Color::Rgb(0x18, 0x1c, 0x25),
             custom_message_bg: Color::Rgb(0x1c, 0x20, 0x2b),
             tool_pending_bg: Color::Rgb(0x17, 0x1a, 0x22),
@@ -194,6 +200,9 @@ impl Theme {
             bg: Color::Rgb(0x1e, 0x1e, 0x2e),
             surface_bg: Color::Rgb(0x25, 0x25, 0x38),
             selected_bg: Color::Rgb(0x31, 0x32, 0x44),
+            selected_fg: Color::Rgb(0xcd, 0xd6, 0xf4),
+            selected_accent: Color::Rgb(0x89, 0xb4, 0xfa),
+            selected_muted: Color::Rgb(0xba, 0xc2, 0xde),
             user_message_bg: Color::Rgb(0x2a, 0x2b, 0x3d),
             custom_message_bg: Color::Rgb(0x31, 0x32, 0x44),
             tool_pending_bg: Color::Rgb(0x2a, 0x2b, 0x3d),
@@ -266,6 +275,9 @@ impl Theme {
             bg: Color::Rgb(0x28, 0x2a, 0x36),
             surface_bg: Color::Rgb(0x2f, 0x32, 0x42),
             selected_bg: Color::Rgb(0x38, 0x3b, 0x4d),
+            selected_fg: Color::Rgb(0xf8, 0xf8, 0xf2),
+            selected_accent: Color::Rgb(0xd6, 0xac, 0xff),
+            selected_muted: Color::Rgb(0xc0, 0xc9, 0xeb),
             user_message_bg: Color::Rgb(0x34, 0x37, 0x46),
             custom_message_bg: Color::Rgb(0x38, 0x3b, 0x4d),
             tool_pending_bg: Color::Rgb(0x34, 0x37, 0x46),
@@ -338,6 +350,9 @@ impl Theme {
             bg: Color::Rgb(0x28, 0x28, 0x28),
             surface_bg: Color::Rgb(0x32, 0x30, 0x2f),
             selected_bg: Color::Rgb(0x3c, 0x38, 0x36),
+            selected_fg: Color::Rgb(0xfb, 0xf1, 0xc7),
+            selected_accent: Color::Rgb(0xfa, 0xbd, 0x2f),
+            selected_muted: Color::Rgb(0xd5, 0xc4, 0xa1),
             user_message_bg: Color::Rgb(0x36, 0x32, 0x30),
             custom_message_bg: Color::Rgb(0x3c, 0x38, 0x36),
             tool_pending_bg: Color::Rgb(0x36, 0x32, 0x30),
@@ -410,6 +425,9 @@ impl Theme {
             bg: Color::Rgb(0x19, 0x17, 0x24),
             surface_bg: Color::Rgb(0x1f, 0x1d, 0x2e),
             selected_bg: Color::Rgb(0x39, 0x35, 0x52),
+            selected_fg: Color::Rgb(0xe0, 0xde, 0xf4),
+            selected_accent: Color::Rgb(0xc4, 0xa7, 0xe7),
+            selected_muted: Color::Rgb(0xc2, 0xbe, 0xdc),
             user_message_bg: Color::Rgb(0x26, 0x23, 0x3a),
             custom_message_bg: Color::Rgb(0x2e, 0x2a, 0x45),
             tool_pending_bg: Color::Rgb(0x26, 0x23, 0x3a),
@@ -482,7 +500,10 @@ impl Theme {
 
             bg: Color::Reset,
             surface_bg: Color::Reset,
-            selected_bg: Color::Reset,
+            selected_bg: Color::Indexed(4),
+            selected_fg: Color::Indexed(0),
+            selected_accent: Color::Indexed(0),
+            selected_muted: Color::Indexed(0),
             user_message_bg: Color::Reset,
             custom_message_bg: Color::Reset,
             tool_pending_bg: Color::Reset,
@@ -554,7 +575,10 @@ impl Theme {
 
             bg: Color::Rgb(0xfa, 0xfa, 0xfa),
             surface_bg: Color::Rgb(0xf1, 0xf3, 0xf7),
-            selected_bg: Color::Rgb(0xdf, 0xe6, 0xf2),
+            selected_bg: Color::Rgb(0xd4, 0xe0, 0xf2),
+            selected_fg: Color::Rgb(0x11, 0x14, 0x1b),
+            selected_accent: Color::Rgb(0x00, 0x45, 0x70),
+            selected_muted: Color::Rgb(0x36, 0x3d, 0x4c),
             user_message_bg: Color::Rgb(0xe8, 0xee, 0xf6),
             custom_message_bg: Color::Rgb(0xf3, 0xed, 0xfb),
             tool_pending_bg: Color::Rgb(0xee, 0xf2, 0xf7),
@@ -628,7 +652,10 @@ impl Theme {
 
             bg: Color::Reset,
             surface_bg: Color::Reset,
-            selected_bg: Color::DarkGray,
+            selected_bg: Color::White,
+            selected_fg: Color::Black,
+            selected_accent: Color::Black,
+            selected_muted: Color::Black,
             user_message_bg: Color::Reset,
             custom_message_bg: Color::Reset,
             tool_pending_bg: Color::Reset,
@@ -785,5 +812,69 @@ mod tests {
         let t = Theme::dark();
         assert_eq!(BlockState::Error.border_color(&t), t.error);
         assert_eq!(BlockState::Warning.border_color(&t), t.warning);
+    }
+
+    #[test]
+    fn overlay_themes_maintain_high_contrast_on_selected_rows() {
+        fn rel_luminance(r: u8, g: u8, b: u8) -> f64 {
+            let chan = |c: u8| {
+                let s = c as f64 / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(r) + 0.7152 * chan(g) + 0.7220 * 0.0 + 0.0722 * chan(b)
+        }
+        fn contrast_ratio(a: Color, b: Color) -> f64 {
+            let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (a, b) else {
+                panic!("expected RGB colors");
+            };
+            let l1 = rel_luminance(r1, g1, b1);
+            let l2 = rel_luminance(r2, g2, b2);
+            let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Adaptive & minimal must never paint selected text/accent/muted the same color as selected_bg.
+        for name in ["adaptive", "minimal"] {
+            let t = Theme::from_name(name);
+            assert_ne!(t.selected_fg, t.selected_bg, "{name}: selected_fg == selected_bg");
+            assert_ne!(t.selected_accent, t.selected_bg, "{name}: selected_accent == selected_bg");
+            assert_ne!(t.selected_muted, t.selected_bg, "{name}: selected_muted == selected_bg");
+        }
+
+        // Every RGB preset must meet WCAG AA (>= 4.5:1) on both overlay surface and selected rows.
+        for name in [
+            "tokyo-night",
+            "catppuccin-mocha",
+            "dracula",
+            "gruvbox-dark",
+            "rose-pine",
+            "light",
+        ] {
+            let t = Theme::from_name(name);
+            assert!(
+                contrast_ratio(t.text, t.surface_bg) >= 4.5,
+                "{name}: text/surface_bg contrast too low ({:.2})",
+                contrast_ratio(t.text, t.surface_bg)
+            );
+            assert!(
+                contrast_ratio(t.selected_fg, t.selected_bg) >= 4.5,
+                "{name}: selected_fg/selected_bg contrast too low ({:.2})",
+                contrast_ratio(t.selected_fg, t.selected_bg)
+            );
+            assert!(
+                contrast_ratio(t.selected_accent, t.selected_bg) >= 4.5,
+                "{name}: selected_accent/selected_bg contrast too low ({:.2})",
+                contrast_ratio(t.selected_accent, t.selected_bg)
+            );
+            assert!(
+                contrast_ratio(t.selected_muted, t.selected_bg) >= 4.5,
+                "{name}: selected_muted/selected_bg contrast too low ({:.2})",
+                contrast_ratio(t.selected_muted, t.selected_bg)
+            );
+        }
     }
 }

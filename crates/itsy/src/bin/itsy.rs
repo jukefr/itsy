@@ -1986,7 +1986,10 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
 /// Spawns the blocking `fullscreen::run_loop_with_events` on a dedicated thread
 /// and handles prompts, slash commands, interactive Config Panel saves, live
 /// model discovery, and background GitHub Release update checks asynchronously.
-async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Result<()> {
+async fn run_fullscreen_repl(
+    session: Arc<AgentSession>,
+    open_setup: bool,
+) -> Result<Option<PathBuf>> {
     use itsy::fullscreen::{Fullscreen, UiEvent};
     use itsy::fullscreen_widgets::config_panel::ConfigValues;
     use tokio::sync::mpsc;
@@ -2037,14 +2040,16 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Re
         });
     }
 
-    // Non-blocking background update check on startup.
+    // Non-blocking background update check on startup: if a newer release is
+    // published on GitHub, pop open the confirmation modal automatically
+    // (like `paneo`) unless setup or another overlay is active.
     if itsy::settings::get().check_updates {
         let fs_upd = fs.clone();
         tokio::spawn(async move {
             if let Ok(Some(info)) =
                 itsy::updater::check_github_releases(env!("CARGO_PKG_VERSION")).await
             {
-                fs_upd.set_available_update(Some(info));
+                fs_upd.notify_available_update(info);
             }
         });
     }
@@ -2133,43 +2138,62 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Re
                 }
             }
             UiEvent::InstallUpdate(info) => {
+                fs.set_update_installing();
                 let fs_upd = fs.clone();
+                let session_upd = session.clone();
                 tokio::spawn(async move {
                     match std::env::current_exe() {
                         Ok(exe) => {
                             match itsy::updater::download_and_install_update(&info, &exe).await {
                                 Ok(dest) => {
-                                    fs_upd.set_available_update(None);
-                                    fs_upd.set_status(format!(
-                                        "Updated to v{} — restart itsy",
-                                        info.latest_version
-                                    ));
-                                    fs_upd.add_chat(
-                                        itsy::fullscreen::ChatRole::System,
-                                        format!(
-                                            "✓ Updated itsy v{} -> v{} at {}. Restart itsy to use the new version.",
-                                            info.current_version,
-                                            info.latest_version,
-                                            dest.display()
-                                        ),
-                                    );
+                                    // Persist any active conversation so the relaunched
+                                    // binary resumes seamlessly right where the user left off.
+                                    persist_session_after_turn(&session_upd);
+                                    fs_upd.request_relaunch(dest);
                                 }
                                 Err(e) => {
-                                    fs_upd.set_status(format!("Update failed: {e}"));
-                                    fs_upd.add_chat(
-                                        itsy::fullscreen::ChatRole::System,
-                                        format!("✗ Update failed: {e}"),
-                                    );
+                                    fs_upd.set_update_error(format!("{e}"));
                                 }
                             }
                         }
                         Err(e) => {
-                            fs_upd.set_status(format!("Update failed: {e}"));
+                            fs_upd.set_update_error(format!("{e}"));
                         }
                     }
                 });
             }
             UiEvent::Command(payload) => {
+                if payload.trim().eq_ignore_ascii_case("/update") {
+                    fs.set_status("Checking GitHub releases…");
+                    let fs_upd = fs.clone();
+                    tokio::spawn(async move {
+                        match itsy::updater::check_github_releases(env!("CARGO_PKG_VERSION")).await {
+                            Ok(Some(info)) => {
+                                fs_upd.set_status("");
+                                fs_upd.set_available_update(Some(info));
+                                fs_upd.open_update_modal();
+                            }
+                            Ok(None) => {
+                                fs_upd.set_status("");
+                                fs_upd.add_chat(
+                                    itsy::fullscreen::ChatRole::System,
+                                    format!(
+                                        "itsy v{} is already up to date.",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                fs_upd.set_status("");
+                                fs_upd.add_chat(
+                                    itsy::fullscreen::ChatRole::System,
+                                    format!("Update check failed: {e}"),
+                                );
+                            }
+                        }
+                    });
+                    continue;
+                }
                 match run_slash_command(&payload, &session).await {
                     Ok(CommandResult::Quit) => {
                         fs.request_quit();
@@ -2207,10 +2231,11 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Re
         }
     }
 
+    let relaunch_exe = fs.take_relaunch_exe();
     fs.request_quit();
     let _ = ui_handle.join();
     session.mutable.lock().fullscreen = None;
-    Ok(())
+    Ok(relaunch_exe)
 }
 
 /// Build [`Config`] and [`Flags`] from CLI args, then merge everything into
@@ -2584,11 +2609,38 @@ async fn main() -> Result<()> {
     }
 
     let open_setup = needs_tui_setup || session.shared.read().config.model.name.is_empty();
+    let mut relaunch_exe: Option<PathBuf> = None;
     let res = if use_fullscreen {
-        run_fullscreen_repl(session.clone(), open_setup).await
+        match run_fullscreen_repl(session.clone(), open_setup).await {
+            Ok(relaunch) => {
+                relaunch_exe = relaunch;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     } else {
         run_repl(&session).await
     };
     mcp_bridge.kill();
+
+    if let Some(new_bin) = relaunch_exe {
+        let has_history = !session.mutable.lock().history.is_empty();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut args: Vec<String> = std::env::args().skip(1).collect();
+            if has_history && !args.iter().any(|a| a == "--resume") {
+                args.push("--resume".into());
+            }
+            let err = std::process::Command::new(&new_bin).args(&args).exec();
+            eprintln!("  ✗ Updated binary installed at {}, failed to relaunch: {err}", new_bin.display());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = has_history;
+            println!("  ✓ Updated binary installed at {}. Please restart itsy.", new_bin.display());
+        }
+    }
+
     res
 }
