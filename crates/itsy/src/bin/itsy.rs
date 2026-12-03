@@ -2334,13 +2334,16 @@ fn install_timestamped_stdout() {
     use std::os::unix::io::FromRawFd;
 
     fn redirect(fd: libc::c_int, label: &str) -> Option<(libc::c_int, libc::c_int)> {
-        // Duplicate the original target fd so we can keep writing real output.
-        let original = unsafe { libc::dup(fd) };
+        // Duplicate the original target fd with CLOEXEC so child processes
+        // (including background servers spawned via bash) never inherit the
+        // parent's stdout/stderr pipe and hang callers waiting for EOF.
+        let original = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
         if original < 0 {
             eprintln!("[timestamp] dup({label}) failed: {}", std::io::Error::last_os_error());
             return None;
         }
-        // Create a pipe; we'll redirect the target fd to the write end.
+        // Create a pipe with CLOEXEC on both ends; dup2 below clears CLOEXEC
+        // on the target fd (1/2) only, keeping read_fd and original closed on exec.
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
             eprintln!("[timestamp] pipe failed: {}", std::io::Error::last_os_error());
@@ -2348,6 +2351,10 @@ fn install_timestamped_stdout() {
             return None;
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
+        unsafe {
+            libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         if unsafe { libc::dup2(write_fd, fd) } < 0 {
             eprintln!("[timestamp] dup2 failed: {}", std::io::Error::last_os_error());
             unsafe { libc::close(read_fd) };

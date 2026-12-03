@@ -188,12 +188,16 @@ class ItsyAgent(BaseInstalledAgent):
         timeout_prefix = (
             f"timeout -k 10 {trial_timeout} " if trial_timeout > 0 else ""
         )
+        # Redirect directly to a file rather than piping through `| tee`: if the
+        # agent launches a background server (e.g. pypi-server, gRPC server),
+        # a pipeline blocks forever waiting for EOF on the pipe write end.
         cmd = (
             f"mkdir -p /tmp/itsy-home /logs/agent && "
-            f"( {timeout_prefix}{self._BINARY_TARGET} {' '.join(flags)} -p {escaped} "
-            f"2>&1 </dev/null ; rc=$?; "
-            f"if [ \"$rc\" -eq 124 ]; then echo '[itsy-bench] trial timed out after {trial_timeout}s'; fi; "
-            f"exit 0 ) | tee /logs/agent/{self._OUTPUT_FILENAME}"
+            f"{timeout_prefix}{self._BINARY_TARGET} {' '.join(flags)} -p {escaped} "
+            f">/logs/agent/{self._OUTPUT_FILENAME} 2>&1 </dev/null; "
+            f"rc=$?; "
+            f"if [ \"$rc\" -eq 124 ]; then echo '[itsy-bench] trial timed out after {trial_timeout}s' >>/logs/agent/{self._OUTPUT_FILENAME}; fi; "
+            f"exit 0"
         )
         await self.exec_as_agent(environment, command=cmd, env=env)
 
