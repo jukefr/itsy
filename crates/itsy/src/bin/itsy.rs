@@ -356,6 +356,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         let compacted_len = {
             let mut locked = session.mutable.lock();
             if itsy::session::compaction::maybe_compact(&mut locked.history) {
+                if let Some(fs) = locked.fullscreen.clone() {
+                    let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
+                    fs.set_compressed_tokens(comp);
+                }
                 Some(locked.history.len() as u32)
             } else {
                 None
@@ -401,6 +405,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             let evicted = itsy::session::compaction::mid_turn_evict(&mut locked.history);
             if evicted > 0 {
                 session.shared.write().token_monitor.record_eviction();
+                if let Some(fs) = locked.fullscreen.clone() {
+                    let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
+                    fs.set_compressed_tokens(comp);
+                }
             }
         }
 
@@ -1816,8 +1824,15 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
                 fs.set_model(updated_cfg.model.name.clone());
                 fs.set_context_window(updated_cfg.context.detected_window);
             }
+            let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
+            fs.set_compressed_tokens(comp);
             if locked.history.is_empty() {
                 fs.set_token_count(0, 0);
+            } else {
+                let est = itsy::session::tokens::estimate_history_tokens(&locked.history) as u32;
+                if comp > 0 {
+                    fs.set_token_count(est, 0);
+                }
             }
         }
     }
@@ -1825,31 +1840,232 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
     res
 }
 
-fn persist_session_after_turn(session: &AgentSession) {
-    let history = session.mutable.lock().history.clone();
+fn format_relative_age(updated_at: &str) -> String {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let updated = chrono::DateTime::parse_from_rfc3339(updated_at)
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(now_ms);
+    let age_mins = ((now_ms - updated) / 60_000).max(0);
+    if age_mins < 1 {
+        "just now".into()
+    } else if age_mins < 60 {
+        format!("{age_mins}m ago")
+    } else if age_mins < 1440 {
+        format!("{}h ago", age_mins / 60)
+    } else {
+        format!("{}d ago", age_mins / 1440)
+    }
+}
+
+fn extract_msg_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn build_resume_items(session: &AgentSession) -> Vec<itsy::fullscreen::ResumeItem> {
+    let shared = session.shared.read();
+    let active_id = shared.sessions.current_id();
+    let recs = shared.sessions.list();
+    recs.into_iter()
+        .map(|r| {
+            let fallback_title = r
+                .messages
+                .iter()
+                .find(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .map(extract_msg_text)
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Untitled chat".into());
+            let title = r
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(fallback_title);
+            itsy::fullscreen::ResumeItem {
+                active: active_id.as_deref() == Some(r.id.as_str()),
+                id: r.id,
+                title,
+                msg_count: r.messages.len(),
+                model: r.meta.model,
+                age: format_relative_age(&r.updated_at),
+            }
+        })
+        .collect()
+}
+
+fn replay_history_to_fullscreen(
+    fs: &Arc<itsy::fullscreen::Fullscreen>,
+    title: Option<&str>,
+    history: &[Value],
+) {
+    fs.clear_chat();
+    if let Some(t) = title {
+        if !t.is_empty() {
+            fs.set_session_title(t);
+        }
+    }
+    for msg in history {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let text = extract_msg_text(msg);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match role {
+            "user" => {
+                if trimmed.starts_with("[AUTO-VALIDATE]") || trimmed.starts_with("[SEMANTIC-REVIEW]") {
+                    continue;
+                }
+                fs.add_chat(itsy::fullscreen::ChatRole::User, trimmed.to_string());
+            }
+            "assistant" => {
+                fs.add_chat(itsy::fullscreen::ChatRole::Assistant, trimmed.to_string());
+            }
+            "system"
+                if trimmed.starts_with("[Compressed context")
+                    || trimmed.starts_with("[Context compacted") =>
+            {
+                let first = trimmed.lines().next().unwrap_or(trimmed);
+                fs.add_chat(itsy::fullscreen::ChatRole::System, first.to_string());
+            }
+            _ => {}
+        }
+    }
+    let est = itsy::session::tokens::estimate_history_tokens(history) as u32;
+    let comp = itsy::session::compaction::estimate_compressed_tokens(history);
+    fs.set_token_count(est, 0);
+    fs.set_compressed_tokens(comp);
+}
+
+fn persist_session_after_turn(session: &Arc<AgentSession>, auto_title: bool) {
+    let (history, fs_opt) = {
+        let locked = session.mutable.lock();
+        (locked.history.clone(), locked.fullscreen.clone())
+    };
     if history.is_empty() {
         return;
     }
-    let mut shared = session.shared.write();
-    let model = shared.config.model.name.clone();
-    let stats = shared.tokens.stats();
-    let tokens = itsy::session::persistence::TokenUsage {
-        input: stats.prompt,
-        output: stats.completion,
-        total: stats.total,
+    if let Some(ref fs) = fs_opt {
+        let comp = itsy::session::compaction::estimate_compressed_tokens(&history);
+        fs.set_compressed_tokens(comp);
+    }
+
+    let (maybe_title_job, fallback_title) = {
+        let mut shared = session.shared.write();
+        let model = shared.config.model.name.clone();
+        let stats = shared.tokens.stats();
+        let tokens = itsy::session::persistence::TokenUsage {
+            input: stats.prompt,
+            output: stats.completion,
+            total: stats.total,
+        };
+        let meta = itsy::session::persistence::SessionMeta {
+            model: Some(model),
+            cost: stats.cost,
+            ..Default::default()
+        };
+        shared.sessions.save(&history, Some(tokens), Some(meta));
+        shared.sessions.auto_title(&history);
+        shared.sessions.prune();
+
+        let fb = shared
+            .sessions
+            .current
+            .as_ref()
+            .and_then(|r| r.title.clone());
+
+        let job = if auto_title && shared.sessions.needs_llm_title() {
+            let first_user = history
+                .iter()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+                .map(extract_msg_text)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let first_assistant = history
+                .iter()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+                .map(extract_msg_text)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match (shared.sessions.current_id(), first_user, first_assistant) {
+                (Some(sid), Some(u), Some(a)) => {
+                    shared.sessions.mark_title_generated();
+                    Some((sid, shared.config.clone(), u, a))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (job, fb)
     };
-    let meta = itsy::session::persistence::SessionMeta {
-        model: Some(model),
-        cost: stats.cost,
-        ..Default::default()
-    };
-    shared.sessions.save(&history, Some(tokens), Some(meta));
-    shared.sessions.prune();
+
+    if let (Some(fs), Some(t)) = (fs_opt.as_ref(), fallback_title.as_deref()) {
+        fs.set_session_title(t);
+    }
+
+    if let Some((session_id, cfg, user_excerpt, assistant_excerpt)) = maybe_title_job {
+        let session_bg = session.clone();
+        let fs_bg = fs_opt;
+        tokio::spawn(async move {
+            let u_short = itsy::security::truncate_utf8(&user_excerpt, 400);
+            let a_short = itsy::security::truncate_utf8(&assistant_excerpt, 300);
+            let conv = vec![json!({
+                "role": "user",
+                "content": format!(
+                    "User: {u_short}\n\nAssistant: {a_short}\n\nWrite a short 3 to 6 word title for this chat."
+                ),
+            })];
+            let chat_ctx = ChatContext {
+                model_name: &cfg.model.name,
+                base_url: &cfg.model.base_url,
+                api_key: cfg.model.api_key.clone(),
+                timeout: Duration::from_secs(15),
+                temp_adapt: false,
+                conversation: &conv,
+                tools: Vec::new(),
+                current_task_type: None,
+                system_prompt: "You name coding conversations. Reply with a concise 3 to 6 word title only. No quotes, no markdown, no prefixes, no trailing period.".into(),
+                force_disable_thinking: true,
+            };
+            let Some(data) = chat_completion(&chat_ctx).await else {
+                return;
+            };
+            let Some(raw) = data
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+            else {
+                return;
+            };
+            let Some(clean) = itsy::session::persistence::sanitize_generated_title(raw) else {
+                return;
+            };
+            let still_active = {
+                let mut shared = session_bg.shared.write();
+                shared.sessions.set_title_for_id(&session_id, clean.clone());
+                shared.sessions.current_id().as_deref() == Some(session_id.as_str())
+            };
+            if still_active {
+                if let Some(fs) = fs_bg {
+                    fs.set_session_title(clean);
+                }
+            }
+        });
+    }
 }
 
 // ── REPL ─────────────────────────────────────────────────────────────────────
 
-async fn run_repl(session: &AgentSession) -> Result<()> {
+async fn run_repl(session: &Arc<AgentSession>) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut input = String::new();
@@ -1887,7 +2103,7 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
             continue;
         }
         handle_turn(&line, session).await;
-        persist_session_after_turn(session);
+        persist_session_after_turn(session, true);
     }
     Ok(())
 }
@@ -1937,6 +2153,22 @@ async fn run_fullscreen_repl(
     }
 
     session.mutable.lock().fullscreen = Some(fs.clone());
+
+    // If launched with `--resume` (or hot-reloaded with active history), replay
+    // the loaded messages and context counters into the fullscreen viewport.
+    {
+        let initial_hist = session.mutable.lock().history.clone();
+        if !initial_hist.is_empty() {
+            let initial_title = session
+                .shared
+                .read()
+                .sessions
+                .current
+                .as_ref()
+                .and_then(|r| r.title.clone());
+            replay_history_to_fullscreen(&fs, initial_title.as_deref(), &initial_hist);
+        }
+    }
 
     // First-launch / `--init` setup runs directly as a TUI popup overlay with
     // automatic background discovery of local Ollama/LM Studio/llama.cpp/vLLM servers.
@@ -2010,11 +2242,12 @@ async fn run_fullscreen_repl(
                                         && !st.active_streaming()
                                         && st.input.is_empty()
                                         && st.config_panel.is_none()
+                                        && st.resume_modal.is_none()
                                         && st.modal.is_none()
                                         && !st.update_modal_open
                                 };
                                 if can_reload {
-                                    persist_session_after_turn(&sess_watch);
+                                    persist_session_after_turn(&sess_watch, false);
                                     fs_watch.request_relaunch(exe_path.clone());
                                     break;
                                 }
@@ -2120,7 +2353,7 @@ async fn run_fullscreen_repl(
                                 Ok(dest) => {
                                     // Persist any active conversation so the relaunched
                                     // binary resumes seamlessly right where the user left off.
-                                    persist_session_after_turn(&session_upd);
+                                    persist_session_after_turn(&session_upd, false);
                                     fs_upd.request_relaunch(dest);
                                 }
                                 Err(e) => {
@@ -2134,8 +2367,102 @@ async fn run_fullscreen_repl(
                     }
                 });
             }
+            UiEvent::OpenResume => {
+                let items = build_resume_items(&session);
+                fs.open_resume_modal(items);
+            }
+            UiEvent::ResumeSession(id) => {
+                let loaded = {
+                    let mut shared = session.shared.write();
+                    shared.sessions.load(&id).cloned()
+                };
+                if let Some(rec) = loaded {
+                    let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
+                    let msgs = rec.messages.clone();
+                    session.mutable.lock().history = msgs.clone();
+                    replay_history_to_fullscreen(&fs, Some(&title), &msgs);
+                    fs.set_status(format!("Resumed · {title}"));
+                } else {
+                    fs.set_status(format!("Chat {id} not found"));
+                }
+            }
+            UiEvent::NewSession => {
+                session.shared.write().sessions.create();
+                session.mutable.lock().history.clear();
+                fs.clear_chat();
+                fs.set_session_title("main");
+                fs.set_status("Started new chat");
+            }
+            UiEvent::DeleteSession(id) => {
+                let was_active = {
+                    let mut shared = session.shared.write();
+                    let active_now = shared.sessions.current_id().as_deref() == Some(id.as_str());
+                    shared.sessions.remove(&id);
+                    active_now
+                };
+                if was_active {
+                    session.mutable.lock().history.clear();
+                    fs.clear_chat();
+                    fs.set_session_title("main");
+                }
+                let items = build_resume_items(&session);
+                fs.refresh_resume_modal(items);
+            }
             UiEvent::Command(payload) => {
                 let trimmed = payload.trim();
+                if trimmed == "/resume"
+                    || trimmed == "/sessions"
+                    || trimmed.starts_with("/resume ")
+                    || trimmed.starts_with("/sessions ")
+                {
+                    let arg = trimmed
+                        .strip_prefix("/resume")
+                        .or_else(|| trimmed.strip_prefix("/sessions"))
+                        .unwrap_or("")
+                        .trim();
+                    let sub_parts: Vec<&str> = arg.split_whitespace().collect();
+                    match sub_parts.first().copied() {
+                        None | Some("list") => {
+                            fs.open_resume_modal(build_resume_items(&session));
+                        }
+                        Some("new") => {
+                            session.shared.write().sessions.create();
+                            session.mutable.lock().history.clear();
+                            fs.clear_chat();
+                            fs.set_session_title("main");
+                            fs.set_status("Started new chat");
+                        }
+                        Some("resume") | Some("load") => {
+                            if let Some(id) = sub_parts.get(1) {
+                                let loaded = session.shared.write().sessions.load(id).cloned();
+                                if let Some(rec) = loaded {
+                                    let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
+                                    let msgs = rec.messages.clone();
+                                    session.mutable.lock().history = msgs.clone();
+                                    replay_history_to_fullscreen(&fs, Some(&title), &msgs);
+                                    fs.set_status(format!("Resumed · {title}"));
+                                } else {
+                                    fs.add_chat(itsy::fullscreen::ChatRole::System, format!("Chat {id} not found."));
+                                }
+                            } else {
+                                fs.open_resume_modal(build_resume_items(&session));
+                            }
+                        }
+                        Some(id) => {
+                            let loaded = session.shared.write().sessions.load(id).cloned();
+                            if let Some(rec) = loaded {
+                                let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
+                                let msgs = rec.messages.clone();
+                                session.mutable.lock().history = msgs.clone();
+                                replay_history_to_fullscreen(&fs, Some(&title), &msgs);
+                                fs.set_status(format!("Resumed · {title}"));
+                            } else {
+                                fs.add_chat(itsy::fullscreen::ChatRole::System, format!("Chat {id} not found."));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if trimmed == "/record" || trimmed.starts_with("/record ") {
                     let arg = trimmed.strip_prefix("/record").unwrap_or("").trim();
                     let msg = handle_record_slash_command(arg, &session);
@@ -2199,7 +2526,7 @@ async fn run_fullscreen_repl(
                 };
                 tokio::select! {
                     _ = handle_turn(&payload, &session) => {
-                        persist_session_after_turn(&session);
+                        persist_session_after_turn(&session, true);
                     }
                     _ = quit_watch => {
                         break;

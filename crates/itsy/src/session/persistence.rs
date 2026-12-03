@@ -44,6 +44,9 @@ pub struct SessionMeta {
     /// Cumulative cost (USD).
     #[serde(default)]
     pub cost: f64,
+    /// True once the model has been queried for a generated title for this session.
+    #[serde(default)]
+    pub title_generated: bool,
     /// Free-form per-session extras.
     #[serde(default)]
     pub extra: Value,
@@ -116,18 +119,77 @@ impl SessionStore {
             self.create();
         }
         if let Some(rec) = self.current.as_mut() {
+            let prev_title_generated = rec.meta.title_generated;
             rec.messages = messages.to_vec();
             rec.updated_at = now;
             if let Some(t) = tokens {
                 rec.tokens = t;
             }
-            if let Some(m) = meta {
+            if let Some(mut m) = meta {
+                m.title_generated = m.title_generated || prev_title_generated;
                 rec.meta = m;
             }
         }
         if let Some(rec) = self.current.clone() {
             self.write_atomic(&rec);
         }
+    }
+
+    /// Return the current session's ID, if one is active.
+    pub fn current_id(&self) -> Option<String> {
+        self.current.as_ref().map(|r| r.id.clone())
+    }
+
+    /// Mark whether the current session has already triggered an LLM title query.
+    pub fn mark_title_generated(&mut self) {
+        if let Some(rec) = self.current.as_mut() {
+            rec.meta.title_generated = true;
+            let snapshot = rec.clone();
+            self.write_atomic(&snapshot);
+        }
+    }
+
+    /// Returns true if the active session has not yet been titled by the model.
+    pub fn needs_llm_title(&self) -> bool {
+        self.current
+            .as_ref()
+            .map(|r| !r.meta.title_generated)
+            .unwrap_or(false)
+    }
+
+    /// Update the title for a specific session ID (in memory if current, and
+    /// atomically on disk even if the user switched chats in the meantime).
+    pub fn set_title_for_id(&mut self, id: &str, title: String) -> bool {
+        let clean = match sanitize_generated_title(&title) {
+            Some(t) => t,
+            None => return false,
+        };
+        if let Some(rec) = self.current.as_mut() {
+            if rec.id == id {
+                rec.title = Some(clean);
+                rec.meta.title_generated = true;
+                let snapshot = rec.clone();
+                self.write_atomic(&snapshot);
+                return true;
+            }
+        }
+        if !valid_id(id) {
+            return false;
+        }
+        let path = self.root_dir.join(format!("{id}.json"));
+        if !path_contained(&path, &self.root_dir) {
+            return false;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(mut rec) = serde_json::from_str::<SessionRecord>(&raw) else {
+            return false;
+        };
+        rec.title = Some(clean);
+        rec.meta.title_generated = true;
+        self.write_atomic(&rec);
+        true
     }
 
     /// Bump token usage in-place on the current session.
@@ -277,6 +339,9 @@ impl SessionStore {
         if !path_contained(&path, &self.root_dir) {
             return false;
         }
+        if self.current.as_ref().map(|r| r.id.as_str()) == Some(id) {
+            self.current = None;
+        }
         if path.exists() {
             return fs::remove_file(&path).is_ok();
         }
@@ -381,6 +446,60 @@ impl SessionStore {
             let _ = fs::remove_file(&tmp);
         }
     }
+}
+
+/// Clean up an LLM-generated chat title: strip `<think>` blocks, quotes,
+/// markdown formatting, common `Title:` prefixes, and trailing punctuation,
+/// and clamp to a crisp single line (max 56 chars).
+pub fn sanitize_generated_title(raw: &str) -> Option<String> {
+    // Strip any leaked <think>...</think> reasoning block.
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end) = s[start..].find("</think>") {
+            s.replace_range(start..start + end + "</think>".len(), " ");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    // Take the first non-empty line.
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut clean = line.to_string();
+    // Strip common LLM prefixes like "Title:" or "Chat title:".
+    let lower = clean.to_lowercase();
+    for prefix in ["chat title:", "conversation title:", "title:", "summary:"] {
+        if lower.starts_with(prefix) {
+            clean = clean[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+    // Strip markdown heading/bold markers and surrounding quotes.
+    clean = clean
+        .trim_start_matches(['#', '*', '-', '•', ' '])
+        .trim_end_matches(['*', ' '])
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+        .trim_end_matches(['.', ':', ';', '!'])
+        .trim()
+        .to_string();
+    // Collapse internal whitespace.
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() < 2 {
+        return None;
+    }
+    // Clamp to 56 chars, breaking on a word boundary when sensible.
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= 56 {
+        return Some(clean);
+    }
+    let prefix: String = chars[..55].iter().collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if idx >= 20 => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    Some(format!("{trimmed}…"))
 }
 
 /// Time-descending ID so newer sessions sort first lexicographically.
@@ -594,5 +713,35 @@ mod tests {
         assert!(!store.remove("../escape"), "must refuse path-traversal id");
         assert!(!store.remove(""), "must refuse empty id");
         assert!(!store.remove("nonexistent-id-xyz"), "missing id returns false");
+    }
+
+    #[test]
+    fn sanitize_generated_title_strips_think_quotes_and_prefixes() {
+        assert_eq!(
+            sanitize_generated_title("<think>hmm</think>\nTitle: \"Fix mouse scrolling.\""),
+            Some("Fix mouse scrolling".into())
+        );
+        assert_eq!(
+            sanitize_generated_title("  **Refactor CLI flags**  "),
+            Some("Refactor CLI flags".into())
+        );
+        assert_eq!(sanitize_generated_title("   "), None);
+        let long = "Investigate and fix every single mouse scrolling edge case inside fullscreen ratatui renderer";
+        let out = sanitize_generated_title(long).unwrap();
+        assert!(out.chars().count() <= 56, "got {} chars: {out}", out.chars().count());
+    }
+
+    #[test]
+    fn set_title_for_id_persists_even_after_switching_sessions() {
+        let _g = lock_serial();
+        let cwd = tmp_cwd();
+        let mut store = SessionStore::new(cwd.clone());
+        let id1 = store.create().id.clone();
+        let _id2 = store.create().id.clone();
+        assert!(store.set_title_for_id(&id1, "Title: \"Fix TUI scroll\"".into()));
+        let mut fresh = SessionStore::new(cwd);
+        let loaded = fresh.load(&id1).expect("session 1 should exist");
+        assert_eq!(loaded.title.as_deref(), Some("Fix TUI scroll"));
+        assert!(loaded.meta.title_generated);
     }
 }

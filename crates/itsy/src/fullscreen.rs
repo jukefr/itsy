@@ -179,7 +179,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec { cmd: "/status", alias: None, desc: "Version, model, context usage, and stats" },
     CommandSpec { cmd: "/clear", alias: None, desc: "Reset conversation" },
     CommandSpec { cmd: "/compact", alias: None, desc: "Trim conversation history" },
-    CommandSpec { cmd: "/sessions", alias: None, desc: "List or resume sessions" },
+    CommandSpec { cmd: "/resume", alias: Some("/sessions"), desc: "Browse and resume saved chats" },
     CommandSpec { cmd: "/undo", alias: None, desc: "Restore or save a file snapshot" },
     CommandSpec { cmd: "/diff", alias: None, desc: "Git diff summary" },
     CommandSpec { cmd: "/memory", alias: None, desc: "View or manage project memory" },
@@ -202,6 +202,56 @@ pub enum UiEvent {
         api_key: Option<String>,
     },
     InstallUpdate(UpdateInfo),
+    OpenResume,
+    ResumeSession(String),
+    NewSession,
+    DeleteSession(String),
+}
+
+/// One saved chat shown inside the interactive `/resume` picker overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeItem {
+    pub id: String,
+    pub title: String,
+    pub msg_count: usize,
+    pub model: Option<String>,
+    pub age: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResumeModalState {
+    pub items: Vec<ResumeItem>,
+    pub selection: usize,
+    pub scroll: usize,
+}
+
+impl ResumeModalState {
+    pub fn move_up(&mut self, step: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selection = self.selection.saturating_sub(step);
+        if self.selection < self.scroll {
+            self.scroll = self.selection;
+        }
+    }
+
+    pub fn move_down(&mut self, step: usize, visible: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let max_idx = self.items.len() - 1;
+        self.selection = (self.selection + step).min(max_idx);
+        let vis = visible.max(1);
+        if self.selection >= self.scroll + vis {
+            self.scroll = self.selection + 1 - vis;
+        }
+    }
+
+    pub fn selected_id(&self) -> Option<String> {
+        self.items.get(self.selection).map(|i| i.id.clone())
+    }
 }
 
 /// Result returned from a blocking approval modal.
@@ -275,11 +325,13 @@ pub struct FullscreenState {
     pub git_branch: Option<String>,
     pub token_prompt: u32,
     pub token_completion: u32,
+    pub token_compressed: u32,
     pub task_type: String,
     pub latency_ms: u64,
     pub cwd: PathBuf,
     pub modal: Option<PendingModal>,
     pub config_panel: Option<ConfigPanelState>,
+    pub resume_modal: Option<ResumeModalState>,
     pub available_update: Option<UpdateInfo>,
     pub update_modal_open: bool,
     pub update_phase: UpdatePromptPhase,
@@ -332,11 +384,13 @@ impl Default for FullscreenState {
             git_branch: None,
             token_prompt: 0,
             token_completion: 0,
+            token_compressed: 0,
             task_type: String::new(),
             latency_ms: 0,
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             modal: None,
             config_panel: None,
+            resume_modal: None,
             available_update: None,
             update_modal_open: false,
             update_phase: UpdatePromptPhase::default(),
@@ -482,6 +536,7 @@ impl Fullscreen {
     pub fn open_config_panel(&self, values: ConfigValues, models: Vec<String>) {
         let mut st = self.state.lock();
         st.palette_open = false;
+        st.resume_modal = None;
         st.update_modal_open = false;
         st.config_panel = Some(ConfigPanelState::open(values, models));
     }
@@ -489,8 +544,55 @@ impl Fullscreen {
     pub fn open_setup_panel(&self, values: ConfigValues, models: Vec<String>) {
         let mut st = self.state.lock();
         st.palette_open = false;
+        st.resume_modal = None;
         st.update_modal_open = false;
         st.config_panel = Some(ConfigPanelState::open_setup(values, models));
+    }
+
+    pub fn open_resume_modal(&self, items: Vec<ResumeItem>) {
+        let mut st = self.state.lock();
+        st.palette_open = false;
+        st.config_panel = None;
+        st.update_modal_open = false;
+        let initial_sel = items.iter().position(|i| i.active).unwrap_or(0);
+        st.resume_modal = Some(ResumeModalState {
+            items,
+            selection: initial_sel,
+            scroll: 0,
+        });
+    }
+
+    pub fn refresh_resume_modal(&self, items: Vec<ResumeItem>) {
+        let mut st = self.state.lock();
+        if let Some(rm) = st.resume_modal.as_mut() {
+            let max_sel = items.len().saturating_sub(1);
+            rm.items = items;
+            rm.selection = rm.selection.min(max_sel);
+            rm.scroll = rm.scroll.min(rm.selection);
+        }
+    }
+
+    pub fn close_resume_modal(&self) {
+        self.state.lock().resume_modal = None;
+    }
+
+    pub fn clear_chat(&self) {
+        let mut st = self.state.lock();
+        let tab = st.active_mut();
+        tab.chat_lines.clear();
+        tab.scroll = 0;
+        tab.max_scroll = 0;
+        st.token_prompt = 0;
+        st.token_completion = 0;
+        st.token_compressed = 0;
+    }
+
+    pub fn set_session_title(&self, title: impl Into<String>) {
+        self.state.lock().active_mut().title = title.into();
+    }
+
+    pub fn set_compressed_tokens(&self, tokens: u32) {
+        self.state.lock().token_compressed = tokens;
     }
 
     pub fn apply_detected_servers_to_panel(&self, servers: &[crate::providers_detect::DetectedServer]) {
@@ -1272,12 +1374,15 @@ fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'sta
         left
     };
 
-    // Build progressive right-side candidates (full hints -> compact -> ctx only).
+    // Right side: optional update pill + segmented two-color context bar + usage.
+    // Compressed context renders in `p.syntax_keyword` (`▓`), active conversation
+    // renders in `p.accent` (shifting to warning/error near cap, `█`), and free
+    // context renders in `p.dim` (`░`).
     let build_right = |detail: u8| -> Vec<Span<'static>> {
         let mut right: Vec<Span<'static>> = Vec::new();
         if let Some(upd) = &st.available_update {
             let tag_str = if detail >= 1 {
-                format!("↑ v{} (Ctrl+U)  ·  ", upd.latest_version)
+                format!("↑ v{} (Ctrl+U) · ", upd.latest_version)
             } else {
                 format!("↑ v{} · ", upd.latest_version)
             };
@@ -1285,42 +1390,79 @@ fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'sta
         }
 
         if st.context_window > 0 {
+            let win = st.context_window;
             let used = st.token_prompt.saturating_add(st.token_completion);
-            let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
-            let ctx_color = if pct >= 85.0 {
+            let compressed = st.token_compressed.min(used);
+            let live = used.saturating_sub(compressed);
+            let pct = ((used as f64 / win as f64) * 100.0).min(100.0);
+            let live_color = if pct >= 85.0 {
+                p.error
+            } else if pct >= 70.0 {
+                p.warning
+            } else {
+                p.accent
+            };
+            let txt_color = if pct >= 85.0 {
                 p.error
             } else if pct >= 70.0 {
                 p.warning
             } else {
                 p.muted
             };
+
+            let bar_w: usize = match detail {
+                2.. => 10,
+                1 => 6,
+                _ => 0,
+            };
+            if bar_w > 0 {
+                let mut comp_cells = if compressed > 0 {
+                    (((compressed as f64 / win as f64) * bar_w as f64).round() as usize)
+                        .clamp(1, bar_w)
+                } else {
+                    0
+                };
+                let mut live_cells = if live > 0 {
+                    (((live as f64 / win as f64) * bar_w as f64).round() as usize)
+                        .min(bar_w.saturating_sub(comp_cells))
+                } else {
+                    0
+                };
+                if live > 0 && live_cells == 0 && comp_cells < bar_w {
+                    live_cells = 1;
+                } else if live > 0 && live_cells == 0 && comp_cells == bar_w && bar_w > 1 {
+                    comp_cells -= 1;
+                    live_cells = 1;
+                }
+                let empty_cells = bar_w.saturating_sub(comp_cells + live_cells);
+                if comp_cells > 0 {
+                    right.push(Span::styled(
+                        "▓".repeat(comp_cells),
+                        Style::default().fg(p.syntax_keyword),
+                    ));
+                }
+                if live_cells > 0 {
+                    right.push(Span::styled(
+                        "█".repeat(live_cells),
+                        Style::default().fg(live_color),
+                    ));
+                }
+                if empty_cells > 0 {
+                    right.push(Span::styled(
+                        "░".repeat(empty_cells),
+                        Style::default().fg(p.dim),
+                    ));
+                }
+                right.push(Span::raw(" "));
+            }
+
             let pct_int = pct.round() as u32;
             let ctx_str = if detail >= 1 {
-                format!("{} / {} ({pct_int}%)", format_k(used), format_k(st.context_window))
+                format!("{} / {} ({pct_int}%)", format_k(used), format_k(win))
             } else {
-                format!("{}/{}", format_k(used), format_k(st.context_window))
+                format!("{}/{}", format_k(used), format_k(win))
             };
-            right.push(Span::styled(ctx_str, Style::default().fg(ctx_color)));
-        }
-
-        let hint = match detail {
-            3 => {
-                if st.palette_open {
-                    Some("↑↓ select · Tab complete · Enter run")
-                } else if st.show_thinking {
-                    Some("thinking on · Ctrl+, config · / help")
-                } else {
-                    Some("Ctrl+, config · / help")
-                }
-            }
-            2 => Some("Ctrl+, config"),
-            _ => None,
-        };
-        if let Some(h) = hint {
-            if !right.is_empty() {
-                right.push(Span::styled("  ·  ", Style::default().fg(p.dim)));
-            }
-            right.push(Span::styled(h, Style::default().fg(p.dim)));
+            right.push(Span::styled(ctx_str, Style::default().fg(txt_color)));
         }
         right.push(Span::raw("  "));
         right
@@ -1329,11 +1471,11 @@ fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'sta
     // Pick the richest (left_detail, right_detail) combination that fits cleanly
     // with at least 2 spaces of breathing room between left and right.
     let tiers: [(u8, u8); 7] = [
-        (2, 3),
         (2, 2),
-        (2, 1),
         (1, 2),
+        (2, 1),
         (1, 1),
+        (0, 2),
         (0, 1),
         (0, 0),
     ];
@@ -1536,6 +1678,136 @@ fn truncate_end(s: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(1);
     let head: String = chars[..keep].iter().collect();
     format!("{head}…")
+}
+
+fn render_resume_modal(
+    modal: &ResumeModalState,
+    area: Rect,
+    p: &Palette,
+) -> (Paragraph<'static>, Rect) {
+    let w = area.width.saturating_sub(4).clamp(44, 82);
+    let inner_w = w.saturating_sub(2) as usize;
+    let visible_rows = area.height.saturating_sub(9).clamp(3, 10) as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(""));
+
+    if modal.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No saved chats yet for this directory.",
+            Style::default().fg(p.muted),
+        )));
+        lines.push(Line::from(Span::styled(
+            "  Send a message to start a session, or press n for a new chat.",
+            Style::default().fg(p.dim),
+        )));
+    } else {
+        let total = modal.items.len();
+        let start = if modal.selection >= modal.scroll + visible_rows {
+            modal.selection + 1 - visible_rows
+        } else {
+            modal.scroll.min(modal.selection)
+        };
+        let end = (start + visible_rows).min(total);
+
+        for idx in start..end {
+            let item = &modal.items[idx];
+            let selected = idx == modal.selection;
+            let row_bg = if selected { p.selected_bg } else { p.surface_bg };
+            let title_fg = if selected { p.selected_fg } else { p.text };
+            let accent_fg = if selected { p.selected_accent } else { p.accent };
+            let meta_fg = if selected { p.selected_muted } else { p.muted };
+
+            let mut meta_parts = vec![format!("{} msgs", item.msg_count)];
+            if let Some(m) = item.model.as_deref() {
+                if !m.is_empty() {
+                    meta_parts.push(truncate_end(m, 18));
+                }
+            }
+            meta_parts.push(item.age.clone());
+            let meta = format!(" {} ", meta_parts.join(" · "));
+            let meta_w = UnicodeWidthStr::width(meta.as_str());
+
+            let prefix = if selected { " ▸ " } else { "   " };
+            let active_mark = if item.active { " ●" } else { "" };
+            let prefix_w = UnicodeWidthStr::width(prefix);
+            let active_w = UnicodeWidthStr::width(active_mark);
+            let avail_title = inner_w
+                .saturating_sub(prefix_w + active_w + meta_w + 1)
+                .max(10);
+            let title_str = truncate_end(&item.title, avail_title);
+            let title_w = UnicodeWidthStr::width(title_str.as_str());
+            let gap = inner_w.saturating_sub(prefix_w + title_w + active_w + meta_w);
+
+            let mut title_style = Style::default().fg(title_fg).bg(row_bg);
+            if selected {
+                title_style = title_style.add_modifier(Modifier::BOLD);
+            }
+
+            let mut spans = vec![
+                Span::styled(prefix.to_string(), Style::default().fg(accent_fg).bg(row_bg)),
+                Span::styled(title_str, title_style),
+            ];
+            if item.active {
+                spans.push(Span::styled(
+                    active_mark.to_string(),
+                    Style::default().fg(accent_fg).bg(row_bg),
+                ));
+            }
+            if gap > 0 {
+                spans.push(Span::styled(" ".repeat(gap), Style::default().bg(row_bg)));
+            }
+            spans.push(Span::styled(meta, Style::default().fg(meta_fg).bg(row_bg)));
+            lines.push(Line::from(spans));
+        }
+
+        if total > visible_rows {
+            let range_hint = format!("  Showing {}-{} of {}", start + 1, end, total);
+            lines.push(Line::from(Span::styled(
+                range_hint,
+                Style::default().fg(p.dim),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("↑↓", Style::default().fg(p.accent)),
+        Span::styled(" navigate  ", Style::default().fg(p.muted)),
+        Span::styled("Enter", Style::default().fg(p.accent)),
+        Span::styled(" resume  ", Style::default().fg(p.muted)),
+        Span::styled("n", Style::default().fg(p.accent)),
+        Span::styled(" new  ", Style::default().fg(p.muted)),
+        Span::styled("d", Style::default().fg(p.accent)),
+        Span::styled(" delete  ", Style::default().fg(p.muted)),
+        Span::styled("Esc", Style::default().fg(p.accent)),
+        Span::styled(" close", Style::default().fg(p.muted)),
+    ]));
+
+    let header = if modal.items.is_empty() {
+        " Resume Chat ".to_string()
+    } else {
+        format!(" Resume Chat ({}) ", modal.items.len())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border_accent))
+        .style(Style::default().bg(p.surface_bg))
+        .title(Span::styled(
+            header,
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
+        ));
+    let h = (lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(7);
+    let par = Paragraph::new(lines)
+        .block(block)
+        .style(Style::default().bg(p.surface_bg));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    (par, Rect { x, y, width: w, height: h })
 }
 
 fn render_update_modal(
@@ -1833,6 +2105,7 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Cursor position inside composer (hidden when an overlay modal is active).
     let overlay_open = st.modal.is_some()
         || st.config_panel.is_some()
+        || st.resume_modal.is_some()
         || st.update_modal_open
         || st.quit_confirm;
     if !overlay_open && area.width > 0 && area.height > 0 {
@@ -1870,6 +2143,13 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Config Panel overlay
     if let Some(panel) = &st.config_panel {
         let (par, rect) = render_config_panel(panel, area, &p);
+        f.render_widget(Clear, rect);
+        f.render_widget(par, rect);
+    }
+
+    // Resume Chat picker overlay
+    if let Some(rm) = &st.resume_modal {
+        let (par, rect) = render_resume_modal(rm, area, &p);
         f.render_widget(Clear, rect);
         f.render_widget(par, rect);
     }
@@ -1947,7 +2227,13 @@ where
         UiEvent::Submit(s) => on_submit(s),
         UiEvent::Command(c) => on_command(c),
         UiEvent::OpenConfig => on_command("/config".into()),
-        UiEvent::SaveConfig(_) | UiEvent::RefreshConfigModels { .. } | UiEvent::InstallUpdate(_) => {}
+        UiEvent::SaveConfig(_)
+        | UiEvent::RefreshConfigModels { .. }
+        | UiEvent::InstallUpdate(_)
+        | UiEvent::OpenResume
+        | UiEvent::ResumeSession(_)
+        | UiEvent::NewSession
+        | UiEvent::DeleteSession(_) => {}
     })
 }
 
@@ -2102,6 +2388,14 @@ fn handle_mouse(m: MouseEvent, state: &SharedState) {
         }
         return;
     }
+    if let Some(rm) = st.resume_modal.as_mut() {
+        match m.kind {
+            MouseEventKind::ScrollUp => rm.move_up(1),
+            MouseEventKind::ScrollDown => rm.move_down(1, 10),
+            _ => {}
+        }
+        return;
+    }
     if st.palette_open {
         match m.kind {
             MouseEventKind::ScrollUp => {
@@ -2228,6 +2522,59 @@ where
                     on_event(UiEvent::RefreshConfigModels { base_url, api_key });
                 }
                 _ => {}
+            }
+            return;
+        }
+    }
+
+    // 2b. Interactive Resume Chat picker — consumes all keys when open.
+    {
+        let ev: Option<Option<UiEvent>> = {
+            let mut st = state.lock();
+            if let Some(rm) = st.resume_modal.as_mut() {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        rm.move_up(1);
+                        Some(None)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        rm.move_down(1, 10);
+                        Some(None)
+                    }
+                    KeyCode::PageUp => {
+                        rm.move_up(5);
+                        Some(None)
+                    }
+                    KeyCode::PageDown => {
+                        rm.move_down(5, 10);
+                        Some(None)
+                    }
+                    KeyCode::Enter => {
+                        let chosen = rm.selected_id();
+                        st.resume_modal = None;
+                        Some(chosen.map(UiEvent::ResumeSession))
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        st.resume_modal = None;
+                        Some(Some(UiEvent::NewSession))
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        let chosen = rm.selected_id();
+                        Some(chosen.map(UiEvent::DeleteSession))
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        st.resume_modal = None;
+                        Some(None)
+                    }
+                    _ => Some(None),
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(maybe_ev) = ev {
+            if let Some(action) = maybe_ev {
+                on_event(action);
             }
             return;
         }
@@ -2511,6 +2858,8 @@ where
             state.lock().active_mut().scroll_to_bottom();
             if payload == "/config" || payload == "/settings" {
                 on_event(UiEvent::OpenConfig);
+            } else if payload == "/resume" || payload == "/sessions" {
+                on_event(UiEvent::OpenResume);
             } else if payload.starts_with('/') {
                 on_event(UiEvent::Command(payload));
             } else {
@@ -3042,5 +3391,79 @@ mod tests {
         assert_eq!(fs.state.lock().active().scroll, -7);
         handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), &fs.state, &mut |_| {});
         assert_eq!(fs.state.lock().active().scroll, 0);
+    }
+
+    #[test]
+    fn footer_shows_two_color_context_bar_and_no_config_help_hint() {
+        let fs = Fullscreen::with_theme_name("tokyo-night");
+        fs.set_provider("ollama");
+        fs.set_model("mimo-v2.6:latest");
+        fs.set_context_window(32_768);
+        fs.set_token_count(12_000, 1_100);
+        fs.set_compressed_tokens(4_000);
+
+        let line = render_footer_bar(&fs.state.lock(), 120, 0);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!text.contains("Ctrl+, config"), "config/help hint should be removed: {text}");
+        assert!(!text.contains("/ help"), "help hint should be removed: {text}");
+        assert!(text.contains("▓"), "compressed segment missing: {text}");
+        assert!(text.contains("█"), "active conversation segment missing: {text}");
+        assert!(text.contains("░"), "empty segment missing: {text}");
+        assert!(text.contains("13.1k / 32k (40%)"), "usage text missing: {text}");
+
+        // Verify compressed and active segments use distinct colors.
+        let comp_fg = line.spans.iter().find(|s| s.content.contains('▓')).unwrap().style.fg;
+        let live_fg = line.spans.iter().find(|s| s.content.contains('█')).unwrap().style.fg;
+        assert_ne!(comp_fg, live_fg, "compressed and active segments must have distinct colors");
+    }
+
+    #[test]
+    fn resume_modal_renders_navigates_and_selects() {
+        let backend = TestBackend::new(90, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        let fs = Fullscreen::with_theme_name("adaptive");
+        fs.open_resume_modal(vec![
+            ResumeItem {
+                id: "s1".into(),
+                title: "Fix mouse scrolling in TUI".into(),
+                msg_count: 12,
+                model: Some("mimo-v2.6:latest".into()),
+                age: "2m ago".into(),
+                active: true,
+            },
+            ResumeItem {
+                id: "s2".into(),
+                title: "Refactor CLI launch flags".into(),
+                msg_count: 8,
+                model: Some("mimo-v2.6:latest".into()),
+                age: "1h ago".into(),
+                active: false,
+            },
+        ]);
+
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let b = term.backend().buffer();
+        let screen: String = (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("Resume Chat (2)"));
+        assert!(screen.contains("Fix mouse scrolling in TUI"));
+        assert!(screen.contains("Refactor CLI launch flags"));
+
+        // Move down to s2 and press Enter.
+        let mut picked: Option<String> = None;
+        handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &fs.state, &mut |_| {});
+        handle_key_event(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &fs.state,
+            &mut |ev| {
+                if let UiEvent::ResumeSession(id) = ev {
+                    picked = Some(id);
+                }
+            },
+        );
+        assert_eq!(picked.as_deref(), Some("s2"));
+        assert!(fs.state.lock().resume_modal.is_none());
     }
 }

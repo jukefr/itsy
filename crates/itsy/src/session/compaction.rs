@@ -8,8 +8,36 @@ use serde_json::{json, Value};
 
 use crate::session::tokens::estimate_history_tokens;
 
-/// Auto-compact: trim oldest non-system messages once the budget is exceeded.
-/// Mirrors JS lines 700-760 but without the LLM-based summary path.
+/// Build a compact digest of dropped conversation messages so the model retains
+/// earlier goals and decisions after compaction.
+fn build_compact_summary(dropped: &[Value], header: &str) -> String {
+    let mut lines = vec![format!("[Compressed context: {header}]")];
+    let mut kept_bullets = 0usize;
+    for msg in dropped {
+        if kept_bullets >= 12 {
+            break;
+        }
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let raw = match msg.get("content") {
+            Some(Value::String(s)) => s.trim(),
+            _ => "",
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if role == "user" || role == "assistant" {
+            let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let snippet = crate::security::truncate_utf8(&one_line, 110);
+            let label = if role == "user" { "User" } else { "Assistant" };
+            lines.push(format!("- {label}: {snippet}"));
+            kept_bullets += 1;
+        }
+    }
+    lines.join("\n")
+}
+
+/// Auto-compact: compress oldest non-system messages into a summary once the
+/// budget is exceeded.
 pub fn maybe_compact(history: &mut Vec<Value>) -> bool {
     let estimated = estimate_history_tokens(history);
     let s = crate::settings::get();
@@ -19,7 +47,7 @@ pub fn maybe_compact(history: &mut Vec<Value>) -> bool {
         return false;
     }
     let target = max_ctx_tokens * 0.7;
-    let mut dropped = false;
+    let mut dropped_msgs: Vec<Value> = Vec::new();
     while history.len() > 6 {
         let est = estimate_history_tokens(history) as f64;
         if est < target {
@@ -29,17 +57,75 @@ pub fn maybe_compact(history: &mut Vec<Value>) -> bool {
             .iter()
             .position(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"));
         let Some(idx) = remove_idx else { break };
-        history.remove(idx);
-        dropped = true;
+        dropped_msgs.push(history.remove(idx));
     }
-    if dropped {
-        let summary = format!(
-            "[Context compacted to fit {} token budget]",
-            max_ctx_tokens as u32
+    if !dropped_msgs.is_empty() {
+        let summary = build_compact_summary(
+            &dropped_msgs,
+            &format!(
+                "{} earlier messages compacted to fit {} token budget",
+                dropped_msgs.len(),
+                max_ctx_tokens as u32
+            ),
         );
         history.insert(0, json!({"role": "system", "content": summary}));
+        return true;
     }
-    dropped
+    false
+}
+
+/// Manual compaction (`/compact`): compress everything older than the most
+/// recent `keep_last` messages into a single `[Compressed context: ...]` summary.
+/// Returns `Some(dropped_count)` if compaction ran, or `None` if history was too short.
+pub fn compact_keeping_recent(history: &mut Vec<Value>, keep_last: usize) -> Option<usize> {
+    let non_sys_count = history
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+        .count();
+    if non_sys_count <= keep_last + 2 {
+        return None;
+    }
+    let to_drop = non_sys_count.saturating_sub(keep_last);
+    let mut dropped: Vec<Value> = Vec::new();
+    for _ in 0..to_drop {
+        let Some(idx) = history
+            .iter()
+            .position(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+        else {
+            break;
+        };
+        dropped.push(history.remove(idx));
+    }
+    if dropped.is_empty() {
+        return None;
+    }
+    let count = dropped.len();
+    let summary = build_compact_summary(&dropped, &format!("{count} earlier messages"));
+    history.insert(0, json!({"role": "system", "content": summary}));
+    Some(count)
+}
+
+/// Estimate how many tokens in `history` come from compressed/compacted
+/// summaries and evicted tool stubs (used to color the compressed segment of
+/// the TUI context bar separately from the active conversation).
+pub fn estimate_compressed_tokens(history: &[Value]) -> u32 {
+    let mut chars = 0usize;
+    for msg in history {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        let is_compressed = (role == "system"
+            && (content.starts_with("[Compressed context")
+                || content.starts_with("[Context compacted")))
+            || (role == "tool" && content.starts_with("[evicted:"));
+        if is_compressed {
+            chars += content.len() + 16;
+        }
+    }
+    if chars == 0 {
+        0
+    } else {
+        (chars.div_ceil(4) as u32).max(1)
+    }
 }
 
 /// Mid-turn eviction: truncate large arguments in old assistant messages and
@@ -226,5 +312,18 @@ mod tests {
                 .unwrap_or(false))
             .count();
         assert!(stub_count > 0, "expected at least one [evicted: ...] stub");
+        assert!(estimate_compressed_tokens(&h) > 0);
+    }
+
+    #[test]
+    fn compact_keeping_recent_creates_compressed_summary() {
+        let mut h: Vec<Value> = (0..12)
+            .map(|i| user_msg(&format!("user question number {i}")))
+            .collect();
+        assert_eq!(estimate_compressed_tokens(&h), 0);
+        let dropped = compact_keeping_recent(&mut h, 6);
+        assert_eq!(dropped, Some(6));
+        assert_eq!(h.len(), 7); // 1 compressed summary + 6 recent messages
+        assert!(estimate_compressed_tokens(&h) > 0);
     }
 }

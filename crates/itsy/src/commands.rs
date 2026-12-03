@@ -70,7 +70,7 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/model" => Ok(CommandResult::Print(cmd_model(ctx, &rest).await)),
         "/status" => Ok(CommandResult::Print(cmd_status(ctx))),
         "/compact" => Ok(CommandResult::Print(cmd_compact(ctx))),
-        "/sessions" => Ok(CommandResult::Print(cmd_sessions(ctx, &rest))),
+        "/resume" | "/sessions" => Ok(CommandResult::Print(cmd_resume(ctx, &rest))),
         "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
         "/diff" => Ok(CommandResult::Print(cmd_diff(ctx))),
         "/memory" => Ok(CommandResult::Print(cmd_memory(ctx, &rest))),
@@ -255,15 +255,14 @@ fn cmd_memory(ctx: &CommandCtx, rest: &[&str]) -> String {
 
 fn cmd_compact(ctx: &CommandCtx) -> String {
     let mut hist = ctx.history.lock();
-    if hist.len() > 10 {
-        let drop_n = hist.len() - 6;
-        hist.drain(0..drop_n);
-        format!("  ✓ Removed {drop_n} old messages, kept last 6.\n\n")
-    } else {
-        format!(
+    match crate::session::compaction::compact_keeping_recent(&mut hist, 6) {
+        Some(dropped) => format!(
+            "  ✓ Compressed {dropped} older messages into a summary, kept last 6.\n\n"
+        ),
+        None => format!(
             "  Short history ({} msgs), nothing to compact.\n\n",
             hist.len()
-        )
+        ),
     }
 }
 
@@ -345,51 +344,28 @@ fn cmd_undo(ctx: &CommandCtx, rest: &[&str]) -> String {
     }
 }
 
-fn cmd_sessions(ctx: &CommandCtx, rest: &[&str]) -> String {
+fn cmd_resume(ctx: &CommandCtx, rest: &[&str]) -> String {
     let store = match &ctx.sessions {
         Some(s) => s.clone(),
         None => return "  Session store not wired up.\n\n".into(),
     };
     let sub = rest.first().copied().unwrap_or("");
     match sub {
-        "resume" | "load" => {
-            let id = match rest.get(1) {
-                Some(i) => *i,
-                None => return "  Usage: /sessions resume <id>\n\n".into(),
-            };
-            let mut s = store.lock();
-            match s.load(id) {
-                Some(rec) => {
-                    let title = rec.title.clone().unwrap_or_else(|| "untitled".into());
-                    let msgs = rec.messages.clone();
-                    let count = msgs.len();
-                    drop(s);
-                    let mut hist = ctx.history.lock();
-                    hist.clear();
-                    hist.extend(msgs);
-                    format!("  ✓ Resumed \"{title}\" ({count} msgs)\n\n")
-                }
-                None => format!("  Session {id} not found.\n\n"),
-            }
-        }
-        "new" => {
-            store.lock().create();
-            ctx.history.lock().clear();
-            "  ✓ New session created.\n\n".into()
-        }
-        _ => {
+        "" | "list" => {
             let recs = store.lock().list();
             if recs.is_empty() {
-                "  No saved sessions.\n\n".into()
+                "  No saved chats.\n\n".into()
             } else {
-                let mut out = format!("  Sessions ({}):\n", recs.len());
+                let mut out = format!("  Saved chats ({}):\n", recs.len());
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 for r in recs.iter().take(15) {
                     let updated = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                         .map(|d| d.timestamp_millis())
                         .unwrap_or(now_ms);
                     let age = ((now_ms - updated) / 60_000).max(0);
-                    let age_str = if age < 60 {
+                    let age_str = if age < 1 {
+                        "just now".into()
+                    } else if age < 60 {
                         format!("{age}m ago")
                     } else if age < 1440 {
                         format!("{}h ago", age / 60)
@@ -397,17 +373,47 @@ fn cmd_sessions(ctx: &CommandCtx, rest: &[&str]) -> String {
                         format!("{}d ago", age / 1440)
                     };
                     let id_short: String = r.id.chars().take(8).collect();
-                    let title = r.title.clone().unwrap_or_else(|| "untitled".into());
+                    let title = r.title.clone().unwrap_or_else(|| "Untitled chat".into());
                     out.push_str(&format!(
-                        "    {id_short} {} ({} msgs · {age_str})\n",
+                        "    {id_short}  {} ({} msgs · {age_str})\n",
                         title,
                         r.messages.len()
                     ));
                 }
-                out.push_str("\n  Resume: /sessions resume <id>\n  New:    /sessions new\n\n");
+                out.push_str("\n  Resume: /resume <id>\n  New:    /resume new\n\n");
                 out
             }
         }
+        "new" => {
+            store.lock().create();
+            ctx.history.lock().clear();
+            "  ✓ New chat started.\n\n".into()
+        }
+        "resume" | "load" => {
+            let id = match rest.get(1) {
+                Some(i) => *i,
+                None => return "  Usage: /resume <id>\n\n".into(),
+            };
+            resume_by_id(&store, ctx, id)
+        }
+        id => resume_by_id(&store, ctx, id),
+    }
+}
+
+fn resume_by_id(store: &Arc<Mutex<SessionStore>>, ctx: &CommandCtx, id: &str) -> String {
+    let mut s = store.lock();
+    match s.load(id) {
+        Some(rec) => {
+            let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
+            let msgs = rec.messages.clone();
+            let count = msgs.len();
+            drop(s);
+            let mut hist = ctx.history.lock();
+            hist.clear();
+            hist.extend(msgs);
+            format!("  ✓ Resumed \"{title}\" ({count} msgs)\n\n")
+        }
+        None => format!("  Chat {id} not found.\n\n"),
     }
 }
 
@@ -554,8 +560,8 @@ fn help_text() -> String {
   /model [name]        List available models or switch active model
   /status              Version, model, context usage, and session stats
   /clear               Reset conversation history
-  /compact             Trim conversation history to free context
-  /sessions [list|resume <id>|new]
+  /compact             Compress older history into a summary
+  /resume [<id>|new]   Browse and resume saved chats
   /undo [save [label]|all]  Restore or save a file snapshot
   /diff                Show git diff summary
   /memory [list|remember|forget|clear|stats]
@@ -666,7 +672,7 @@ mod tests {
         let CommandResult::Print(text) = r else { panic!("/help should print"); };
         for cmd in [
             "/config", "/model", "/status", "/clear", "/compact",
-            "/sessions", "/undo", "/diff", "/memory", "/skill",
+            "/resume", "/undo", "/diff", "/memory", "/skill",
             "/record", "/update", "/help", "/quit",
         ] {
             assert!(text.contains(cmd), "/help must mention {cmd}");
@@ -734,8 +740,8 @@ mod tests {
         }
         let r = handle_command("/compact", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("Removed"));
-        assert_eq!(ctx.history.lock().len(), 6);
+        assert!(text.contains("Compressed"));
+        assert_eq!(ctx.history.lock().len(), 7); // 1 compressed summary + last 6
         assert_eq!(ctx.history.lock().last().unwrap()["content"], "msg19");
     }
 
@@ -747,9 +753,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_and_diff_handle_empty_state() {
+    async fn resume_and_diff_handle_empty_state() {
         let (ctx, _d) = min_ctx();
-        assert!(matches!(handle_command("/sessions list", &ctx).await.unwrap(), CommandResult::Print(_)));
+        assert!(matches!(handle_command("/resume", &ctx).await.unwrap(), CommandResult::Print(_)));
+        assert!(matches!(handle_command("/sessions", &ctx).await.unwrap(), CommandResult::Print(_)));
         assert!(matches!(handle_command("/diff", &ctx).await.unwrap(), CommandResult::Print(_)));
     }
 }

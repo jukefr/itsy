@@ -42,8 +42,8 @@ Provider/endpoint switching, context window, themes, web browse, auto-approve, a
 | `/model [name]` | List available models from the active endpoint, or switch models |
 | `/status` | Show version, model/provider, context window usage bar, and session stats |
 | `/clear` | Clear current conversation history |
-| `/compact` | Compact conversation history to free context budget |
-| `/sessions [list\|resume\|new]` | List or resume saved conversations |
+| `/compact` | Compress older conversation history into a summary (shown as a separate color segment on the footer context bar) |
+| `/resume [<id>\|new]` | Open interactive chat picker (`↑`/`↓`, `Enter` resume, `n` new, `d` delete) |
 | `/undo [save [label]\|all]` | Restore the previous file snapshot, save a checkpoint, or revert git changes |
 | `/diff` | Show a git diff summary for the repository |
 | `/memory [list\|clear\|stats\|remember\|forget]` | Inspect or manage persistent project memory |
