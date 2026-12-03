@@ -50,6 +50,10 @@ def _pipe(src: socket.socket, dst: socket.socket) -> None:
 def _handle_conn(client: socket.socket, target: tuple[str, int]) -> None:
     try:
         upstream = socket.create_connection(target, timeout=10)
+        # Clear the connect timeout so long LLM generations (>10s before first byte)
+        # are never killed mid-request by upstream.recv().
+        upstream.settimeout(None)
+        client.settimeout(None)
     except OSError:
         client.close()
         return

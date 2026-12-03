@@ -44,6 +44,8 @@ pub struct Settings {
     // ── model name + endpoint (mirrors config.model.*) ──────────
     /// Default model name (was `ITSY_MODEL`).
     pub model_name: String,
+    /// Provider identifier (e.g. `ollama`, `lmstudio`, `llamacpp`, `openai`, `anthropic`).
+    pub provider: String,
     /// Endpoint base URL (was `ITSY_BASE_URL`).
     pub base_url: String,
     /// Optional explicit API key from `[model].api_key`.
@@ -170,6 +172,7 @@ impl Settings {
             debug_sigtstp: false,
 
             model_name: String::new(),
+            provider: "openai".into(),
             base_url: "http://localhost:1234/v1".into(),
             api_key: None,
             model_strong: None,
@@ -249,6 +252,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Self {
         let mut s = Self::defaults();
         s.model_name = cfg.model.name.clone();
+        s.provider = cfg.model.provider.clone();
         s.base_url = cfg.model.base_url.clone();
         s.api_key = cfg.model.api_key.clone();
         s.model_strong = cfg.models.as_ref().map(|m| m.strong.clone());
@@ -319,6 +323,7 @@ impl Settings {
 
             // model
             "model.name" | "model" => self.model_name = value.to_string(),
+            "model.provider" | "provider" => self.provider = value.to_string(),
             "model.base_url" | "base_url" => {
                 self.base_url = crate::config::normalize_base_url(value);
             }

@@ -192,7 +192,8 @@ fn cmd_endpoint(ctx: &CommandCtx, rest: &[&str]) -> String {
         let mut cfg = ctx.config.lock();
         cfg.model.base_url = normalized.clone();
         if let Some(pid) = provider_id {
-            cfg.model.provider = pid;
+            cfg.model.provider = pid.clone();
+            crate::settings::update(|s| s.provider = pid.clone());
         }
         if let Some(win) = preset_ctx {
             cfg.context.detected_window = win;

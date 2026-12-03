@@ -29,6 +29,34 @@ pub struct ChatContext<'a> {
     pub force_disable_thinking: bool,
 }
 
+/// Strip internal UI metadata and prior-turn reasoning fields before sending
+/// conversation history back to an OpenAI-compatible API.
+///
+/// Providers such as DeepSeek reject `reasoning_content` in input messages with
+/// HTTP 400, `_itsy_thinking_blocks` is internal to the TUI, and re-injecting
+/// prior turns' raw `reasoning` into Qwen3/MiMo/Ollama chat templates wastes
+/// context tokens and induces repetition loops.
+pub fn sanitize_outgoing_message(msg: &Value) -> Value {
+    let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    if role != "assistant" {
+        return msg.clone();
+    }
+    let Some(obj) = msg.as_object() else {
+        return msg.clone();
+    };
+    if !obj.contains_key("_itsy_thinking_blocks")
+        && !obj.contains_key("reasoning")
+        && !obj.contains_key("reasoning_content")
+    {
+        return msg.clone();
+    }
+    let mut cleaned = obj.clone();
+    cleaned.remove("_itsy_thinking_blocks");
+    cleaned.remove("reasoning");
+    cleaned.remove("reasoning_content");
+    Value::Object(cleaned)
+}
+
 /// Make a chat completion request (non-streaming, for tool use).
 pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -38,7 +66,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         .map(|msg| {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
             if role != "user" {
-                return msg.clone();
+                return sanitize_outgoing_message(msg);
             }
             let Some(content) = msg.get("content").and_then(|c| c.as_str()) else {
                 return msg.clone();
@@ -286,7 +314,7 @@ pub async fn chat_completion_streaming(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let processed: Vec<Value> = ctx.conversation.iter().map(|msg| {
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role != "user" { return msg.clone(); }
+        if role != "user" { return sanitize_outgoing_message(msg); }
         let Some(content) = msg.get("content").and_then(|c| c.as_str()) else { return msg.clone(); };
         let images = extract_images(content, &cwd);
         if images.is_empty() || !model_supports_vision(ctx.model_name) { return msg.clone(); }
@@ -1871,6 +1899,29 @@ mod tests {
         }).await.expect("must fall back cleanly");
         assert_eq!(v["choices"][0]["message"]["content"], "fallback ok");
         assert_eq!(emitted, "fallback ok");
+    }
+
+    #[test]
+    fn sanitize_outgoing_message_strips_reasoning_and_internal_fields() {
+        let msg = json!({
+            "role": "assistant",
+            "content": "Checking files",
+            "reasoning": "long chain of thought",
+            "reasoning_content": "another scratchpad",
+            "_itsy_thinking_blocks": ["internal ui block"],
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+        });
+        let cleaned = sanitize_outgoing_message(&msg);
+        assert_eq!(cleaned["role"], "assistant");
+        assert_eq!(cleaned["content"], "Checking files");
+        assert!(cleaned.get("tool_calls").is_some());
+        assert!(cleaned.get("reasoning").is_none());
+        assert!(cleaned.get("reasoning_content").is_none());
+        assert!(cleaned.get("_itsy_thinking_blocks").is_none());
+
+        // Non-assistant messages pass through untouched.
+        let user_msg = json!({"role": "user", "content": "hi", "reasoning": "keep"});
+        assert_eq!(sanitize_outgoing_message(&user_msg), user_msg);
     }
 }
 

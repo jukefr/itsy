@@ -1872,9 +1872,11 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         let mut shared = session.shared.write();
         if updated_cfg.model.name != shared.config.model.name
             || updated_cfg.model.base_url != shared.config.model.base_url
+            || updated_cfg.model.provider != shared.config.model.provider
         {
             itsy::settings::update(|s| {
                 s.model_name = updated_cfg.model.name.clone();
+                s.provider = updated_cfg.model.provider.clone();
                 s.base_url = updated_cfg.model.base_url.clone();
             });
         }
@@ -2527,9 +2529,10 @@ async fn main() -> Result<()> {
             config.context.detected_window = 32_768;
         }
     }
-    // Keep global settings in sync with the probed context window.
+    // Keep global settings in sync with the probed context window and provider.
     itsy::settings::update(|s| {
         s.detected_window = config.context.detected_window;
+        s.provider = config.model.provider.clone();
     });
 
     // Native code graph indexes regardless of whether the npm MCP bridge is

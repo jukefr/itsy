@@ -74,22 +74,42 @@ static REASONING_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
 /// `reasoning_effort` is set, and `chat_template_kwargs.enable_thinking` is
 /// set to `false` (without a budget).
 pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disable: bool) {
+    let provider = crate::settings::get().provider.clone();
+    apply_thinking_budget_for_provider(body, base_url, &provider, tokens, disable);
+}
+
+/// Same as [`apply_thinking_budget`] with an explicit provider name so
+/// proxied/custom-port Ollama or cloud endpoints are recognized even when
+/// their URL doesn't contain the default port or hostname.
+pub fn apply_thinking_budget_for_provider(
+    body: &mut Value,
+    base_url: &str,
+    provider: &str,
+    tokens: u32,
+    disable: bool,
+) {
     let base_url = base_url.to_ascii_lowercase();
+    let provider = provider.to_ascii_lowercase();
 
     let is_openai_cloud =
         base_url.contains("api.openai.com") || base_url.contains("openrouter.ai");
-    let is_anthropic = base_url.contains("anthropic.com") || base_url.contains("claude");
+    let is_anthropic = base_url.contains("anthropic.com")
+        || base_url.contains("claude")
+        || provider == "anthropic";
     // Ollama's `/v1` shim and other non-llama.cpp cloud APIs reject
     // llama.cpp's `chat_template_kwargs` / `enable_thinking` with HTTP 400
     // (upstream smallcode `4883b5d`). Keep local llama-server / LM Studio
-    // behaviour intact.
-    let is_ollama = base_url.contains(":11434") || base_url.contains("ollama");
+    // behaviour intact, while also recognizing `provider == "ollama"` when
+    // Ollama runs on a custom port, tunnel, or container bridge.
+    let is_ollama =
+        base_url.contains(":11434") || base_url.contains("ollama") || provider == "ollama";
     let is_other_cloud = base_url.contains("api.deepseek.com")
         || base_url.contains("api.groq.com")
         || base_url.contains("api.together.xyz")
         || base_url.contains("api.mistral.ai")
         || base_url.contains("openai.azure.com")
-        || base_url.contains("generativelanguage.googleapis.com");
+        || base_url.contains("generativelanguage.googleapis.com")
+        || provider == "deepseek";
     let is_local_llama_cpp =
         !is_openai_cloud && !is_anthropic && !is_ollama && !is_other_cloud;
 
@@ -117,8 +137,9 @@ pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disa
     }
 
     // OpenAI-style `reasoning_effort`. Never send to Anthropic (rejects with 400)
-    // or Ollama/other non-OpenAI clouds. Keep on OpenAI cloud / OpenRouter and
-    // local llama.cpp reasoning models.
+    // or non-OpenAI clouds. Keep on OpenAI cloud / OpenRouter and local
+    // llama.cpp reasoning models. On Ollama `/v1`, `reasoning_effort: "none"`
+    // cleanly disables thinking during recovery retries.
     if is_reasoning_model && !disable && (is_openai_cloud || is_local_llama_cpp) {
         let effort = if tokens <= 500 {
             "low"
@@ -128,6 +149,8 @@ pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disa
             "high"
         };
         body_obj.insert("reasoning_effort".to_string(), json!(effort));
+    } else if is_reasoning_model && disable && is_ollama {
+        body_obj.insert("reasoning_effort".to_string(), json!("none"));
     }
 
     // Qwen / llama.cpp local-only fields. Inserted under
@@ -289,5 +312,32 @@ mod tests {
         let mut body = json!("not an object");
         apply_thinking_budget(&mut body, "https://api.anthropic.com", 2000, false);
         assert_eq!(body, json!("not an object"));
+    }
+
+    #[test]
+    fn proxied_ollama_provider_skips_llama_cpp_fields_and_disables_with_none() {
+        let mut body = json!({ "model": "mimo-v2.6:latest" });
+        apply_thinking_budget_for_provider(
+            &mut body,
+            "http://host.containers.internal:35671/v1",
+            "ollama",
+            1024,
+            false,
+        );
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("enable_thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+
+        // When disabling thinking on Ollama reasoning models, send reasoning_effort: "none".
+        apply_thinking_budget_for_provider(
+            &mut body,
+            "http://host.containers.internal:35671/v1",
+            "ollama",
+            1024,
+            true,
+        );
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("chat_template_kwargs").is_none());
     }
 }
