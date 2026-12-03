@@ -738,7 +738,9 @@ fn filtered_commands(filter: &str) -> Vec<&'static CommandSpec> {
 }
 
 fn format_k(n: u32) -> String {
-    if n >= 1000 {
+    if n >= 4096 && n % 1024 == 0 {
+        format!("{}k", n / 1024)
+    } else if n >= 1000 {
         let k = n as f64 / 1000.0;
         if (k - k.round()).abs() < 0.05 {
             format!("{}k", k.round() as u32)

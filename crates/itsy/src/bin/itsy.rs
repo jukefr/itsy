@@ -2513,13 +2513,17 @@ async fn main() -> Result<()> {
         return run_mcp(session).await;
     }
 
-    let _reachable = check_endpoint(&mut config).await;
+    // In fullscreen mode, avoid printing raw stdout connection banners before
+    // entering the alternate screen (and skip probing unconfigured endpoints on
+    // first launch / `--init`, since the in-TUI Quick Setup popup runs live
+    // local-server auto-detection immediately).
+    if !wants_fullscreen {
+        let _reachable = check_endpoint(&mut config).await;
+    }
 
     // Auto-detect active runtime context window from the server unless
-    // explicitly pinned via `--context-window`. For Ollama endpoints whose
-    // model is not loaded yet, default to 32k instead of the generic 128k
-    // fallback so local VRAM-capped Ollama configs never overflow context.
-    if cli.context_window.is_none() {
+    // explicitly pinned via `--context-window` or opening first-run setup.
+    if cli.context_window.is_none() && !needs_tui_setup {
         if let Some(n_ctx) = probe_context_window(&config).await {
             config.context.detected_window = n_ctx;
         } else if (itsy::providers_detect::is_ollama_url(&config.model.base_url)
