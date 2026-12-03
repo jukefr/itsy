@@ -224,14 +224,32 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
             _ => {}
         }
 
-        // Summarize large files (>200 lines) via the features adapter.
-        // Matches JS Feature 2: context savings on large files with no range.
-        if total > 200 {
-            if let Some(summary) = crate::runtime::features::summarize::summarize_file_compiled(path, &content, 600).await {
-                if summary.len() > 50 {
-                    return json!({"result": format!("{path} ({total} lines — summarized):\n{}", sanitize_tool_output(&summary))});
-                }
-            }
+        // For very large files (>400 lines) with no explicit range, return a
+        // deterministic numbered head+tail preview instead of making a hidden
+        // secondary LLM call (which evicts single-slot local KV caches and
+        // hides exact source lines needed by read_and_patch).
+        if total > 400 {
+            let head_end = 250usize;
+            let tail_start = total.saturating_sub(50);
+            let omitted = tail_start.saturating_sub(head_end);
+            let head_part: String = lines[..head_end]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{:>4}│ {}", i + 1, sanitize_tool_output(l)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tail_part: String = lines[tail_start..]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| format!("{:>4}│ {}", tail_start + i + 1, sanitize_tool_output(l)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return json!({
+                "result": format!(
+                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n... ({omitted} lines omitted) ...\n{tail_part}",
+                    tail_start + 1
+                )
+            });
         }
     }
     json!({"result": format!("{path} ({total} lines):\n{numbered}")})
@@ -281,17 +299,30 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         Ok(s) => s,
         Err(e) => return json!({"error": format!("write_file rejected: {e}")}),
     };
-    // write_file is for creating new files only. Edits to existing files must
-    // use read_and_patch so the model always works from current content.
-    if safe.full_path.exists() {
-        return json!({
-            "error": format!(
-                "write_file rejected: '{path}' already exists. \
-                 Use read_and_patch to edit existing files — it reads the current content \
-                 atomically so you never accidentally overwrite with stale data."
-            )
-        });
-    }
+    // Refuse to clobber pre-existing repository files — those must use
+    // read_and_patch so the model always works from current content.
+    // However, if the agent created this file from scratch during the current
+    // session (recorded original == ""), allow overwriting it cleanly so a
+    // full rewrite of a newly authored script doesn't waste an entire turn.
+    let created_this_session = ctx
+        .file_state
+        .get_original(&safe.full_path)
+        .as_deref()
+        == Some("");
+    let existing_before = if safe.full_path.exists() {
+        if !created_this_session {
+            return json!({
+                "error": format!(
+                    "write_file rejected: '{path}' already exists. \
+                     Use read_and_patch to edit existing files — it reads the current content \
+                     atomically so you never accidentally overwrite with stale data."
+                )
+            });
+        }
+        fs::read_to_string(&safe.full_path).ok()
+    } else {
+        None
+    };
     if let Some(dir) = safe.full_path.parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -306,8 +337,8 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             )
         });
     }
-    ctx.snapshot_manager.note(&safe.full_path, None);
-    get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, None);
+    ctx.snapshot_manager.note(&safe.full_path, existing_before.clone());
+    get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, existing_before.clone());
     if let Err(e) = fs::write(&safe.full_path, content) {
         return json!({"error": e.to_string()});
     }
@@ -316,7 +347,16 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
     get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
     let lines = content.split('\n').count();
-    json!({"result": format!("Created {path} ({lines} lines)"), "action": "Created", "path": path, "lines": lines})
+    if existing_before.is_some() {
+        json!({
+            "result": format!("Overwrote {path} ({lines} lines; prefer read_and_patch for targeted edits)"),
+            "action": "Edited",
+            "path": path,
+            "lines": lines
+        })
+    } else {
+        json!({"result": format!("Created {path} ({lines} lines)"), "action": "Created", "path": path, "lines": lines})
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +467,52 @@ fn command_supplies_stdin(command: &str, script_match_start: usize) -> bool {
     rest[..clause_end].contains('<')
 }
 
+/// Return `true` if a shell command backgrounds the process (`&`, `nohup`,
+/// `setsid`) or bounds its lifetime with `timeout`, so it won't hang the tool.
+fn command_is_backgrounded_or_timed(command: &str) -> bool {
+    let cleaned = command
+        .replace("2>&1", " ")
+        .replace("1>&2", " ")
+        .replace(">&2", " ")
+        .replace("&>", " ");
+    // Standalone `&` (not `&&`) backgrounds a command in POSIX sh/bash.
+    let bytes = cleaned.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'&' {
+            let prev_amp = i > 0 && bytes[i - 1] == b'&';
+            let next_amp = i + 1 < bytes.len() && bytes[i + 1] == b'&';
+            if !prev_amp && !next_amp {
+                return true;
+            }
+        }
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    words.iter().any(|&w| {
+        let w = w.trim_start_matches('(');
+        matches!(w, "nohup" | "setsid" | "timeout")
+    })
+}
+
+/// Return `true` if a script's source contains a blocking infinite server loop
+/// (`serve_forever(`, `wait_for_termination(`, `uvicorn.run(`, `run_forever(`)
+/// that will hang until `bash_timeout` if invoked in the foreground.
+fn has_blocking_server_loop(content: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.contains("serve_forever(")
+            || trimmed.contains("wait_for_termination(")
+            || trimmed.contains("uvicorn.run(")
+            || trimmed.contains("run_forever(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "bash: command missing"});
@@ -434,19 +520,23 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
     let command = rtk_rewrite(command);
 
     let blocking = regex::Regex::new(r"(?i)^(node|python|python3|ruby|php|go run|deno run|bun run)\s+.*\b(server\.(js|py|rb|php|ts)|app\.(js|py|rb|php|ts))\b").expect("valid regex literal");
-    let explicit = regex::Regex::new(r"(?i)\b(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger)\b").expect("valid regex literal");
-    if (blocking.is_match(&command) || explicit.is_match(&command))
+    let explicit = regex::Regex::new(r"(?i)\b(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(http\.server|flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger)\b").expect("valid regex literal");
+    let is_bg_or_timed = command_is_backgrounded_or_timed(&command);
+    if !is_bg_or_timed
+        && (blocking.is_match(&command) || explicit.is_match(&command))
         && !command.contains("--check")
         && !command.contains("--version")
+        && !command.contains("--help")
+        && !command.contains(" -h")
         && !command.contains("test")
     {
         return json!({
-            "result": format!("Refused: \"{command}\" would start a long-running server that blocks. Use \"node --check <file>\" to verify syntax, or describe what you want to test and I'll use a non-blocking approach."),
+            "result": format!("Refused: \"{command}\" would start a long-running foreground server that blocks until timeout. Run it in the background with output redirected (e.g. `nohup ... > /tmp/server.log 2>&1 &`), or verify syntax with `--check` / `python3 -m py_compile`."),
             "error": "Blocking command detected",
             "command": command,
         });
     }
-    // Interactive-stdin guard
+    // Interactive-stdin and blocking-server-loop guard on target scripts
     let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#).expect("valid regex literal");
     if let Some(caps) = script_re.captures(&command) {
         let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
@@ -456,10 +546,16 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
             && !command.contains("--check")
             && !command.contains("-c")
             && !command.contains("-m")
-            && !command_supplies_stdin(&command, match_start)
         {
             if let Ok(fc) = fs::read_to_string(&target) {
-                if has_interactive_stdin_call(&fc) {
+                if !is_bg_or_timed && !command.contains("test") && has_blocking_server_loop(&fc) {
+                    return json!({
+                        "result": format!("Refused: \"{command}\" runs '{target_rel}' in the foreground, which contains a blocking server loop (serve_forever / wait_for_termination) and will hang until timeout. Start it in the background with output redirected (e.g. `nohup {command} > /tmp/server.log 2>&1 &`) or check syntax with `python3 -m py_compile {target_rel}`."),
+                        "error": "Blocking command detected",
+                        "command": command,
+                    });
+                }
+                if !command_supplies_stdin(&command, match_start) && has_interactive_stdin_call(&fc) {
                     return json!({
                         "result": format!("Refused: \"{command}\" — file contains interactive input() calls that block in non-interactive mode. File created successfully. Verify syntax: python -m py_compile {target_rel}"),
                         "error": "Interactive script detected",
@@ -827,8 +923,8 @@ async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
 }
 
 /// If every non-empty line in `s` carries `itsy`'s `read_file` line-number
-/// gutter (`   12│ text`), strip the gutter so small models that accidentally
-/// copy numbered lines into `old_str` still patch cleanly.
+/// gutter (`   12│ text` or `    │ text`), strip the gutter so small models
+/// that copy guttered lines into `old_str` still patch cleanly.
 fn strip_read_file_gutter(s: &str) -> Option<String> {
     let mut matched = 0usize;
     let mut out_lines: Vec<&str> = Vec::new();
@@ -842,9 +938,6 @@ fn strip_read_file_gutter(s: &str) -> Option<String> {
             .bytes()
             .take_while(|b| b.is_ascii_digit())
             .count();
-        if digit_len == 0 {
-            return None;
-        }
         let after_digits = &trimmed_start[digit_len..];
         if let Some(rest) = after_digits.strip_prefix("│ ") {
             out_lines.push(rest);
@@ -862,9 +955,30 @@ fn strip_read_file_gutter(s: &str) -> Option<String> {
     }
 }
 
+/// Slice a display snippet around the first differing character index so long
+/// lines (>140 chars) always show the actual divergence instead of an identical
+/// truncated prefix.
+fn mismatch_window(s: &str, diff_char_idx: usize, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let start = diff_char_idx.saturating_sub(35).min(chars.len());
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Build an actionable mismatch diagnostic when `old_str` isn't found in `content`,
-/// showing the closest matching window and exact first diverging line.
-fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str) -> String {
+/// showing the closest matching window and exact first diverging line + column.
+fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwrite: bool) -> String {
     let file_lines: Vec<&str> = content.split('\n').collect();
     let old_lines: Vec<&str> = old_str.split('\n').collect();
     let mut msg = format!("old_str not found in {path}.");
@@ -896,11 +1010,19 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str) -> String {
         if best_score > 0 {
             if let Some(j) = (0..win_len).find(|&j| file_lines[best_start + j] != old_lines[j]) {
                 let line_no = best_start + j + 1;
-                let f_show = crate::security::truncate_utf8(file_lines[best_start + j], 140);
-                let o_show = crate::security::truncate_utf8(old_lines[j], 140);
+                let fl = file_lines[best_start + j];
+                let ol = old_lines[j];
+                let diff_idx = fl
+                    .chars()
+                    .zip(ol.chars())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| fl.chars().count().min(ol.chars().count()));
+                let f_show = mismatch_window(fl, diff_idx, 140);
+                let o_show = mismatch_window(ol, diff_idx, 140);
                 msg.push_str(&format!(
-                    "\nClosest match starts at line {}; first mismatch at line {line_no}:\n  file:    {:?}\n  old_str: {:?}",
+                    "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}:\n  file:    {:?}\n  old_str: {:?}",
                     best_start + 1,
+                    diff_idx + 1,
                     f_show,
                     o_show
                 ));
@@ -908,9 +1030,9 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str) -> String {
         }
     }
 
-    if file_lines.len() <= 40 {
+    if can_overwrite && file_lines.len() <= 40 {
         msg.push_str(&format!(
-            "\nTip: {path} is only {} lines — you can also overwrite it directly with write_file.",
+            "\nTip: {path} is only {} lines (created this session) — you can also overwrite it directly with write_file.",
             file_lines.len()
         ));
     }
@@ -972,7 +1094,11 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
 
     if count == 0 {
         let diag_old = strip_read_file_gutter(raw_old).unwrap_or_else(|| raw_old.to_string());
-        return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old)});
+        let can_overwrite = ctx
+            .and_then(|c| c.file_state.get_original(&safe.full_path))
+            .as_deref()
+            == Some("");
+        return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite)});
     }
     if count > 1 {
         return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
@@ -1716,6 +1842,19 @@ mod tests {
             "clobber refused, original content must be intact");
     }
 
+    #[tokio::test]
+    async fn write_file_allows_overwriting_session_created_file() {
+        let dir = min_ctx_dir();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs, sm);
+        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
+        let f = dir.path().join("fresh.py");
+        let r1 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v1\n"}), dir.path(), &ctx).await;
+        assert!(r1.get("error").is_none(), "initial create must succeed: {r1:?}");
+        let r2 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v2\n"}), dir.path(), &ctx).await;
+        assert!(r2.get("error").is_none(), "rewriting a session-created file must succeed: {r2:?}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2\n");
+    }
+
     // ── exec_read_and_patch ────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1895,6 +2034,18 @@ mod tests {
         assert!(!command_supplies_stdin(cmd3, cmd3.find("python3").unwrap()));
     }
 
+    #[test]
+    fn blocking_server_loop_and_background_detection_work_accurately() {
+        assert!(has_blocking_server_loop("httpd.serve_forever()\n"));
+        assert!(has_blocking_server_loop("server.wait_for_termination()\n"));
+        assert!(!has_blocking_server_loop("# httpd.serve_forever()\nprint('done')\n"));
+
+        assert!(!command_is_backgrounded_or_timed("cd /app && python3 build_and_serve.py 2>&1"));
+        assert!(command_is_backgrounded_or_timed("cd /app && nohup python3 build_and_serve.py > /tmp/s.log 2>&1 &"));
+        assert!(command_is_backgrounded_or_timed("cd /app && python3 build_and_serve.py &"));
+        assert!(command_is_backgrounded_or_timed("timeout 5 python3 build_and_serve.py"));
+    }
+
     // ── exec_find_and_read ─────────────────────────────────────────────────
 
     #[tokio::test]
@@ -2016,7 +2167,7 @@ mod tests {
         let r = exec_read_and_patch(
             &json!({
                 "path": file.to_str().unwrap(),
-                "old_str": "   1│ line one\n   2│ line two",
+                "old_str": "   1│ line one\n    │ line two",
                 "new_str": "line ONE\nline TWO"
             }),
             dir.path(),
@@ -2027,23 +2178,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_and_patch_mismatch_reports_exact_diverging_line_and_short_file_tip() {
+    async fn read_and_patch_mismatch_reports_exact_diverging_column_on_long_lines() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("conflict.md");
-        std::fs::write(&file, "<<<<<<< HEAD\nalpha\n=======\nbeta\n>>>>>>> branch\n").unwrap();
+        let long_prefix = "x".repeat(180);
+        let file_line = format!("{long_prefix}healthrhythms.com)");
+        let old_line = format!("{long_prefix}healthrhythm");
+        std::fs::write(&file, format!("<<<<<<< HEAD\n{file_line}\n>>>>>>> branch\n")).unwrap();
         let r = exec_read_and_patch(
             &json!({
                 "path": file.to_str().unwrap(),
-                "old_str": "<<<<<<< HEAD\nalpha\n======\nbeta\n>>>>>>> branch",
-                "new_str": "beta"
+                "old_str": format!("<<<<<<< HEAD\n{old_line}\n>>>>>>> branch"),
+                "new_str": "resolved"
             }),
             dir.path(),
         )
         .await;
         let err = r["error"].as_str().expect("must error");
-        assert!(err.contains("first mismatch at line 3"), "got: {err}");
-        assert!(err.contains("\"=======\""), "must show file line: {err}");
-        assert!(err.contains("\"======\""), "must show old_str line: {err}");
-        assert!(err.contains("write_file"), "must include short-file tip: {err}");
+        assert!(err.contains("first mismatch at line 2, col 193"), "got: {err}");
+        assert!(err.contains("healthrhythms.com)"), "must show diverging tail of file line: {err}");
+        assert!(err.contains("healthrhythm\""), "must show diverging tail of old_str: {err}");
+        assert!(!err.contains("write_file"), "must not suggest write_file for pre-existing files: {err}");
     }
 }

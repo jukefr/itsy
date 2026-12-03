@@ -131,9 +131,10 @@ pub struct FeaturesConfig {
     /// model to clarify before acting.
     #[serde(default = "default_true")]
     pub clarifier: bool,
-    /// Diagnose `bash` failures via an LLM-derived hint prepended to the
-    /// tool result.
-    #[serde(default = "default_true")]
+    /// Diagnose `bash` failures via an extra LLM call prepended to the tool
+    /// result. Off by default because secondary LLM calls evict single-slot
+    /// local KV caches (Ollama / llama.cpp) and add latency on every non-zero exit.
+    #[serde(default)]
     pub error_diagnosis: bool,
     /// LLM self-critique after every successful write/patch. Costs one
     /// extra LLM call per edit — off by default for small models.
@@ -160,7 +161,7 @@ impl Default for FeaturesConfig {
             temp_adapt: true,
             thinking_budget: 0,
             clarifier: true,
-            error_diagnosis: true,
+            error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,
         }

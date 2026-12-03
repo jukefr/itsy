@@ -6,8 +6,10 @@ Store only `result.json`, each trial's `result.json`, and each trial's `verifier
 
 ```text
 baselines/
-  tb21-fast-v0.2.0/         # <= 5 min fast regression baseline (3 tasks x 1 attempt)
-  tb21-release-v0.2.0/      # release baseline (5 difficulty-tiered tasks x 2 attempts)
+  tb21-fast-v0.2.0/         # v0.2.0 fast regression baseline (3 tasks x 1 attempt)
+  tb21-release-v0.2.0/      # v0.2.0 release baseline (5 difficulty-tiered tasks x 2 attempts)
+  tb21-fast-v0.2.7/         # v0.2.7 fast regression baseline (3/3, 4m 57s)
+  tb21-release-v0.2.7/      # v0.2.7 release baseline (7/10, 24m 29s)
 ```
 
 ## Snapshot a run
@@ -28,6 +30,6 @@ done
 
 ```bash
 python3 .agents/skills/benchmark-driven-development/diff.py \
-  .agents/skills/benchmark-driven-development/baselines/tb21-fast-v0.2.0 \
+  .agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7 \
   jobs/<new-job-name>
 ```

@@ -98,6 +98,43 @@ impl AgentSessionMutable {
     }
 }
 
+/// Remove consecutive trailing `[LOOP DETECTED]` assistant+tool exchanges from
+/// `history` so the model isn't staring at 3–6 copies of its own rejected call
+/// (which creates a strong in-context repetition attractor on small models).
+pub fn prune_trailing_loop_blocks(history: &mut Vec<Value>) -> usize {
+    let mut removed = 0usize;
+    loop {
+        // Walk past trailing `[LOOP DETECTED]` tool replies back to their
+        // preceding assistant message.
+        let mut idx = history.len();
+        let mut saw_loop_tool = false;
+        while idx > 0 {
+            let m = &history[idx - 1];
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if role == "tool" && content.contains("[LOOP DETECTED]") {
+                saw_loop_tool = true;
+                idx -= 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_loop_tool || idx == 0 {
+            break;
+        }
+        let is_assistant = history[idx - 1]
+            .get("role")
+            .and_then(|v| v.as_str())
+            == Some("assistant");
+        if !is_assistant {
+            break;
+        }
+        history.truncate(idx - 1);
+        removed += 1;
+    }
+    removed
+}
+
 /// Stable repeat-detection key for a `(tool_name, args)` pair.
 pub fn tool_repeat_key(name: &str, args: &Value) -> String {
     use sha2::{Digest, Sha256};
@@ -147,6 +184,16 @@ pub struct TurnState {
     pub consecutive_blocks: u32,
     pub last_prompt_tokens: u64,
     pub force_disable_thinking: bool,
+    /// Consecutive turns whose thinking stream hit the budget cap and had to
+    /// be aborted + retried with thinking disabled.
+    pub consecutive_thinking_aborts: u32,
+    /// Remaining turns during which thinking stays paused after repeated
+    /// back-to-back thinking-budget overflows (avoids burning 18–25s per turn
+    /// aborting thinking 5+ times in a row).
+    pub thinking_cooldown_turns: u32,
+    /// One-shot elevated temperature on stuck/loop recovery turns to shatter
+    /// greedy repetition attractors on small local models.
+    pub recovery_temp: Option<f64>,
     pub had_mutating_call: bool,
     pub empty_retry_injected: bool,
 
@@ -158,11 +205,15 @@ pub struct TurnState {
     pub recent_tool_failures: HashMap<String, u32>,
 
     /// Last few model-response signatures (content + tool-call sequence)
-    /// to detect identical replies. A small IQ-quantised model can settle
-    /// into emitting the exact same response several times in a row —
-    /// the existing no-progress nudge is a soft warning that doesn't
-    /// escape the loop. Three identical responses → hard-stop the turn.
+    /// to detect period 1..=4 repeating cycles.
     pub recent_response_sigs: std::collections::VecDeque<u64>,
+    /// Parallel ring buffer storing the `tool_repeat_key`s emitted on each
+    /// recent turn so detected cycles can ban their exact constituent commands
+    /// until a real file edit succeeds.
+    pub recent_response_keys: std::collections::VecDeque<Vec<String>>,
+    /// Tool-call keys banned after being caught in a repeating cycle; cleared
+    /// only when a real file-editing tool succeeds.
+    pub blocked_cycle_keys: HashSet<String>,
 }
 
 impl TurnState {
@@ -178,6 +229,9 @@ impl TurnState {
             consecutive_blocks: 0,
             last_prompt_tokens: 0,
             force_disable_thinking: false,
+            consecutive_thinking_aborts: 0,
+            thinking_cooldown_turns: 0,
+            recovery_temp: None,
             had_mutating_call: false,
             empty_retry_injected: false,
             edited_files: Vec::new(),
@@ -186,7 +240,36 @@ impl TurnState {
             per_turn_write_seen: HashSet::new(),
             recent_tool_failures: HashMap::new(),
             recent_response_sigs: std::collections::VecDeque::with_capacity(12),
+            recent_response_keys: std::collections::VecDeque::with_capacity(12),
+            blocked_cycle_keys: HashSet::new(),
         }
+    }
+
+    /// Track whether a thinking-enabled request overflowed its budget and had
+    /// to abort+retry. After 2 consecutive thinking overflows, pause thinking
+    /// for 3 turns (returning `true` when the cooldown engages) so the model
+    /// doesn't burn 20s per turn aborting thinking repeatedly.
+    pub fn record_thinking_outcome(&mut self, aborted: bool, thinking_was_enabled: bool) -> bool {
+        if aborted {
+            self.consecutive_thinking_aborts += 1;
+            if self.consecutive_thinking_aborts >= 2 {
+                self.consecutive_thinking_aborts = 0;
+                self.thinking_cooldown_turns = 3;
+                return true;
+            }
+        } else if thinking_was_enabled {
+            self.consecutive_thinking_aborts = 0;
+        }
+        false
+    }
+
+    /// Clear cycle tracking and banned cycle keys after a real file edit succeeds.
+    pub fn clear_cycle_state_after_file_edit(&mut self) {
+        self.recent_response_sigs.clear();
+        self.recent_response_keys.clear();
+        self.blocked_cycle_keys.clear();
+        self.thinking_cooldown_turns = 0;
+        self.consecutive_thinking_aborts = 0;
     }
 
     /// Record a model response signature and detect either a period-1 repeat
@@ -204,6 +287,7 @@ impl TurnState {
     ) -> Option<usize> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut turn_keys: Vec<String> = Vec::new();
         if tool_calls.is_empty() {
             0u8.hash(&mut h);
             content.trim().hash(&mut h);
@@ -214,37 +298,55 @@ impl TurnState {
                 let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("");
                 n.hash(&mut h);
                 a.hash(&mut h);
+                if let Ok(parsed) = serde_json::from_str::<Value>(a) {
+                    turn_keys.push(tool_repeat_key(n, &parsed));
+                }
             }
         }
         let sig = h.finish();
         const MAX_WINDOW: usize = 12;
         self.recent_response_sigs.push_back(sig);
+        self.recent_response_keys.push_back(turn_keys);
         while self.recent_response_sigs.len() > MAX_WINDOW {
             self.recent_response_sigs.pop_front();
         }
+        while self.recent_response_keys.len() > MAX_WINDOW {
+            self.recent_response_keys.pop_front();
+        }
         let len = self.recent_response_sigs.len();
+        let mut detected: Option<usize> = None;
         // Period 1: 3 identical responses in a row (A, A, A).
         if len >= 3
             && self.recent_response_sigs[len - 1] == sig
             && self.recent_response_sigs[len - 2] == sig
             && self.recent_response_sigs[len - 3] == sig
         {
-            return Some(1);
-        }
-        // Periods 2..=4: 2 identical consecutive cycles (e.g. A, B, C, A, B, C).
-        for p in 2..=4usize {
-            if len >= p * 2 {
-                let first_start = len - p * 2;
-                let second_start = len - p;
-                if (0..p).all(|i| {
-                    self.recent_response_sigs[first_start + i]
-                        == self.recent_response_sigs[second_start + i]
-                }) {
-                    return Some(p);
+            detected = Some(1);
+        } else {
+            // Periods 2..=4: 2 identical consecutive cycles (e.g. A, B, C, A, B, C).
+            for p in 2..=4usize {
+                if len >= p * 2 {
+                    let first_start = len - p * 2;
+                    let second_start = len - p;
+                    if (0..p).all(|i| {
+                        self.recent_response_sigs[first_start + i]
+                            == self.recent_response_sigs[second_start + i]
+                    }) {
+                        detected = Some(p);
+                        break;
+                    }
                 }
             }
         }
-        None
+        if let Some(p) = detected {
+            let start = self.recent_response_keys.len().saturating_sub(p);
+            for keys in self.recent_response_keys.iter().skip(start) {
+                for k in keys {
+                    self.blocked_cycle_keys.insert(k.clone());
+                }
+            }
+        }
+        detected
     }
 
     /// Record a model response signature and report whether the agent is stuck
@@ -368,29 +470,26 @@ impl TurnState {
             guard.readonly_turn_count += 1;
             let count = guard.readonly_turn_count;
             let total_mutations = guard.total_mutating_calls;
-            // Allow normal multi-step exploration (6 consecutive read-only
+            // Allow normal multi-step exploration (10 consecutive read-only
             // batches) before nudging, now that stderr-redirected inspection
             // commands (`2>&1`, `2>/dev/null`) are accurately classified as read-only.
-            let threshold = 6;
+            let threshold = 10;
             if count >= threshold {
                 guard.readonly_turn_count = 0;
                 drop(guard);
                 let content = if total_mutations == 0 {
                     format!(
-                        "[SYSTEM] You have spent {} consecutive rounds reading files \
-                         without making any changes. You already have enough information. \
-                         STOP reading — make a concrete edit RIGHT NOW. Call read_and_patch or \
-                         write_file to modify a file. Do not call read_file, bash, \
-                         graph_search, or any other read-only tool until you have made \
-                         at least one actual change.",
+                        "[SYSTEM] You have spent {} consecutive rounds on read-only inspection \
+                         without making any changes. You likely have enough context to act now — \
+                         make your next concrete edit or command directly.",
                         count
                     )
                 } else {
                     format!(
                         "[SYSTEM] You have spent {} consecutive rounds on read-only checks \
-                         after already making changes. If your work is verified and the task \
-                         is complete, stop calling tools and give your concise final answer \
-                         now. Otherwise, make the specific remaining change directly.",
+                         without making further changes. If you have identified the remaining \
+                         issue, apply the concrete fix now; if all work is already verified, \
+                         stop calling tools and give your concise final summary.",
                         count
                     )
                 };
@@ -456,6 +555,25 @@ impl TurnState {
         let bash_loop_keys = &mut session.bash_loop_keys;
         let repeat_key = tool_repeat_key(name, args);
         let max_repeats: u32 = 2;
+
+        // If this exact call was already part of a detected dead cycle (and no
+        // real file edit has occurred since), block it immediately so the model
+        // cannot resume the same A -> B -> C cycle after recovery.
+        if self.blocked_cycle_keys.contains(&repeat_key) {
+            let msg = format!(
+                "[LOOP DETECTED] `{name}` with these exact arguments was already part of \
+                 a repeating cycle that made no progress. Do NOT re-run it — try a \
+                 different command or edit files directly with read_and_patch/write_file."
+            );
+            history.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": serde_json::to_string(&json!({"result": msg})).unwrap_or_default(),
+            }));
+            return Some(GuardAction::Inject {
+                message: format!("cycle-blocked: {name} re-entered a banned repeating cycle"),
+            });
+        }
 
         // If this is a read_file call to a path that was mutated since last read,
         // the file content has genuinely changed — reset the loop counter.
@@ -843,5 +961,67 @@ mod tests {
             let _ = s.check_loop_detection("bash", &args, &format!("c{i}"), &mut m);
         }
         assert!(m.history.iter().all(|msg| msg["role"] == "tool"));
+    }
+
+    #[test]
+    fn prune_trailing_loop_blocks_strips_rejected_repeats_only() {
+        let mut h = vec![
+            json!({"role": "user", "content": "fix server"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "real output"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "{\"result\":\"[LOOP DETECTED] called 3 times\"}"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c3", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "{\"result\":\"[LOOP DETECTED] called 4 times\"}"}),
+        ];
+        let removed = prune_trailing_loop_blocks(&mut h);
+        assert_eq!(removed, 2);
+        assert_eq!(h.len(), 3, "must preserve real prior tool output while stripping blocked copies");
+        assert_eq!(h[2]["content"], "real output");
+    }
+
+    #[test]
+    fn detected_cycle_bans_constituent_commands_until_file_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = fresh_mutable(tmp.path());
+        let mut s = fresh_state();
+        let a_args = json!({"command": "git apply /tmp/p.patch"});
+        let b_args = json!({"command": "git checkout -- a.md"});
+        let tc_a = vec![json!({"function": {"name": "bash", "arguments": a_args.to_string()}})];
+        let tc_b = vec![json!({"function": {"name": "bash", "arguments": b_args.to_string()}})];
+
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_a), None);
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_b), None);
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_a), None);
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_b), Some(2));
+
+        // Both A and B are now immediately blocked even on their first post-cycle call.
+        assert!(matches!(
+            s.check_loop_detection("bash", &a_args, "c1", &mut m),
+            Some(GuardAction::Inject { .. })
+        ));
+        assert!(matches!(
+            s.check_loop_detection("bash", &b_args, "c2", &mut m),
+            Some(GuardAction::Inject { .. })
+        ));
+
+        // After a real file edit clears cycle state, commands are allowed again.
+        s.clear_cycle_state_after_file_edit();
+        assert!(s.check_loop_detection("bash", &a_args, "c3", &mut m).is_none());
+    }
+
+    #[test]
+    fn consecutive_thinking_aborts_trigger_three_turn_cooldown() {
+        let mut s = fresh_state();
+        // Single abort doesn't trigger cooldown yet.
+        assert!(!s.record_thinking_outcome(true, true));
+        assert_eq!(s.thinking_cooldown_turns, 0);
+        // Clean thinking turn resets streak.
+        assert!(!s.record_thinking_outcome(false, true));
+        assert_eq!(s.consecutive_thinking_aborts, 0);
+        // Two consecutive aborts engage a 3-turn cooldown.
+        assert!(!s.record_thinking_outcome(true, true));
+        assert!(s.record_thinking_outcome(true, true));
+        assert_eq!(s.thinking_cooldown_turns, 3);
     }
 }

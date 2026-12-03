@@ -205,6 +205,7 @@ impl ItsyApi {
                 current_task_type: None,
                 system_prompt: build_system_prompt(&self.config, "", "", "", None),
                 force_disable_thinking: false,
+                temperature_override: None,
             };
 
             let completion = tokio::time::timeout(self.options.timeout, chat_completion(&chat_ctx)).await;

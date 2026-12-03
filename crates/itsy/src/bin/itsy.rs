@@ -253,6 +253,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 current_task_type: None,
                 system_prompt,
                 force_disable_thinking: false,
+                temperature_override: None,
             };
             let response = chat_completion(&chat_ctx).await;
             // Splice the one-shot clarifier instruction out of history,
@@ -454,6 +455,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             &hist,
             &split_prompt.dynamic_context,
         );
+        let thinking_disabled_this_turn =
+            state.force_disable_thinking || state.thinking_cooldown_turns > 0;
+        let temp_override_this_turn = state
+            .recovery_temp
+            .or((state.thinking_cooldown_turns > 0).then_some(0.25));
+        if state.thinking_cooldown_turns > 0 {
+            state.thinking_cooldown_turns -= 1;
+        }
         let chat_ctx = ChatContext {
             model_name: &cfg.model.name,
             base_url: &cfg.model.base_url,
@@ -464,7 +473,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             tools,
             current_task_type: Some(task_type),
             system_prompt: split_prompt.system,
-            force_disable_thinking: state.force_disable_thinking,
+            force_disable_thinking: thinking_disabled_this_turn,
+            temperature_override: temp_override_this_turn,
         };
 
         // Forensic snapshot of the request body about to be sent. Lets a
@@ -515,6 +525,16 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             break;
         };
         record_usage(&data, session, false);
+        let thinking_aborted = data
+            .get("_itsy_thinking_aborted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if state.record_thinking_outcome(thinking_aborted, !thinking_disabled_this_turn) {
+            emit_line(
+                session,
+                "  \x1b[33m⚠ 2 consecutive thinking overflows — pausing thinking for 3 turns\x1b[0m",
+            );
+        }
         let turn_pt = data.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let turn_ct = data.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         state.last_prompt_tokens = if turn_pt > 0 { turn_pt } else { state.last_prompt_tokens };
@@ -574,17 +594,21 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     session,
                     &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"),
                 );
-                session.mutable.lock().history.push(json!({
-                    "role": "user",
-                    "content": directive,
-                }));
-                // Keep thinking enabled on the first recovery strike (bounded by
-                // the SSE thinking cap) so the model can actually diagnose WHY it
-                // was cycling; only disable thinking if it loops again.
-                if stuck_recoveries_used >= 2 {
-                    state.force_disable_thinking = true;
+                {
+                    let mut locked = session.mutable.lock();
+                    itsy::runtime::agent_loop::prune_trailing_loop_blocks(&mut locked.history);
+                    locked.history.push(json!({
+                        "role": "user",
+                        "content": directive,
+                    }));
                 }
+                // Elevate sampling temperature on recovery turns to break greedy
+                // in-context repetition attractors while keeping thinking active
+                // (bounded by the SSE thinking cap) so the model can diagnose and pivot.
+                state.recovery_temp = Some(if stuck_recoveries_used == 1 { 0.55 } else { 0.7 });
+                state.force_disable_thinking = false;
                 state.recent_response_sigs.clear();
+                state.recent_response_keys.clear();
                 continue;
             }
             emit_line(
@@ -708,6 +732,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     if let GuardAction::Inject { ref message } = action {
                         emit_line(session, &format!("  \x1b[33m⚠ {message}\x1b[0m"));
                     }
+                    state.recovery_temp = Some(0.55);
                     replied_ids.insert(id.clone());
                     state.consecutive_blocks += 1;
                     if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
@@ -830,18 +855,20 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     // successful file edit: legitimate edit -> verify -> edit ->
                     // verify workflows must never be tripped by pre-edit checks.
                     session.mutable.lock().reset_bash_loop_after_mutation();
-                    state.recent_response_sigs.clear();
+                    state.clear_cycle_state_after_file_edit();
                 } else if name == "bash" && is_mutating && result.get("error").is_none() {
                     state.had_mutating_call = true;
-                    let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                     let mut locked = session.mutable.lock();
                     locked.total_mutating_calls += 1;
-                    // Clear repeat counters for *other* bash commands so a
-                    // rebuild/test after a shell file write (e.g. `cat > file`,
-                    // `mv`, `sed -i`) isn't falsely blocked, while keeping this
-                    // command's own counter intact so a repeating mutating bash
-                    // snippet can never clear itself.
-                    locked.reset_other_bash_loop_keys(&current_key);
+                    // Clear repeat counters for *other* bash commands ONLY when
+                    // this command genuinely wrote/created workspace files or
+                    // dependencies (e.g. `cat > setup.py`, `mv`, `sed -i`), NOT
+                    // on revert/process-control commands (`git reset`, `git checkout`,
+                    // `git apply`) that can form mutating bash cycles.
+                    if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
+                        let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
+                        locked.reset_other_bash_loop_keys(&current_key);
+                    }
                 }
 
                 // Pretty-print outcome — into the fullscreen TUI's running
@@ -869,8 +896,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 }
 
                 // A successful (non-blocked) tool execution resets the
-                // consecutive-block counter — the model has done something real.
+                // consecutive-block counter and recovery temperature — the
+                // model has broken out and done something real.
                 state.consecutive_blocks = 0;
+                state.recovery_temp = None;
 
                 // Successful read_file unblocks the file for patching.
                 // Also track whether the content was fresh or stale: the
@@ -1102,16 +1131,23 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             lines,
                             strategy: governor_strategy,
                         } => {
-                            // Try LLM-based decompose first; fall back to the
-                            // governor's regex strategy.
+                            // Use LLM-based decompose only when explicitly opted in
+                            // (error_diagnosis or second_opinion); otherwise use the
+                            // deterministic governor strategy with zero KV-cache eviction.
                             let cfg_snap = session.shared.read().config.clone();
-                            let strat = itsy::runtime::features::decompose::decompose_task(
-                                &user_msg,
-                                &errors.join("\n"),
-                                &file_content.chars().take(1000).collect::<String>(),
-                                &cfg_snap,
-                            )
-                            .await;
+                            let strat = if cfg_snap.features.error_diagnosis
+                                || cfg_snap.second_opinion.model.is_some()
+                            {
+                                itsy::runtime::features::decompose::decompose_task(
+                                    &user_msg,
+                                    &errors.join("\n"),
+                                    &file_content.chars().take(1000).collect::<String>(),
+                                    &cfg_snap,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
                             let (kind, reason, instruction) = if let Some(s) = strat {
                                 (s.strategy, s.reason, s.instruction)
                             } else {
@@ -1150,8 +1186,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 }
 
                 // ── Improvement loop for failing bash/run commands ────────
+                // Skip informational Exit code 1 (grep no-match, diff, test,
+                // git merge conflict) so routine non-zero probes don't trigger
+                // false AUTO-FIX/DECOMPOSE loops.
+                let is_hard_bash_error = result.get("error").map(|e| {
+                    let msg = e.as_str().unwrap_or("");
+                    !((name == "bash" || name == "run") && msg == "Exit code 1")
+                }).unwrap_or(false);
                 if (name == "bash" || name == "run" || name == "create_and_run")
-                    && result.get("error").is_some()
+                    && is_hard_bash_error
                 {
                     let counter = state.improvement_attempts
                         .entry("__bash".into())
@@ -1172,33 +1215,40 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         }));
                     } else {
                         let cfg_snap = session.shared.read().config.clone();
-                        let strategy = itsy::runtime::features::decompose::decompose_task(
-                            &user_msg,
-                            result
-                                .get("result")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(""),
-                            args.get("command")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(""),
-                            &cfg_snap,
-                        )
-                        .await
-                        .map(|s| (s.strategy, s.reason, s.instruction))
-                        .unwrap_or_else(|| {
-                            let g = pick_decompose_strategy(
-                                "",
-                                &[result
+                        let llm_strategy = if cfg_snap.features.error_diagnosis
+                            || cfg_snap.second_opinion.model.is_some()
+                        {
+                            itsy::runtime::features::decompose::decompose_task(
+                                &user_msg,
+                                result
                                     .get("result")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(300)
-                                    .collect::<String>()],
-                                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-                            );
-                            (g.kind, g.reason, g.instruction)
-                        });
+                                    .unwrap_or(""),
+                                args.get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                                &cfg_snap,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        let strategy = llm_strategy
+                            .map(|s| (s.strategy, s.reason, s.instruction))
+                            .unwrap_or_else(|| {
+                                let g = pick_decompose_strategy(
+                                    "",
+                                    &[result
+                                        .get("result")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(300)
+                                        .collect::<String>()],
+                                    args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                                );
+                                (g.kind, g.reason, g.instruction)
+                            });
                         emit_line(
                             session,
                             &format!("  \x1b[33m◇ DECOMPOSE bash: {}\x1b[0m", strategy.1),
@@ -1265,35 +1315,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             }
 
-            // Exploration-without-implementation nudge: small models sometimes
-            // spend 10+ consecutive bash experiments probing edge cases without
-            // ever writing code. Inject one calm general nudge at 10 calls if
-            // no file-editing tool has succeeded yet.
-            if state.edited_files.is_empty()
-                && state.tool_calls_this_turn >= 10
-                && !state.per_turn_repeats.contains_key("__no_edit_nudge")
-            {
-                state.per_turn_repeats.insert("__no_edit_nudge".into(), 1);
-                emit_line(
-                    session,
-                    &format!(
-                        "  \x1b[33m⚠ {} tool calls with no file edits yet — nudging to start implementing\x1b[0m",
-                        state.tool_calls_this_turn
-                    ),
-                );
-                session.mutable.lock().history.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "[SYSTEM] You have run {} tool calls without creating or editing any files yet. \
-                         If this task requires writing or modifying files, stop running exploratory \
-                         experiments and start implementing your solution now with write_file or \
-                         read_and_patch, then verify it. If it only needed shell commands and you are \
-                         already done, stop calling tools and give your concise final summary.",
-                        state.tool_calls_this_turn
-                    ),
-                }));
-            }
-
             // Loop back to chat_completion — model may want to call more tools.
             continue;
         }
@@ -1319,6 +1340,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             let n = *state.per_turn_repeats.entry("__empty_response".into()).and_modify(|n| *n += 1).or_insert(1);
             if n <= MAX_EMPTY_RETRIES {
                 state.force_disable_thinking = true;
+                state.recovery_temp = Some(0.55);
                 state.empty_retry_injected = true;
                 emit_line(session, &format!("  \x1b[33m⚠ Model returned empty response — retrying ({n}/{MAX_EMPTY_RETRIES}) with thinking disabled\x1b[0m"));
                 session.mutable.lock().history.push(json!({
@@ -2115,6 +2137,7 @@ fn persist_session_after_turn(session: &Arc<AgentSession>, auto_title: bool) {
                 current_task_type: None,
                 system_prompt: "You name coding conversations. Reply with a concise 3 to 6 word title only. No quotes, no markdown, no prefixes, no trailing period.".into(),
                 force_disable_thinking: true,
+                temperature_override: None,
             };
             let Some(data) = chat_completion(&chat_ctx).await else {
                 return;

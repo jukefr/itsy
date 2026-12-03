@@ -27,6 +27,9 @@ pub struct ChatContext<'a> {
     pub current_task_type: Option<&'a str>,
     pub system_prompt: String,
     pub force_disable_thinking: bool,
+    /// Optional one-shot temperature override (e.g. elevated temperature on
+    /// stuck-loop recovery to break greedy repetition attractors).
+    pub temperature_override: Option<f64>,
 }
 
 /// Emit diagnostic/error text to stderr only when the fullscreen Ratatui TUI
@@ -95,7 +98,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let messages = consolidate_system_messages(messages);
 
     // Adaptive temperature: bumps with repair history if enabled.
-    let temperature = if ctx.temp_adapt {
+    let temperature = if let Some(t) = ctx.temperature_override {
+        t
+    } else if ctx.temp_adapt {
         let task = ctx.current_task_type.unwrap_or("coding");
         crate::model::adaptive_temp::adaptive_temperature(task, 0)
     } else {
@@ -121,6 +126,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     // models like Qwen3; without it, the model overflows its budget
     // mid-thinking and returns empty content.
     let explicit_cap = crate::settings::get().max_output_tokens;
+    let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
     let max_tokens = if explicit_cap > 0 {
         explicit_cap
     } else {
@@ -166,11 +172,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     // to cancel local GPU inference immediately) instead of burning all
     // `max_tokens` waiting for `finish_reason=length`. Non-SSE JSON responses
     // are still parsed transparently.
-    let use_sse_guard = tokens > 0
-        && !ctx.force_disable_thinking
-        && crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
+    let use_sse_guard = tokens > 0 && !ctx.force_disable_thinking && is_reasoning;
     let reasoning_char_cap = if use_sse_guard {
-        (tokens as usize).saturating_mul(4).max(4096)
+        compute_reasoning_char_cap(tokens, max_tokens)
     } else {
         0
     };
@@ -224,6 +228,15 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             let text = res.text().await.unwrap_or_default();
             let is_transient = status == 429 || (500..600).contains(&status);
             if is_transient && attempt <= MAX_TRANSIENT_RETRIES {
+                // If a local server aborts generation due to token repetition
+                // (e.g. Ollama's "prediction aborted, token repeat limit reached"),
+                // raise temperature on retry so sampling escapes the same loop.
+                if text.to_ascii_lowercase().contains("repeat") {
+                    if let Some(temp) = body.get("temperature").and_then(|v| v.as_f64()) {
+                        let bumped = (temp + 0.3).min(0.9);
+                        body["temperature"] = json!(bumped);
+                    }
+                }
                 let backoff_ms = retry_after_ms.unwrap_or(if attempt == 1 { 500 } else { 1500 });
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 continue;
@@ -258,6 +271,15 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                         "  \x1b[33m⚠ thinking exceeded budget (~{} tokens with no output) — \
                          retrying with thinking disabled\x1b[0m",
                         reasoning_chars / 4
+                    ));
+                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
+                    continue;
+                }
+                Some(SseCompletion::StalledStream { elapsed_secs }) if !length_retried => {
+                    length_retried = true;
+                    emit_client_stderr(&format!(
+                        "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
+                         retrying with thinking disabled\x1b[0m"
                     ));
                     prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
                     continue;
@@ -344,6 +366,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             }
         }
 
+        if length_retried {
+            value["_itsy_thinking_aborted"] = json!(true);
+        }
         return Some(value);
     }
 }
@@ -388,7 +413,9 @@ pub async fn chat_completion_streaming(
     messages.extend(processed);
     let messages = consolidate_system_messages(messages);
 
-    let temperature = if ctx.temp_adapt {
+    let temperature = if let Some(t) = ctx.temperature_override {
+        t
+    } else if ctx.temp_adapt {
         let task = ctx.current_task_type.unwrap_or("coding");
         crate::model::adaptive_temp::adaptive_temperature(task, 0)
     } else {
@@ -397,6 +424,7 @@ pub async fn chat_completion_streaming(
     let task = ctx.current_task_type.unwrap_or("coding");
     let tokens = crate::model::thinking_budget::thinking_budget(task, 0);
     let explicit_cap = crate::settings::get().max_output_tokens;
+    let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
     let max_tokens = if explicit_cap > 0 {
         explicit_cap
     } else {
@@ -422,11 +450,8 @@ pub async fn chat_completion_streaming(
         &mut body, ctx.base_url, tokens, ctx.force_disable_thinking,
     );
 
-    let reasoning_char_cap = if tokens > 0
-        && !ctx.force_disable_thinking
-        && crate::model::thinking_budget::is_reasoning_model(ctx.model_name)
-    {
-        (tokens as usize).saturating_mul(4).max(4096)
+    let reasoning_char_cap = if tokens > 0 && !ctx.force_disable_thinking && is_reasoning {
+        compute_reasoning_char_cap(tokens, max_tokens)
     } else {
         0
     };
@@ -482,6 +507,15 @@ pub async fn chat_completion_streaming(
                 prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false);
                 continue;
             }
+            Some(SseCompletion::StalledStream { elapsed_secs }) if !thinking_retried => {
+                thinking_retried = true;
+                emit_client_stderr(&format!(
+                    "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
+                     retrying with thinking disabled\x1b[0m"
+                ));
+                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false);
+                continue;
+            }
             _ => return None,
         }
     };
@@ -498,6 +532,9 @@ pub async fn chat_completion_streaming(
     }
 
     crate::model::chat_log::record(&body, &value, if thinking_retried { 2 } else { 1 });
+    if thinking_retried {
+        value["_itsy_thinking_aborted"] = json!(true);
+    }
     Some(value)
 }
 
@@ -550,19 +587,35 @@ fn prepare_thinking_disabled_retry(
 enum SseCompletion {
     Complete(Value),
     ThinkingBudgetExceeded { reasoning_chars: usize },
+    StalledStream { elapsed_secs: u64 },
 }
 
-/// Detect true degeneration loops inside reasoning text: a contiguous 40..120-char
+/// Compute the destructive client-side SSE reasoning abort ceiling (in bytes).
+///
+/// Unlike server-side soft budgets (which cleanly close `</think>` and preserve
+/// the reasoning for the tool call), a client-side SSE abort discards the
+/// partial reasoning and retries with thinking disabled. We allow ~1.5× the
+/// soft `tokens` budget (floor 6,400 bytes ≈ 1,600 tokens, clamped below
+/// `max_tokens * 3`) so genuine 1000–1500 token planning turns finish cleanly
+/// without burning 40+ seconds on true runaways, while [`reasoning_is_looping`]
+/// catches contiguous degeneration spirals as early as 2,000 bytes (~500 tokens).
+fn compute_reasoning_char_cap(tokens: u32, max_tokens: u32) -> usize {
+    let generous = (tokens as usize).saturating_mul(6).max(6_400);
+    let max_safe = (max_tokens as usize).saturating_mul(3).max(6_400);
+    generous.min(max_safe)
+}
+
+/// Detect true degeneration loops inside reasoning text: a contiguous 32..160-byte
 /// block repeated 3 times back-to-back at the tail of reasoning (avoiding false
 /// positives when the model cites the same filename/URL/snippet across different
 /// paragraphs while comparing diffs).
 fn reasoning_is_looping(reasoning: &str) -> bool {
-    if reasoning.len() < 3200 {
+    if reasoning.len() < 2000 {
         return false;
     }
     let bytes = reasoning.as_bytes();
     let n = bytes.len();
-    for win in 40..=120usize {
+    for win in 32..=160usize {
         if n < win * 3 {
             break;
         }
@@ -599,7 +652,34 @@ async fn read_sse_completion(
     let mut finish_reason: Option<String> = None;
     let mut model_name: Option<String> = None;
 
-    while let Some(Ok(bytes)) = stream.next().await {
+    // Per-chunk idle guard when `reasoning_char_cap > 0` (attempt 1 only;
+    // attempt 2 passes `cap = 0` so genuinely slow CPU servers still complete
+    // under the full request timeout). Catches servers like Ollama silently
+    // buffering a degenerate/unclosed `<tool_call>` block for 60+ seconds with
+    // zero SSE deltas until `finish_reason=length`.
+    const FIRST_CHUNK_STALL_SECS: u64 = 40;
+    const MID_STREAM_STALL_SECS: u64 = 25;
+
+    loop {
+        let next_item = if reasoning_char_cap > 0 {
+            let idle_secs = if saw_sse_data {
+                MID_STREAM_STALL_SECS
+            } else {
+                FIRST_CHUNK_STALL_SECS
+            };
+            match tokio::time::timeout(Duration::from_secs(idle_secs), stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    drop(stream);
+                    return Some(SseCompletion::StalledStream { elapsed_secs: idle_secs });
+                }
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(Ok(bytes)) = next_item else {
+            break;
+        };
         let chunk_str = String::from_utf8_lossy(&bytes);
         if !saw_sse_data && raw_fallback.len() < 65_536 {
             raw_fallback.push_str(&chunk_str);
@@ -1547,9 +1627,9 @@ mod tests {
     #[test]
     fn test_run_validation_json_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("bad.json"), b"{invalid json}").unwrap();
-        std::env::set_current_dir(dir.path()).ok();
-        let result = run_validation("bad.json");
+        let path = dir.path().join("bad.json");
+        std::fs::write(&path, b"{invalid json}").unwrap();
+        let result = run_validation(path.to_str().unwrap());
         assert!(result.is_some());
         assert!(!result.unwrap().passed);
     }
@@ -1557,9 +1637,9 @@ mod tests {
     #[test]
     fn test_run_validation_json_valid() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("good.json"), b"{\"key\": \"value\"}").unwrap();
-        std::env::set_current_dir(dir.path()).ok();
-        let result = run_validation("good.json");
+        let path = dir.path().join("good.json");
+        std::fs::write(&path, b"{\"key\": \"value\"}").unwrap();
+        let result = run_validation(path.to_str().unwrap());
         assert!(result.is_some());
         assert!(result.unwrap().passed);
     }
@@ -1594,6 +1674,7 @@ mod tests {
             current_task_type: Some("coding"),
             system_prompt: "You are a test agent.".into(),
             force_disable_thinking: false,
+            temperature_override: None,
         }
     }
 
@@ -2261,6 +2342,70 @@ mod tests {
         let retry_last = retry_body["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(retry_last["role"], "user");
         assert!(retry_last["content"].as_str().unwrap().contains("Do NOT repeat your previous tool call"));
+    }
+
+    #[test]
+    fn compute_reasoning_char_cap_gives_generous_headroom_below_max_tokens() {
+        // Soft budgets (auto 512 or configured 1024) allow genuine 1000–1500
+        // token reasoning turns while still cutting off true runaways promptly.
+        assert_eq!(compute_reasoning_char_cap(512, 4608), 6_400);
+        assert_eq!(compute_reasoning_char_cap(1024, 5120), 6_400);
+        // Larger soft budgets scale cleanly while staying below max_tokens*3.
+        assert_eq!(compute_reasoning_char_cap(2048, 6144), 12_288);
+        assert_eq!(compute_reasoning_char_cap(8000, 12_096), 36_288);
+    }
+
+    #[test]
+    fn reasoning_is_looping_catches_contiguous_repeats_without_false_positives() {
+        let varied: String = (0..120)
+            .map(|i| format!("Step {i}: inspect record layout at byte offset {}.\n", i * 17))
+            .collect();
+        assert!(varied.len() > 5000);
+        assert!(!reasoning_is_looping(&varied), "varied long reasoning must not trip loop detector");
+
+        let mut looping = varied[..2000].to_string();
+        let phrase = "Wait, let me re-check the exact byte offset of the record. ";
+        looping.push_str(phrase);
+        looping.push_str(phrase);
+        looping.push_str(phrase);
+        assert!(reasoning_is_looping(&looping), "3x contiguous repeat must trip loop detector");
+    }
+
+    #[tokio::test]
+    async fn chat_completion_allows_genuine_1500_token_reasoning_without_abort() {
+        let server = MockServer::start().await;
+        // Emit ~5,800 bytes (~1,450 tokens) of varied non-looping reasoning
+        // followed by a concrete answer — must NOT abort under the 6,400-byte ceiling.
+        let mut sse = String::new();
+        for i in 0..90 {
+            let chunk = format!("Analyzing field {i} at offset {} bytes and verifying alignment. ", i * 13);
+            sse.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning\":{}}}}}]}}\n",
+                serde_json::to_string(&chunk).unwrap()
+            ));
+        }
+        sse.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"ready\"},\"finish_reason\":\"stop\"}]}\n");
+        sse.push_str("data: [DONE]\n");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"port program"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        let resp = chat_completion(&ctx).await.expect("must complete on first try");
+        assert_eq!(resp["choices"][0]["message"]["content"], "ready");
+        assert!(resp.get("_itsy_thinking_aborted").is_none());
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "legitimate 1500-token reasoning must not trigger destructive retry");
     }
 }
 

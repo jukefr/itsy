@@ -199,7 +199,7 @@ impl Settings {
             bootstrap_max_chars: 4000,
             temp_adapt: true,
             clarifier: true,
-            error_diagnosis: true,
+            error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,
 

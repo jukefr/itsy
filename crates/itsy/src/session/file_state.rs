@@ -222,7 +222,12 @@ impl FileStateTracker {
         }
         let hash = hash_content(content);
         let mut g = self.known.lock();
-        let read_count = g.get(path).map(|e| e.read_count).unwrap_or(0);
+        // When diff mode is disabled, reset `read_count` to 0 after any write
+        // so the model's next `read_file` shows the updated content rather
+        // than reporting "unchanged since last read". A second consecutive
+        // `read_file` still reports `Unchanged`.
+        let read_count =
+            if self.disabled { 0 } else { g.get(path).map(|e| e.read_count).unwrap_or(0) };
         g.insert(
             path.to_path_buf(),
             Entry { content: content.to_string(), hash, read_count, recorded_at: Instant::now() },
@@ -244,7 +249,12 @@ impl FileStateTracker {
         }
         let hash = hash_content(content);
         let mut g = self.known.lock();
-        let read_count = g.get(path).map(|e| e.read_count).unwrap_or(0);
+        // When diff mode is disabled, reset `read_count` to 0 after any write
+        // so the model's next `read_file` shows the updated content rather
+        // than reporting "unchanged since last read". A second consecutive
+        // `read_file` still reports `Unchanged`.
+        let read_count =
+            if self.disabled { 0 } else { g.get(path).map(|e| e.read_count).unwrap_or(0) };
         g.insert(
             path.to_path_buf(),
             Entry { content: content.to_string(), hash, read_count, recorded_at: Instant::now() },
@@ -753,6 +763,33 @@ mod tests {
         );
         // Immediate back-to-back second read_file IS Unchanged.
         assert!(matches!(t.record(&p, "print('hi')\n"), RecordResult::Unchanged));
+    }
+
+    #[test]
+    fn record_returns_full_after_edit_when_diff_disabled() {
+        let t = FileStateTracker {
+            known: Mutex::new(HashMap::new()),
+            originals: Mutex::new(HashMap::new()),
+            disabled: true,
+            context_lines: 3,
+            max_ratio: 0.5,
+            ttl: Duration::from_secs(60),
+        };
+        let p = PathBuf::from("/x/pyproject.toml");
+        // Model reads file, edits it, then reads again to inspect the edited result.
+        assert!(matches!(t.record(&p, "version = \"0.1.0\"\n"), RecordResult::Full));
+        t.record_write(&p, "version = \"0.2.0\"\n");
+        assert!(
+            matches!(t.record(&p, "version = \"0.2.0\"\n"), RecordResult::Full),
+            "read_file after an edit must return the updated file content, not Unchanged"
+        );
+        // Immediate repeat read with no edits in between is still Unchanged.
+        assert!(matches!(t.record(&p, "version = \"0.2.0\"\n"), RecordResult::Unchanged));
+
+        // Same invariant for `record_write_with_original`.
+        t.record_write_with_original(&p, Some("version = \"0.1.0\"\n"), "version = \"0.3.0\"\n");
+        assert!(matches!(t.record(&p, "version = \"0.3.0\"\n"), RecordResult::Full));
+        assert!(matches!(t.record(&p, "version = \"0.3.0\"\n"), RecordResult::Unchanged));
     }
 
     #[test]

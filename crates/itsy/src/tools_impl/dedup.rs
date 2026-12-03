@@ -99,6 +99,53 @@ pub fn bash_is_read_only(args: &Value) -> bool {
     true
 }
 
+/// Returns true when a mutating bash command genuinely creates or updates files
+/// or dependencies in the workspace (e.g. `cat > file`, `sed -i`, `mv`, `cp`,
+/// `tee`, `pip install`), as opposed to pure revert/process-control/test commands
+/// (`git reset`, `git checkout`, `git apply`, `kill`, `pkill`, `nohup`, `rm`).
+/// Only workspace-writing commands should clear other bash commands' repeat counts.
+pub fn bash_writes_workspace_file(args: &Value) -> bool {
+    let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let cleaned = cmd
+        .replace("2>&1", " ")
+        .replace("1>&2", " ")
+        .replace(">&2", " ")
+        .replace("2>/dev/null", " ")
+        .replace("2> /dev/null", " ");
+    for segment in cleaned.split(['|', ';', '&']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let head = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('(')
+            .trim_start_matches('$');
+        if matches!(head, "mv" | "cp" | "tee" | "mkdir" | "touch" | "chmod" | "install") {
+            return true;
+        }
+        if (head == "sed" || head == "awk") && trimmed.contains("-i") {
+            return true;
+        }
+        if matches!(head, "cat" | "printf" | "echo") && trimmed.contains('>') {
+            let target = trimmed.rsplit('>').next().unwrap_or("").trim();
+            if !target.starts_with("/tmp/") {
+                return true;
+            }
+        }
+        if matches!(head, "pip" | "pip3" | "npm" | "yarn" | "pnpm" | "apt" | "apt-get")
+            && trimmed.contains("install")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn sorted_keys_json(v: &Value) -> String {
     match v {
         Value::Object(map) => {
@@ -225,5 +272,17 @@ mod tests {
         assert!(bash_is_read_only(&b("git log --all --oneline 2>&1 | head -20")));
         assert!(!bash_is_read_only(&b("git log 2> err.log")));
         assert!(!bash_is_read_only(&b("printf 'x' > /app/out.txt")));
+    }
+
+    #[test]
+    fn bash_writes_workspace_file_distinguishes_writes_from_reverts() {
+        assert!(bash_writes_workspace_file(&b("cat > /app/setup.py <<'EOF'\npass\nEOF")));
+        assert!(bash_writes_workspace_file(&b("mkdir -p /app/src && mv a b")));
+        assert!(bash_writes_workspace_file(&b("sed -i 's/a/b/' foo.py")));
+        assert!(bash_writes_workspace_file(&b("pip install -q build")));
+        assert!(!bash_writes_workspace_file(&b("git reset --hard 2>&1")));
+        assert!(!bash_writes_workspace_file(&b("git checkout -- _includes/about.md")));
+        assert!(!bash_writes_workspace_file(&b("git apply --3way /tmp/p.patch")));
+        assert!(!bash_writes_workspace_file(&b("nohup python3 srv.py > /tmp/srv.log 2>&1 &")));
     }
 }

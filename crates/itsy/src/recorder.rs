@@ -596,8 +596,12 @@ pub fn format_report_summary(report: &SessionReport) -> String {
 mod tests {
     use super::*;
 
+    /// Serialise tests that share the process-global `RECORDER` singleton.
+    static RECORDER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn record_round_trip_redacts_secrets_and_formats_summary() {
+        let _guard = RECORDER_TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("report.json");
         let mut cfg = crate::config::load_config(&crate::config::Flags::default());
@@ -626,6 +630,7 @@ mod tests {
 
     #[test]
     fn no_content_mode_omits_frame_snapshots_and_plain_chars() {
+        let _guard = RECORDER_TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("meta.json");
         let cfg = crate::config::load_config(&crate::config::Flags::default());

@@ -479,10 +479,9 @@ pub fn run() -> Result<ConfigFile> {
     // Auto-suggest on for tiny quants (where recovery is most valuable)
     // since they fail more often; off by default otherwise to keep
     // latency tight on bigger models.
-    let llm_recover_default = safeguards_default;
     let error_diagnosis = ask_bool(
-        "Diagnose bash failures with an LLM hint?",
-        llm_recover_default,
+        "Diagnose bash failures with an extra LLM call? (off by default for local KV cache speed)",
+        false,
     );
     let clarifier = ask_bool(
         "Ask the model to clarify when the user message is vague?",
