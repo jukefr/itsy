@@ -22,35 +22,19 @@ pub fn render_markdown_lines(text: &str, theme: &Theme, indent: &str) -> Vec<Lin
             if !in_code {
                 in_code = true;
                 code_lang = rest.trim().to_string();
-                let label = if code_lang.is_empty() {
-                    "code".to_string()
-                } else {
-                    code_lang.clone()
-                };
-                out.push(Line::from(vec![
-                    Span::raw(indent.to_string()),
-                    Span::styled("╭─ ", Style::default().fg(theme.md_code_block_border)),
-                    Span::styled(
-                        format!("{label} "),
-                        Style::default()
-                            .fg(theme.md_code)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "──────────────────────────────",
-                        Style::default().fg(theme.md_code_block_border),
-                    ),
-                ]));
+                if !code_lang.is_empty() {
+                    out.push(Line::from(vec![
+                        Span::raw(indent.to_string()),
+                        Span::styled("│ ", Style::default().fg(theme.md_code_block_border)),
+                        Span::styled(
+                            code_lang.clone(),
+                            Style::default().fg(theme.dim),
+                        ),
+                    ]));
+                }
             } else {
                 in_code = false;
                 code_lang.clear();
-                out.push(Line::from(vec![
-                    Span::raw(indent.to_string()),
-                    Span::styled(
-                        "╰────────────────────────────────────────",
-                        Style::default().fg(theme.md_code_block_border),
-                    ),
-                ]));
             }
             continue;
         }
@@ -59,12 +43,7 @@ pub fn render_markdown_lines(text: &str, theme: &Theme, indent: &str) -> Vec<Lin
             out.push(Line::from(vec![
                 Span::raw(indent.to_string()),
                 Span::styled("│ ", Style::default().fg(theme.md_code_block_border)),
-                Span::styled(
-                    raw.to_string(),
-                    Style::default()
-                        .fg(theme.md_code_block)
-                        .bg(theme.surface_bg),
-                ),
+                Span::styled(raw.to_string(), Style::default().fg(theme.md_code_block)),
             ]));
             continue;
         }
@@ -147,10 +126,8 @@ pub fn render_markdown_lines(text: &str, theme: &Theme, indent: &str) -> Vec<Lin
     if in_code {
         out.push(Line::from(vec![
             Span::raw(indent.to_string()),
-            Span::styled(
-                "╰─ (streaming…)",
-                Style::default().fg(theme.md_code_block_border),
-            ),
+            Span::styled("│ ", Style::default().fg(theme.md_code_block_border)),
+            Span::styled("(streaming…)", Style::default().fg(theme.dim)),
         ]));
     }
 
@@ -188,10 +165,8 @@ fn parse_inline_spans(line: &str, base: Style, theme: &Theme) -> Vec<Span<'stati
             if let Some(end) = after.find('`') {
                 let code = &after[..end];
                 spans.push(Span::styled(
-                    format!(" {code} "),
-                    Style::default()
-                        .fg(theme.md_code)
-                        .bg(theme.surface_bg),
+                    code.to_string(),
+                    Style::default().fg(theme.md_code),
                 ));
                 rest = &after[end + 1..];
                 continue;

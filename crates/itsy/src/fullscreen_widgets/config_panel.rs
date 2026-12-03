@@ -465,17 +465,14 @@ pub fn render_config_panel(
     area: Rect,
     theme: &Theme,
 ) -> (Paragraph<'static>, Rect) {
+    let w = area.width.saturating_sub(4).clamp(48, 76);
+    let inner_w = w.saturating_sub(2) as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(24);
 
     let section = |title: &str| -> Line<'static> {
         Line::from(vec![
             Span::raw("  "),
-            Span::styled(
-                title.to_string(),
-                Style::default()
-                    .fg(theme.muted)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(title.to_string(), Style::default().fg(theme.dim)),
         ])
     };
 
@@ -484,15 +481,15 @@ pub fn render_config_panel(
         lines.push(Line::from(vec![
             Span::raw("  "),
             Span::styled(
-                "Pick your local server or cloud provider, then press s to save & start.",
+                "Pick your local server or cloud provider, then press s to save.",
                 Style::default().fg(theme.text),
             ),
         ]));
         lines.push(Line::from(""));
     }
-    lines.push(section("PROVIDER & MODEL"));
-    push_row(&mut lines, panel, 0, "Provider preset", format_provider(&panel.values.provider), theme);
-    push_row(&mut lines, panel, 1, "Endpoint URL", crate::config::redact_url_credentials(&panel.values.base_url), theme);
+    lines.push(section("Provider"));
+    push_row(&mut lines, panel, 0, "Provider", format_provider(&panel.values.provider), theme, inner_w);
+    push_row(&mut lines, panel, 1, "Endpoint", crate::config::redact_url_credentials(&panel.values.base_url), theme, inner_w);
     let model_val = if panel.available_models.len() > 1 {
         format!("{}  ({} found)", panel.values.model, panel.available_models.len())
     } else if panel.values.model.is_empty() {
@@ -500,34 +497,35 @@ pub fn render_config_panel(
     } else {
         panel.values.model.clone()
     };
-    push_row(&mut lines, panel, 2, "Model", model_val, theme);
+    push_row(&mut lines, panel, 2, "Model", model_val, theme, inner_w);
     push_row(
         &mut lines,
         panel,
         3,
         "Context window",
-        format!("{} tokens ({}k)", panel.values.context_window, panel.values.context_window / 1024),
+        format!("{} ({}k)", panel.values.context_window, panel.values.context_window / 1024),
         theme,
+        inner_w,
     );
-    push_row(&mut lines, panel, 4, "API key", mask_key(&panel.values.api_key), theme);
+    push_row(&mut lines, panel, 4, "API key", mask_key(&panel.values.api_key), theme, inner_w);
 
     lines.push(Line::from(""));
-    lines.push(section("APPEARANCE"));
-    push_row(&mut lines, panel, 5, "Theme", panel.values.theme.clone(), theme);
+    lines.push(section("Appearance"));
+    push_row(&mut lines, panel, 5, "Theme", panel.values.theme.clone(), theme, inner_w);
 
     lines.push(Line::from(""));
-    lines.push(section("AGENT & UPDATES"));
-    push_row(&mut lines, panel, 6, "Auto-approve tools", bool_chip(panel.values.auto_approve), theme);
+    lines.push(section("Behavior"));
+    push_row(&mut lines, panel, 6, "Auto-approve tools", bool_chip(panel.values.auto_approve), theme, inner_w);
     let think_label = if panel.values.thinking_budget == 0 {
-        "auto (per-task)".to_string()
+        "auto".to_string()
     } else {
         format!("{} tokens", panel.values.thinking_budget)
     };
-    push_row(&mut lines, panel, 7, "Thinking budget", think_label, theme);
-    push_row(&mut lines, panel, 8, "Web search & fetch", bool_chip(panel.values.web_browse), theme);
-    push_row(&mut lines, panel, 9, "Persistent shell", bool_chip(panel.values.shell_persist), theme);
-    push_row(&mut lines, panel, 10, "Allow outside paths", bool_chip(panel.values.allow_outside_paths), theme);
-    push_row(&mut lines, panel, 11, "Check for updates", bool_chip(panel.values.check_updates), theme);
+    push_row(&mut lines, panel, 7, "Thinking budget", think_label, theme, inner_w);
+    push_row(&mut lines, panel, 8, "Web search & fetch", bool_chip(panel.values.web_browse), theme, inner_w);
+    push_row(&mut lines, panel, 9, "Persistent shell", bool_chip(panel.values.shell_persist), theme, inner_w);
+    push_row(&mut lines, panel, 10, "Allow outside paths", bool_chip(panel.values.allow_outside_paths), theme, inner_w);
+    push_row(&mut lines, panel, 11, "Check for updates", bool_chip(panel.values.check_updates), theme, inner_w);
 
     lines.push(Line::from(""));
     if let Some(note) = &panel.notice {
@@ -537,36 +535,35 @@ pub fn render_config_panel(
         ]));
     }
     let footer_text = if panel.editing {
-        "  Enter commit   Esc cancel edit"
+        "  Enter commit   Esc cancel"
     } else {
         "  ↑↓ move   ←→/Enter edit   s save   r reset   Esc close"
     };
     lines.push(Line::from(Span::styled(
         footer_text.to_string(),
-        Style::default().fg(theme.muted),
+        Style::default().fg(theme.dim),
     )));
 
     let title = if panel.first_run {
-        " ◆ Welcome to itsy · Quick Setup "
+        " itsy · quick setup "
     } else if panel.dirty {
-        " ◆ Settings · unsaved "
+        " settings · unsaved "
     } else {
-        " ◆ Settings "
+        " settings "
     };
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_accent))
+        .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.surface_bg))
         .title(Span::styled(
             title,
             Style::default()
-                .fg(theme.accent)
+                .fg(theme.text)
                 .add_modifier(Modifier::BOLD),
         ));
 
-    let w = area.width.saturating_sub(4).clamp(48, 76);
     let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2)).max(12);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -586,6 +583,7 @@ fn push_row(
     label: &str,
     value: String,
     theme: &Theme,
+    inner_w: usize,
 ) {
     let selected = panel.selected == idx;
     let is_editing = selected && panel.editing;
@@ -627,10 +625,15 @@ fn push_row(
         Style::default().fg(theme.text).bg(row_bg)
     };
 
+    let label_col = format!("{label:<20}");
+    let used = 3 + label_col.chars().count() + shown_value.chars().count();
+    let pad = " ".repeat(inner_w.saturating_sub(used));
+
     lines.push(Line::from(vec![
         Span::styled(marker.to_string(), marker_style),
-        Span::styled(format!("{label:<22}"), label_style),
+        Span::styled(label_col, label_style),
         Span::styled(shown_value, val_style),
+        Span::styled(pad, Style::default().bg(row_bg)),
     ]));
 }
 

@@ -36,7 +36,7 @@ rtk = true
 [tui]
 show_token_usage = true
 auto_approve = false
-theme = "tokyo-night"
+theme = "adaptive"
 classic = false
 
 [git]
@@ -50,12 +50,12 @@ check = true
 
 Switch themes live in `Ctrl+,` (`/config`) or set `tui.theme` in `config.toml`:
 
-- `tokyo-night` (default)
+- `adaptive` (default — inherits your terminal's native background and ANSI palette)
+- `tokyo-night`
 - `catppuccin-mocha`
 - `dracula`
 - `gruvbox-dark`
 - `rose-pine`
-- `adaptive` (inherits your terminal's ANSI palette)
 - `light`
 - `minimal`
 

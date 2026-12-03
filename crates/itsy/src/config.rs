@@ -42,7 +42,7 @@ fn default_detected_window() -> u32 { 128_000 }
 fn default_working_memory_tokens() -> u32 { 500 }
 fn default_summary_threshold() -> u32 { 200 }
 fn default_bash_timeout() -> u32 { 30 }
-fn default_theme() -> String { "dark".into() }
+fn default_theme() -> String { "adaptive".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -825,7 +825,7 @@ pub fn load_config(flags: &Flags) -> Config {
         tui: TuiConfig {
             show_token_usage: true,
             auto_approve: false,
-            theme: "dark".into(),
+            theme: "adaptive".into(),
             classic: false,
         },
         git: GitConfig { auto_commit: false },

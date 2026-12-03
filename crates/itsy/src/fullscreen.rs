@@ -271,7 +271,7 @@ pub struct FullscreenState {
 
 impl Default for FullscreenState {
     fn default() -> Self {
-        let theme_raw = env::var("ITSY_THEME").unwrap_or_else(|_| "tokyo-night".into());
+        let theme_raw = env::var("ITSY_THEME").unwrap_or_else(|_| "adaptive".into());
         let theme_name = Palette::canonical_name(&theme_raw).to_string();
         let omp_theme = Palette::from_name(&theme_name);
         let symbol_name = env::var("ITSY_SYMBOLS").unwrap_or_else(|_| "unicode".into());
@@ -793,208 +793,74 @@ fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
     total
 }
 
-fn render_header_bar(st: &FullscreenState, width: u16) -> Line<'static> {
-    let p = &st.omp_theme;
-    let bar_bg = p.status_line_bg;
-
-    let mut left: Vec<Span<'static>> = vec![
-        Span::styled(
-            " ◆ itsy ",
-            Style::default()
-                .fg(p.accent_fg)
-                .bg(p.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" v{} ", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(p.dim).bg(bar_bg),
-        ),
-    ];
-
-    if !st.provider.is_empty() {
-        left.push(Span::styled("│ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
-        left.push(Span::styled(
-            format!("{} · ", st.provider),
-            Style::default().fg(p.muted).bg(bar_bg),
-        ));
-        left.push(Span::styled(
-            st.model.clone(),
-            Style::default()
-                .fg(p.sl_model)
-                .bg(bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        left.push(Span::styled("│ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
-        left.push(Span::styled(
-            st.model.clone(),
-            Style::default()
-                .fg(p.sl_model)
-                .bg(bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let dir = short_cwd_label(&st.cwd);
-    left.push(Span::styled("  │  ", Style::default().fg(p.sl_sep).bg(bar_bg)));
-    left.push(Span::styled(dir, Style::default().fg(p.sl_path).bg(bar_bg)));
-
-    if let Some(branch) = &st.git_branch {
-        left.push(Span::styled(
-            format!("  ⎇ {branch}"),
-            Style::default().fg(p.sl_git_clean).bg(bar_bg),
-        ));
-    }
-
-    if st.sessions.len() > 1 {
-        left.push(Span::styled("  │ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
-        for (i, tab) in st.sessions.iter().enumerate() {
-            let style = if i == st.active_session {
-                Style::default()
-                    .fg(p.accent)
-                    .bg(bar_bg)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(p.muted).bg(bar_bg)
-            };
-            left.push(Span::styled(format!(" {} ", tab.title), style));
-        }
-    }
-
-    let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(upd) = &st.available_update {
-        right.push(Span::styled(
-            format!(" ↑ v{} (Ctrl+U) ", upd.latest_version),
-            Style::default()
-                .fg(p.accent_fg)
-                .bg(p.warning)
-                .add_modifier(Modifier::BOLD),
-        ));
-        right.push(Span::styled(" ", Style::default().bg(bar_bg)));
-    }
-
-    // Compact live context-window mini-bar.
-    if st.context_window > 0 {
-        let used = st.token_prompt.saturating_add(st.token_completion);
-        let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
-        let bar_color = if pct >= 85.0 {
-            p.error
-        } else if pct >= 65.0 {
-            p.warning
-        } else {
-            p.success
-        };
-        let bar_cells = 6usize;
-        let filled = ((pct / 100.0) * bar_cells as f64).round() as usize;
-        let filled = filled.min(bar_cells);
-        let empty = bar_cells - filled;
-        right.push(Span::styled(
-            "█".repeat(filled),
-            Style::default().fg(bar_color).bg(bar_bg),
-        ));
-        right.push(Span::styled(
-            "░".repeat(empty),
-            Style::default().fg(p.dim).bg(bar_bg),
-        ));
-        right.push(Span::styled(
-            format!(" {}/{} ", format_k(used), format_k(st.context_window)),
-            Style::default().fg(p.muted).bg(bar_bg),
-        ));
-    }
-
-    right.push(Span::styled(
-        "Ctrl+, config ",
-        Style::default().fg(p.dim).bg(bar_bg),
-    ));
-
-    let left_w: usize = left.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let right_w: usize = right.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let total_w = width as usize;
-
-    let mut spans = left;
-    if total_w > left_w + right_w {
-        spans.push(Span::styled(
-            " ".repeat(total_w - left_w - right_w),
-            Style::default().bg(bar_bg),
-        ));
-        spans.extend(right);
-    } else if total_w > left_w + 1 {
-        spans.push(Span::styled(
-            " ".repeat(total_w - left_w),
-            Style::default().bg(bar_bg),
-        ));
-    }
-
-    Line::from(spans)
-}
-
 fn render_chat_lines(
     lines: &[ChatLine],
     show_thinking: bool,
     p: &Palette,
     tick: usize,
+    width: u16,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::with_capacity(lines.len() * 2);
-    let mut prev_was_diff = false;
+    let mut out = Vec::with_capacity(lines.len() * 2 + 2);
+    let total_w = width as usize;
+
+    // Gentle top breathing room.
+    out.push(Line::from(""));
 
     for (idx, cl) in lines.iter().enumerate() {
-        let is_diff = matches!(
-            cl,
-            ChatLine::DiffHeader { .. }
-                | ChatLine::DiffOld(_)
-                | ChatLine::DiffNew(_)
-                | ChatLine::DiffMore(_)
-        );
-        if prev_was_diff && !is_diff {
-            out.push(Line::from(Span::styled(
-                "  ╰────────────────────────────────────────",
-                Style::default().fg(p.border),
-            )));
-        }
-        prev_was_diff = is_diff;
-
         match cl {
             ChatLine::Text { role: ChatRole::User, text } => {
+                if idx > 0 && !out.last().is_some_and(|l| l.spans.is_empty()) {
+                    out.push(Line::from(""));
+                }
                 let bg = p.user_message_bg;
                 for (i, part) in text.split('\n').enumerate() {
-                    if i == 0 {
-                        out.push(Line::from(vec![
-                            Span::styled(" ▎", Style::default().fg(p.accent).bg(bg)),
-                            Span::styled(
-                                " You  ",
-                                Style::default()
-                                    .fg(p.accent)
-                                    .bg(bg)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("{part} "),
-                                Style::default().fg(p.user_message_text).bg(bg),
-                            ),
-                        ]));
-                    } else {
-                        out.push(Line::from(vec![
-                            Span::styled(" ▎      ", Style::default().fg(p.accent).bg(bg)),
-                            Span::styled(
-                                format!("{part} "),
-                                Style::default().fg(p.user_message_text).bg(bg),
-                            ),
-                        ]));
+                    let prefix = if i == 0 { "  ❯ " } else { "    " };
+                    let used = UnicodeWidthStr::width(prefix) + UnicodeWidthStr::width(part);
+                    let mut spans = vec![
+                        Span::styled(
+                            prefix.to_string(),
+                            Style::default()
+                                .fg(p.accent)
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            part.to_string(),
+                            Style::default().fg(p.user_message_text).bg(bg),
+                        ),
+                    ];
+                    if bg != Color::Reset && total_w > used {
+                        spans.push(Span::styled(
+                            " ".repeat(total_w - used),
+                            Style::default().bg(bg),
+                        ));
                     }
+                    out.push(Line::from(spans));
                 }
+                out.push(Line::from(""));
             }
             ChatLine::Text { role: ChatRole::Assistant, text } => {
-                out.push(Line::from(vec![
-                    Span::styled(
-                        " ◆ ",
-                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "itsy",
-                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                out.extend(render_markdown_lines(text, p, "   "));
+                if !out.last().is_some_and(|l| l.spans.is_empty()) {
+                    out.push(Line::from(""));
+                }
+                let rendered = render_markdown_lines(text, p, "    ");
+                let mut attached_bullet = false;
+                for mut line in rendered {
+                    if !attached_bullet && !line.spans.is_empty() {
+                        // Replace the leading 4-space indent on the first content
+                        // line with a clean Claude Code / Codex bullet marker.
+                        if line.spans[0].content.as_ref() == "    " {
+                            line.spans.remove(0);
+                            line.spans.insert(
+                                0,
+                                Span::styled("  ● ", Style::default().fg(p.accent)),
+                            );
+                        }
+                        attached_bullet = true;
+                    }
+                    out.extend(wrap_line_with_indent(line, total_w, "    "));
+                }
+                out.push(Line::from(""));
             }
             ChatLine::Text { role: ChatRole::System, text } => {
                 for part in text.split('\n') {
@@ -1013,82 +879,55 @@ fn render_chat_lines(
                 }
             }
             ChatLine::Tool { name, status, msg } => {
-                let (glyph, glyph_style, bg) = match status {
+                let (glyph, glyph_style) = match status {
                     ToolStatus::Running => (
                         SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
-                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                        p.tool_pending_bg,
+                        Style::default().fg(p.accent),
                     ),
-                    ToolStatus::Ok => (
-                        "✓",
-                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
-                        p.tool_success_bg,
-                    ),
-                    ToolStatus::Err => (
-                        "✗",
-                        Style::default().fg(p.error).add_modifier(Modifier::BOLD),
-                        p.tool_error_bg,
-                    ),
+                    ToolStatus::Ok => ("✓", Style::default().fg(p.success)),
+                    ToolStatus::Err => ("✗", Style::default().fg(p.error)),
                 };
                 let mut spans = vec![
-                    Span::raw("  "),
-                    Span::styled(format!(" {glyph} "), glyph_style.bg(bg)),
+                    Span::styled(format!("  {glyph} "), glyph_style),
                     Span::styled(
-                        format!("{name} "),
+                        name.clone(),
                         Style::default()
                             .fg(p.tool_title)
-                            .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
                 if matches!(status, ToolStatus::Running) && msg.is_empty() {
-                    spans.push(Span::styled(
-                        "running… ",
-                        Style::default().fg(p.muted).bg(bg),
-                    ));
+                    spans.push(Span::styled("  running…", Style::default().fg(p.dim)));
                 } else if !msg.is_empty() {
-                    spans.push(Span::styled("· ", Style::default().fg(p.dim).bg(bg)));
                     spans.push(Span::styled(
-                        format!("{msg} "),
-                        Style::default().fg(p.muted).bg(bg),
+                        format!("  {msg}"),
+                        Style::default().fg(p.muted),
                     ));
                 }
                 out.push(Line::from(spans));
             }
             ChatLine::DiffHeader { path, line } => {
                 out.push(Line::from(vec![
-                    Span::styled("  ╭─ ", Style::default().fg(p.border)),
-                    Span::styled(
-                        format!("{path}:{line} "),
-                        Style::default()
-                            .fg(p.tool_title)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("──────────────────", Style::default().fg(p.border)),
+                    Span::styled("    └ ", Style::default().fg(p.dim)),
+                    Span::styled(format!("{path}:{line}"), Style::default().fg(p.muted)),
                 ]));
             }
             ChatLine::DiffOld(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(p.border)),
-                    Span::styled(
-                        format!("- {s}"),
-                        Style::default().fg(p.tool_diff_removed).bg(p.tool_error_bg),
-                    ),
+                    Span::raw("      "),
+                    Span::styled(format!("- {s}"), Style::default().fg(p.tool_diff_removed)),
                 ]));
             }
             ChatLine::DiffNew(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(p.border)),
-                    Span::styled(
-                        format!("+ {s}"),
-                        Style::default().fg(p.tool_diff_added).bg(p.tool_success_bg),
-                    ),
+                    Span::raw("      "),
+                    Span::styled(format!("+ {s}"), Style::default().fg(p.tool_diff_added)),
                 ]));
             }
             ChatLine::DiffMore(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(p.border)),
-                    Span::styled(s.clone(), Style::default().fg(p.muted)),
+                    Span::raw("      "),
+                    Span::styled(s.clone(), Style::default().fg(p.dim)),
                 ]));
             }
             ChatLine::Thinking(text) => {
@@ -1096,9 +935,9 @@ fn render_chat_lines(
                     let chars = text.chars().count();
                     if chars > 0 {
                         out.push(Line::from(vec![
-                            Span::styled("  ⠁ ", Style::default().fg(p.thinking_text)),
+                            Span::styled("  ▸ ", Style::default().fg(p.dim)),
                             Span::styled(
-                                format!("thought · {chars} chars · ctrl+t to expand"),
+                                format!("Thought ({chars} chars · Ctrl+T)"),
                                 Style::default()
                                     .fg(p.thinking_text)
                                     .add_modifier(Modifier::ITALIC),
@@ -1109,9 +948,9 @@ fn render_chat_lines(
                 }
                 let style = Style::default()
                     .fg(p.thinking_text)
-                    .add_modifier(Modifier::ITALIC | Modifier::DIM);
+                    .add_modifier(Modifier::ITALIC);
                 for (i, part) in text.split('\n').enumerate() {
-                    let prefix = if i == 0 { "  ⠁ " } else { "  │ " };
+                    let prefix = if i == 0 { "  ▾ " } else { "  │ " };
                     out.push(Line::from(vec![
                         Span::styled(prefix, Style::default().fg(p.dim)),
                         Span::styled(part.to_string(), style),
@@ -1119,15 +958,10 @@ fn render_chat_lines(
                 }
             }
             ChatLine::Spacer => {
-                out.push(Line::from(""));
+                if !out.last().is_some_and(|l| l.spans.is_empty()) {
+                    out.push(Line::from(""));
+                }
             }
-        }
-
-        if idx + 1 == lines.len() && is_diff {
-            out.push(Line::from(Span::styled(
-                "  ╰────────────────────────────────────────",
-                Style::default().fg(p.border),
-            )));
         }
     }
     out
@@ -1136,102 +970,146 @@ fn render_chat_lines(
 fn render_welcome(st: &FullscreenState, width: u16) -> Vec<Line<'static>> {
     let p = &st.omp_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let pad = if width >= 72 { "    " } else { "  " };
+    let pad = "  ";
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::raw(pad),
-        Span::styled(
-            "◆  i t s y",
-            Style::default()
-                .fg(p.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("   v{}", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(p.muted),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::raw(pad),
-        Span::styled(
-            "Fast local-first coding agent for small and frontier LLMs",
-            Style::default().fg(p.muted),
-        ),
-    ]));
-    lines.push(Line::from(""));
-
-    // Session info card
     let provider_str = if st.provider.is_empty() {
         "custom".to_string()
     } else {
         st.provider.clone()
     };
-    let ctx_str = if st.context_window > 0 {
-        format!("{} ({} tokens)", format_k(st.context_window), st.context_window)
+    let ctx_suffix = if st.context_window > 0 {
+        format!(" ({})", format_k(st.context_window))
     } else {
-        "auto".to_string()
+        String::new()
     };
-    let cwd_display = st.cwd.display().to_string();
+    let model_line = format!("{} · {}{}", st.model, provider_str, ctx_suffix);
+    let cwd_display = match &st.git_branch {
+        Some(b) => format!("{} ({b})", st.cwd.display()),
+        None => st.cwd.display().to_string(),
+    };
 
+    let inner_w = (width as usize).saturating_sub(6).clamp(36, 62);
     let border_style = Style::default().fg(p.border);
-    let label_style = Style::default().fg(p.muted);
+    let label_style = Style::default().fg(p.dim);
 
+    let make_row = |label: &str, val: &str, val_style: Style| -> Line<'static> {
+        let lbl = format!("{label:<11}");
+        let max_val = inner_w.saturating_sub(15);
+        let shown = truncate_mid(val, max_val);
+        let used = 2 + 11 + UnicodeWidthStr::width(shown.as_str());
+        let trail = " ".repeat(inner_w.saturating_sub(used));
+        Line::from(vec![
+            Span::raw(pad),
+            Span::styled("│", border_style),
+            Span::raw("  "),
+            Span::styled(lbl, label_style),
+            Span::styled(shown, val_style),
+            Span::raw(trail),
+            Span::styled("│", border_style),
+        ])
+    };
+
+    let title_text = format!("itsy v{}", env!("CARGO_PKG_VERSION"));
+    let title_used = 2 + UnicodeWidthStr::width(title_text.as_str());
+    let title_trail = " ".repeat(inner_w.saturating_sub(title_used));
+
+    lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::raw(pad),
-        Span::styled("╭─ Session ───────────────────────────────────────────╮", border_style),
+        Span::styled(format!("╭{}╮", "─".repeat(inner_w)), border_style),
     ]));
     lines.push(Line::from(vec![
         Span::raw(pad),
-        Span::styled("│ ", border_style),
-        Span::styled(format!("{:<11}", "Provider"), label_style),
+        Span::styled("│", border_style),
+        Span::raw("  "),
         Span::styled(
-            format!("{:<40}", format!("{provider_str} · {}", st.model)),
-            Style::default().fg(p.sl_model).add_modifier(Modifier::BOLD),
+            title_text,
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" │", border_style),
+        Span::raw(title_trail),
+        Span::styled("│", border_style),
     ]));
     lines.push(Line::from(vec![
         Span::raw(pad),
-        Span::styled("│ ", border_style),
-        Span::styled(format!("{:<11}", "Context"), label_style),
-        Span::styled(format!("{:<40}", ctx_str), Style::default().fg(p.success)),
-        Span::styled(" │", border_style),
+        Span::styled(format!("│{}│", " ".repeat(inner_w)), border_style),
     ]));
+    lines.push(make_row("model", &model_line, Style::default().fg(p.text)));
+    lines.push(make_row("directory", &cwd_display, Style::default().fg(p.muted)));
     lines.push(Line::from(vec![
         Span::raw(pad),
-        Span::styled("│ ", border_style),
-        Span::styled(format!("{:<11}", "Directory"), label_style),
-        Span::styled(
-            format!("{:<40}", truncate_mid(&cwd_display, 40)),
-            Style::default().fg(p.sl_path),
-        ),
-        Span::styled(" │", border_style),
-    ]));
-    lines.push(Line::from(vec![
-        Span::raw(pad),
-        Span::styled("╰─────────────────────────────────────────────────────╯", border_style),
+        Span::styled(format!("╰{}╯", "─".repeat(inner_w)), border_style),
     ]));
     lines.push(Line::from(""));
-
-    // Quick shortcuts
-    let shortcuts = [
-        ("/", "open command palette", "Ctrl+P", "command palette"),
-        ("/config", "providers, models & themes", "Ctrl+,", "settings panel"),
-        ("/model", "list or switch model", "Ctrl+T", "toggle thinking"),
-        ("/undo", "restore last file snapshot", "Ctrl+C", "interrupt / quit"),
-    ];
-    for (c1, d1, k2, d2) in shortcuts {
-        lines.push(Line::from(vec![
-            Span::raw(pad),
-            Span::styled(format!("{c1:<9}"), Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{d1:<27}"), Style::default().fg(p.text)),
-            Span::styled(format!("{k2:<8}"), Style::default().fg(p.md_heading).add_modifier(Modifier::BOLD)),
-            Span::styled(d2.to_string(), Style::default().fg(p.muted)),
-        ]));
-    }
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled(
+            "Type a message, ",
+            Style::default().fg(p.dim),
+        ),
+        Span::styled("/", Style::default().fg(p.muted)),
+        Span::styled(" for commands, or ", Style::default().fg(p.dim)),
+        Span::styled("Ctrl+,", Style::default().fg(p.muted)),
+        Span::styled(" for settings.", Style::default().fg(p.dim)),
+    ]));
     lines
+}
+
+fn wrap_line_with_indent(
+    line: Line<'static>,
+    max_width: usize,
+    cont_indent: &str,
+) -> Vec<Line<'static>> {
+    let usable = max_width.saturating_sub(2);
+    if usable < 20 {
+        return vec![line];
+    }
+    let total_w: usize = line
+        .spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    if total_w <= usable {
+        return vec![line];
+    }
+
+    let indent_w = UnicodeWidthStr::width(cont_indent);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for (span_idx, span) in line.spans.into_iter().enumerate() {
+        let style = span.style;
+        let text = span.content.into_owned();
+        // Keep the leading prefix span (bullet or indent) intact on row 0.
+        if span_idx == 0 && cur.is_empty() {
+            cur_w += UnicodeWidthStr::width(text.as_str());
+            cur.push(Span::styled(text, style));
+            continue;
+        }
+        for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+            let tw = UnicodeWidthStr::width(token);
+            if cur_w > indent_w && cur_w + tw > usable {
+                rows.push(Line::from(std::mem::take(&mut cur)));
+                cur.push(Span::raw(cont_indent.to_string()));
+                cur_w = indent_w;
+                let trimmed = token.trim_start();
+                if !trimmed.is_empty() {
+                    cur_w += UnicodeWidthStr::width(trimmed);
+                    cur.push(Span::styled(trimmed.to_string(), style));
+                }
+            } else {
+                cur_w += tw;
+                cur.push(Span::styled(token.to_string(), style));
+            }
+        }
+    }
+    if !cur.is_empty() {
+        rows.push(Line::from(cur));
+    }
+    if rows.is_empty() {
+        rows.push(Line::from(""));
+    }
+    rows
 }
 
 fn truncate_mid(s: &str, max_chars: usize) -> String {
@@ -1244,125 +1122,199 @@ fn truncate_mid(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
-fn render_status_bar(st: &FullscreenState, width: u16) -> Line<'static> {
-    use crate::fullscreen_widgets::status_line::{GitState, StatusLine};
+fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'static> {
+    let p = &st.omp_theme;
 
-    let cwd = short_cwd_label(&st.cwd);
-    let git = match &st.git_branch {
-        Some(_) => GitState::Clean,
-        None => GitState::None,
-    };
-
-    let busy_label = if !st.status.is_empty() {
-        Some(st.status.clone())
-    } else if st.busy {
-        Some("working…".to_string())
-    } else if !st.task_type.is_empty() {
-        Some(st.task_type.clone())
+    let mut left: Vec<Span<'static>> = vec![Span::raw("  ")];
+    if st.busy || st.active().streaming {
+        let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+        let label = if !st.status.is_empty() {
+            st.status.clone()
+        } else {
+            "working…".to_string()
+        };
+        left.push(Span::styled(format!("{spinner} "), Style::default().fg(p.accent)));
+        left.push(Span::styled(label, Style::default().fg(p.text)));
+        left.push(Span::styled("  ·  Ctrl+C stop", Style::default().fg(p.dim)));
     } else {
-        None
-    };
-    let spinner_tick = if st.active().streaming || st.busy || busy_label.is_some() {
-        Some(SPINNER_TICK.load(std::sync::atomic::Ordering::Relaxed))
-    } else {
-        None
-    };
+        left.push(Span::styled(st.model.clone(), Style::default().fg(p.muted)));
+        if !st.provider.is_empty() {
+            left.push(Span::styled(
+                format!(" · {}", st.provider),
+                Style::default().fg(p.dim),
+            ));
+        }
+        let dir = short_cwd_label(&st.cwd);
+        let dir_label = match &st.git_branch {
+            Some(b) => format!(" · {dir} ({b})"),
+            None => format!(" · {dir}"),
+        };
+        left.push(Span::styled(dir_label, Style::default().fg(p.dim)));
+        if st.sessions.len() > 1 {
+            left.push(Span::styled(" · ", Style::default().fg(p.dim)));
+            for (i, tab) in st.sessions.iter().enumerate() {
+                let style = if i == st.active_session {
+                    Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.dim)
+                };
+                left.push(Span::styled(format!("{} ", tab.title), style));
+            }
+        }
+    }
 
-    let sl = StatusLine {
-        model: Some(st.model.clone()),
-        path: Some(cwd),
-        git,
-        context_used: (st.token_prompt + st.token_completion) as u64,
-        context_window: st.context_window as u64,
-        cost_usd: st.cost_usd,
-        turn_count: st.turn_count,
-        tool_count: st.tool_count,
-        spinner_tick,
-        busy_label,
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(upd) = &st.available_update {
+        right.push(Span::styled(
+            format!("↑ v{} (Ctrl+U)  ·  ", upd.latest_version),
+            Style::default().fg(p.warning),
+        ));
+    }
+
+    if st.context_window > 0 {
+        let used = st.token_prompt.saturating_add(st.token_completion);
+        let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
+        let ctx_color = if pct >= 85.0 {
+            p.error
+        } else if pct >= 70.0 {
+            p.warning
+        } else {
+            p.muted
+        };
+        let pct_int = pct.round() as u32;
+        right.push(Span::styled(
+            format!("{} / {} ({pct_int}%)", format_k(used), format_k(st.context_window)),
+            Style::default().fg(ctx_color),
+        ));
+        right.push(Span::styled("  ·  ", Style::default().fg(p.dim)));
+    }
+
+    let hint = if st.palette_open {
+        "↑↓ select · Tab complete · Enter run  "
+    } else if st.show_thinking {
+        "thinking on · Ctrl+, config · / help  "
+    } else {
+        "Ctrl+, config · / help  "
     };
-    sl.render(width, &st.omp_theme, &st.omp_symbols)
+    right.push(Span::styled(hint, Style::default().fg(p.dim)));
+
+    let left_w: usize = left.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    let right_w: usize = right.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    let total_w = width as usize;
+
+    let mut spans = left;
+    if total_w > left_w + right_w {
+        spans.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
+        spans.extend(right);
+    }
+    Line::from(spans)
 }
 
-fn render_input<'a>(st: &'a FullscreenState, tick: usize) -> Paragraph<'a> {
+fn render_input<'a>(st: &'a FullscreenState, width: u16) -> Paragraph<'a> {
     let p = &st.omp_theme;
-    let border_color = if st.busy || st.active().streaming {
-        p.warning
-    } else if st.palette_open {
-        p.md_heading
-    } else {
+    let rule_color = if st.busy || st.active().streaming {
         p.border_accent
-    };
-
-    let top_title = if st.busy || st.active().streaming {
-        format!(" {} working… ", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()])
-    } else if st.show_thinking {
-        " ◆ prompt · thinking visible ".to_string()
     } else {
-        " ◆ prompt ".to_string()
+        p.border
     };
+    let rule = "─".repeat(width as usize);
 
-    let bottom_hint = if st.palette_open {
-        " ↑↓ navigate · Tab complete · Enter run · Esc close "
-    } else {
-        " / commands · Ctrl+, settings · Ctrl+T thinking · PgUp/Dn scroll "
-    };
+    let mut lines: Vec<Line<'a>> = Vec::with_capacity(4);
+    lines.push(Line::from(Span::styled(
+        rule.clone(),
+        Style::default().fg(rule_color),
+    )));
 
-    let input_line = if st.input.is_empty() && !st.busy {
-        Line::from(vec![
-            Span::styled(" ❯ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+    if st.input.is_empty() && !st.busy {
+        lines.push(Line::from(vec![
+            Span::styled("  ❯ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
             Span::styled(
-                "Ask anything, @file to attach, or type / for commands…",
+                "Ask anything, @file, or /command…",
                 Style::default().fg(p.dim),
             ),
-        ])
+        ]));
     } else {
-        Line::from(vec![
-            Span::styled(" ❯ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(st.input.clone(), Style::default().fg(p.text)),
-        ])
-    };
+        for (i, seg) in st.input.split('\n').enumerate() {
+            let prefix = if i == 0 { "  ❯ " } else { "    " };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(seg, Style::default().fg(p.text)),
+            ]));
+        }
+    }
 
-    Paragraph::new(input_line)
+    lines.push(Line::from(Span::styled(
+        rule,
+        Style::default().fg(rule_color),
+    )));
+
+    Paragraph::new(lines)
         .wrap(Wrap { trim: false })
-        .style(Style::default().bg(p.surface_bg))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .style(Style::default().bg(p.surface_bg))
-                .title(Span::styled(
-                    top_title,
-                    Style::default()
-                        .fg(border_color)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .title_bottom(
-                    Line::from(Span::styled(
-                        bottom_hint,
-                        Style::default().fg(p.dim),
-                    ))
-                    .alignment(Alignment::Right),
-                ),
-        )
+        .style(Style::default().bg(p.bg))
 }
 
-fn render_palette(st: &FullscreenState, area: Rect) -> (Paragraph<'static>, Rect) {
-    use crate::fullscreen_widgets::slash_overlay::render_overlay;
-
+fn render_palette(st: &FullscreenState, input_area: Rect) -> (Paragraph<'static>, Rect) {
+    let p = &st.omp_theme;
     let matches = palette_matches(&st.input);
-    let visible_max: usize = (area.y.saturating_sub(2).clamp(3, 12)) as usize;
+    let visible_max: usize = (input_area.y.saturating_sub(2).clamp(3, 10)) as usize;
     let visible = matches.len().min(visible_max);
     let sel = st.palette_selection.min(matches.len().saturating_sub(1));
+    let width = input_area.width;
+    let total_w = width as usize;
 
-    let width = area.width.min(72);
-    let lines = render_overlay(&matches, sel, width, visible_max, &st.omp_theme, &st.omp_symbols);
-    let h = (visible.max(1) as u16) + 2;
-    let x = area.x;
-    let y = area.y.saturating_sub(h);
-    let rect = Rect { x, y, width, height: h };
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(visible + 1);
+    lines.push(Line::from(Span::styled(
+        "─".repeat(total_w),
+        Style::default().fg(p.border),
+    )));
+
+    if matches.is_empty() {
+        let msg = "    no matching commands";
+        let pad = " ".repeat(total_w.saturating_sub(UnicodeWidthStr::width(msg)));
+        lines.push(Line::from(vec![
+            Span::styled(msg.to_string(), Style::default().fg(p.dim).bg(p.surface_bg)),
+            Span::styled(pad, Style::default().bg(p.surface_bg)),
+        ]));
+    } else {
+        let start = if sel >= visible_max { sel + 1 - visible_max } else { 0 };
+        for (idx, m) in matches.iter().enumerate().skip(start).take(visible_max) {
+            let is_sel = idx == sel;
+            let row_bg = if is_sel { p.selected_bg } else { p.surface_bg };
+            let marker = if is_sel { "  ▸ " } else { "    " };
+            let cmd_col = format!("{:<15}", m.item.name);
+            let desc = &m.item.description;
+            let used = 4 + UnicodeWidthStr::width(cmd_col.as_str()) + UnicodeWidthStr::width(desc.as_str());
+            let pad = " ".repeat(total_w.saturating_sub(used));
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    marker.to_string(),
+                    Style::default().fg(p.accent).bg(row_bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    cmd_col,
+                    if is_sel {
+                        Style::default().fg(p.accent).bg(row_bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(p.text).bg(row_bg)
+                    },
+                ),
+                Span::styled(
+                    desc.clone(),
+                    Style::default()
+                        .fg(if is_sel { p.text } else { p.muted })
+                        .bg(row_bg),
+                ),
+                Span::styled(pad, Style::default().bg(row_bg)),
+            ]));
+        }
+    }
+
+    let h = lines.len() as u16;
+    let y = input_area.y.saturating_sub(h);
+    let rect = Rect { x: input_area.x, y, width, height: h };
     (
-        Paragraph::new(lines).style(Style::default().bg(st.omp_theme.surface_bg)),
+        Paragraph::new(lines).style(Style::default().bg(p.surface_bg)),
         rect,
     )
 }
@@ -1520,9 +1472,9 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Fill viewport background cleanly.
     f.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
-    // Dynamic multi-line input height (3..=6 rows).
-    let inner_input_w = area.width.saturating_sub(2).max(1) as usize;
-    let prompt_plus_input = format!(" ❯ {}", st.input);
+    // Dynamic multi-line hairline-framed input height (3..=6 rows: top rule + 1..4 text lines + bottom rule).
+    let inner_input_w = area.width.max(1) as usize;
+    let prompt_plus_input = format!("  ❯ {}", st.input);
     let input_visual_lines: usize = prompt_plus_input
         .split('\n')
         .map(|seg| {
@@ -1537,7 +1489,6 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(todo_h),
             Constraint::Length(input_h),
@@ -1545,19 +1496,17 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
         ])
         .split(area);
 
-    // Top header bar
-    let header_line = render_header_bar(st, chunks[0].width);
-    f.render_widget(
-        Paragraph::new(header_line).style(Style::default().bg(p.status_line_bg)),
-        chunks[0],
-    );
-
-    // Chat or Welcome screen
-    let chat_area = chunks[1];
+    // Open conversation / Welcome canvas (no duplicate top bar!)
+    let chat_area = chunks[0];
+    let first_run_modal = st.config_panel.as_ref().is_some_and(|c| c.first_run);
     let body_lines: Vec<Line<'static>> = if st.active().chat_lines.is_empty() {
-        render_welcome(st, chat_area.width)
+        if first_run_modal {
+            Vec::new()
+        } else {
+            render_welcome(st, chat_area.width)
+        }
     } else {
-        render_chat_lines(&st.active().chat_lines, st.show_thinking, &p, tick)
+        render_chat_lines(&st.active().chat_lines, st.show_thinking, &p, tick, chat_area.width)
     };
     let total = wrapped_visual_line_count(&body_lines, chat_area.width) as i32;
     let chat_base = Paragraph::new(body_lines)
@@ -1577,18 +1526,18 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Optional Todo widget
     if todo_h > 0 {
         let todo_widget = Paragraph::new(todo_lines).style(Style::default().bg(p.bg));
-        f.render_widget(todo_widget, chunks[2]);
+        f.render_widget(todo_widget, chunks[1]);
     }
 
-    // Rounded Input composer
-    let input_area = chunks[3];
-    let input_widget = render_input(st, tick);
+    // Minimal hairline-framed composer
+    let input_area = chunks[2];
+    let input_widget = render_input(st, input_area.width);
     f.render_widget(input_widget, input_area);
 
-    // Bottom status bar
-    let status_widget = Paragraph::new(render_status_bar(st, chunks[4].width))
-        .style(Style::default().bg(p.status_line_bg));
-    f.render_widget(status_widget, chunks[4]);
+    // Single quiet bottom footer
+    let footer_widget = Paragraph::new(render_footer_bar(st, chunks[3].width, tick))
+        .style(Style::default().bg(p.bg));
+    f.render_widget(footer_widget, chunks[3]);
 
     // Cursor position inside composer (hidden when an overlay modal is active).
     let overlay_open = st.modal.is_some()
@@ -1598,7 +1547,7 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     if !overlay_open && area.width > 0 && area.height > 0 {
         let cursor_char_idx = cursor_byte_to_char_idx(&st.input, st.input_cursor);
         let before_cursor: String = st.input.chars().take(cursor_char_idx).collect();
-        let before_with_prefix = format!(" ❯ {before_cursor}");
+        let before_with_prefix = format!("  ❯ {before_cursor}");
         let mut cur_row: usize = 0;
         let mut cur_col: usize = 0;
         let segs: Vec<&str> = before_with_prefix.split('\n').collect();
@@ -1613,7 +1562,7 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
         }
         let inner_max_rows = input_area.height.saturating_sub(2).max(1) as usize;
         let clamped_row = cur_row.min(inner_max_rows.saturating_sub(1)) as u16;
-        let cursor_x = input_area.x.saturating_add(1).saturating_add(cur_col as u16);
+        let cursor_x = input_area.x.saturating_add(cur_col as u16);
         let cursor_y = input_area.y.saturating_add(1).saturating_add(clamped_row);
         let max_x = area.x.saturating_add(area.width.saturating_sub(1));
         let max_y = area.y.saturating_add(area.height.saturating_sub(1));
