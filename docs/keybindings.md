@@ -15,8 +15,10 @@
 | `Ctrl+A` / `Ctrl+E` | Move cursor to start / end of input |
 | `Up` / `Down` | Cycle input history (or move selection in palette / modals) |
 | `Tab` | Autocomplete selected slash command (or cycle session tabs) |
-| `PageUp` / `PageDown` | Scroll chat history up / down |
-| `Mouse Wheel` | Scroll chat history |
+| `PageUp` / `PageDown` | Scroll chat history up / down by page |
+| `Shift+Up` / `Shift+Down` | Scroll chat history by 1 line (`Ctrl+Up`/`Down` for 3 lines) |
+| `Ctrl+Home` / `Ctrl+End` | Jump to top / bottom of chat history |
+| `Mouse Wheel` | Scroll chat history, Settings panel, or command palette (hold `Shift` + drag to select text) |
 
 ## Settings panel shortcuts (`Ctrl+,`)
 

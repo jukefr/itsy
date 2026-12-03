@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, KeyboardEnhancementFlags, MouseEvent, MouseEventKind,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEvent,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -149,6 +149,21 @@ pub struct SessionTab {
     pub scroll: i32, // 0 = pinned to bottom, negative = scrolled up
     pub max_scroll: i32,
     pub streaming: bool,
+}
+
+impl SessionTab {
+    pub fn scroll_by(&mut self, delta: i32) {
+        let min_scroll = -self.max_scroll.max(0);
+        self.scroll = (self.scroll + delta).clamp(min_scroll, 0);
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll = -self.max_scroll.max(0);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll = 0;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -367,7 +382,6 @@ impl FullscreenState {
     fn push_line(&mut self, line: ChatLine) {
         let tab = self.active_mut();
         tab.chat_lines.push(line);
-        tab.scroll = 0;
         if tab.chat_lines.len() > MAX_CHAT_LINES {
             let drop = tab.chat_lines.len() - MAX_CHAT_LINES;
             tab.chat_lines.drain(0..drop);
@@ -597,7 +611,6 @@ impl Fullscreen {
         if let Some(ChatLine::Text { text, .. }) = tab.chat_lines.last_mut() {
             text.push_str(token);
         }
-        tab.scroll = 0;
     }
 
     pub fn end_stream(&self) {
@@ -647,7 +660,6 @@ impl Fullscreen {
         if let Some(ChatLine::Thinking(buf)) = tab.chat_lines.last_mut() {
             buf.push_str(token);
         }
-        tab.scroll = 0;
     }
 
     pub fn toggle_thinking(&self) {
@@ -1351,10 +1363,23 @@ fn render_input<'a>(st: &'a FullscreenState, width: u16) -> Paragraph<'a> {
     let rule = "─".repeat(width as usize);
 
     let mut lines: Vec<Line<'a>> = Vec::with_capacity(4);
-    lines.push(Line::from(Span::styled(
-        rule.clone(),
-        Style::default().fg(rule_color),
-    )));
+    let scrolled_up = -st.active().scroll;
+    if scrolled_up > 0 && width >= 28 {
+        let badge = format!(" ↑ {scrolled_up} lines · PgDn/End ");
+        let badge_w = UnicodeWidthStr::width(badge.as_str());
+        let right_rule_w = 2usize;
+        let left_rule_w = (width as usize).saturating_sub(badge_w + right_rule_w);
+        lines.push(Line::from(vec![
+            Span::styled("─".repeat(left_rule_w), Style::default().fg(rule_color)),
+            Span::styled(badge, Style::default().fg(p.accent)),
+            Span::styled("─".repeat(right_rule_w), Style::default().fg(rule_color)),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            rule.clone(),
+            Style::default().fg(rule_color),
+        )));
+    }
 
     if st.input.is_empty() && !st.busy {
         lines.push(Line::from(vec![
@@ -1884,7 +1909,12 @@ impl FullscreenTerminalGuard {
         if KITTY_KEYBOARD_PUSHED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -1931,7 +1961,12 @@ where
     enable_raw_mode()?;
     let _term_guard = FullscreenTerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     // Enable Kitty keyboard protocol (same as `paneo`) so terminals like
     // Ghostty, Alacritty, Kitty, Foot, and WezTerm report `Ctrl+,` distinctly.
     let term_env = env::var("TERM").unwrap_or_default();
@@ -2052,15 +2087,47 @@ where
 
 fn handle_mouse(m: MouseEvent, state: &SharedState) {
     let mut st = state.lock();
+    if st.modal.is_some() || st.update_modal_open || st.quit_confirm {
+        return;
+    }
+    if let Some(panel) = st.config_panel.as_mut() {
+        let code = match m.kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            _ => return,
+        };
+        let act = panel.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        if let ConfigPanelAction::PreviewTheme(name) = act {
+            st.apply_theme_name(&name);
+        }
+        return;
+    }
+    if st.palette_open {
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                if st.palette_selection > 0 {
+                    st.palette_selection -= 1;
+                }
+                if st.palette_selection < st.palette_scroll {
+                    st.palette_scroll = st.palette_selection;
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                let max = palette_matches(&st.input).len().saturating_sub(1);
+                if st.palette_selection < max {
+                    st.palette_selection += 1;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     match m.kind {
         MouseEventKind::ScrollUp => {
-            let tab = st.active_mut();
-            let max_back = -tab.max_scroll.max((tab.chat_lines.len() as i32) - 1).max(0);
-            tab.scroll = (tab.scroll - 3).max(max_back);
+            st.active_mut().scroll_by(-3);
         }
         MouseEventKind::ScrollDown => {
-            let tab = st.active_mut();
-            tab.scroll = (tab.scroll + 3).min(0);
+            st.active_mut().scroll_by(3);
         }
         _ => {}
     }
@@ -2327,11 +2394,50 @@ where
                 }
                 return;
             }
+            KeyCode::Up => {
+                state.lock().active_mut().scroll_by(-3);
+                return;
+            }
+            KeyCode::Down => {
+                state.lock().active_mut().scroll_by(3);
+                return;
+            }
+            KeyCode::Home => {
+                state.lock().active_mut().scroll_to_top();
+                return;
+            }
+            KeyCode::End => {
+                state.lock().active_mut().scroll_to_bottom();
+                return;
+            }
             _ => {}
         }
     }
 
-    // 6. Standard navigation & editing keys
+    // 7. Shift+arrow / Shift+Home / Shift+End scroll shortcuts
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        match key.code {
+            KeyCode::Up => {
+                state.lock().active_mut().scroll_by(-1);
+                return;
+            }
+            KeyCode::Down => {
+                state.lock().active_mut().scroll_by(1);
+                return;
+            }
+            KeyCode::Home => {
+                state.lock().active_mut().scroll_to_top();
+                return;
+            }
+            KeyCode::End => {
+                state.lock().active_mut().scroll_to_bottom();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // 8. Standard navigation & editing keys
     match key.code {
         KeyCode::Tab => {
             let mut st = state.lock();
@@ -2402,6 +2508,7 @@ where
             if payload.is_empty() {
                 return;
             }
+            state.lock().active_mut().scroll_to_bottom();
             if payload == "/config" || payload == "/settings" {
                 on_event(UiEvent::OpenConfig);
             } else if payload.starts_with('/') {
@@ -2485,15 +2592,10 @@ where
             }
         }
         KeyCode::PageUp => {
-            let mut st = state.lock();
-            let tab = st.active_mut();
-            let max_back = -tab.max_scroll.max((tab.chat_lines.len() as i32) - 1).max(0);
-            tab.scroll = (tab.scroll - 10).max(max_back);
+            state.lock().active_mut().scroll_by(-10);
         }
         KeyCode::PageDown => {
-            let mut st = state.lock();
-            let tab = st.active_mut();
-            tab.scroll = (tab.scroll + 10).min(0);
+            state.lock().active_mut().scroll_by(10);
         }
         KeyCode::Char(c) => {
             let mut st = state.lock();
@@ -2895,5 +2997,50 @@ mod tests {
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("mimo-v2.6:latest"), "model missing: {text}");
         assert!(text.contains("8.5k / 32k (26%)"), "context missing at 80 cols: {text}");
+    }
+
+    #[test]
+    fn mouse_wheel_and_keys_scroll_chat_and_streaming_preserves_position() {
+        let backend = TestBackend::new(80, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        let fs = Fullscreen::with_theme_name("adaptive");
+        for i in 0..40 {
+            fs.add_chat(ChatRole::Assistant, format!("message line {i}"));
+        }
+        // Render once so `max_scroll` is populated from exact Paragraph::line_count.
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let max_scroll = fs.state.lock().active().max_scroll;
+        assert!(max_scroll > 20, "expected scrollable history, got max_scroll={max_scroll}");
+
+        // Mouse wheel up scrolls by 3 lines and renders the scroll badge.
+        handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            &fs.state,
+        );
+        assert_eq!(fs.state.lock().active().scroll, -3);
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let b = term.backend().buffer();
+        let screen: String = (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("↑ 3 lines"), "expected scroll badge in divider:\n{screen}");
+
+        // Incoming streaming tokens must not yank the user back to bottom.
+        fs.stream_token("extra streamed output");
+        assert_eq!(fs.state.lock().active().scroll, -3);
+
+        // Keyboard Shift+Up, Ctrl+Up, and Ctrl+End work cleanly.
+        handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT), &fs.state, &mut |_| {});
+        assert_eq!(fs.state.lock().active().scroll, -4);
+        handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), &fs.state, &mut |_| {});
+        assert_eq!(fs.state.lock().active().scroll, -7);
+        handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), &fs.state, &mut |_| {});
+        assert_eq!(fs.state.lock().active().scroll, 0);
     }
 }
