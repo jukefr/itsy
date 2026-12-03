@@ -86,12 +86,12 @@ type DiagMap = Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>;
 
 struct Inner {
     proc: Option<Child>,
-    stdin: Option<ChildStdin>,
     next_id: u64,
 }
 
 pub struct LspClient {
     inner: Mutex<Inner>,
+    stdin_tx: tokio::sync::Mutex<Option<ChildStdin>>,
     pending: PendingMap,
     diagnostics: DiagMap,
     server: Mutex<Option<ServerInfo>>,
@@ -108,7 +108,8 @@ impl Default for LspClient {
 impl LspClient {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(Inner { proc: None, stdin: None, next_id: 1 }),
+            inner: Mutex::new(Inner { proc: None, next_id: 1 }),
+            stdin_tx: tokio::sync::Mutex::new(None),
             pending: Arc::new(Mutex::new(HashMap::new())),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             server: Mutex::new(None),
@@ -145,13 +146,18 @@ impl LspClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+        *self.stdin_tx.lock().await = Some(stdin);
         {
             let mut inner = self.inner.lock();
+            if let Some(mut old) = inner.proc.take() {
+                let _ = old.start_kill();
+                let _ = old.try_wait();
+            }
             inner.proc = Some(child);
-            inner.stdin = Some(stdin);
         }
 
         // Read loop: parse framed messages, route responses to pending, route
@@ -183,7 +189,7 @@ impl LspClient {
             },
         });
         let _ = self.request("initialize", init_params).await?;
-        self.notify("initialized", json!({}))?;
+        self.notify("initialized", json!({})).await?;
         *self.initialized.lock() = true;
         Ok(())
     }
@@ -196,13 +202,14 @@ impl LspClient {
         // Best-effort shutdown handshake.
         if *self.initialized.lock() {
             let _ = self.request("shutdown", Value::Null).await;
-            let _ = self.notify("exit", Value::Null);
+            let _ = self.notify("exit", Value::Null).await;
         }
-        let mut inner = self.inner.lock();
-        if let Some(mut proc) = inner.proc.take() {
+        *self.stdin_tx.lock().await = None;
+        let child_opt = self.inner.lock().proc.take();
+        if let Some(mut proc) = child_opt {
             let _ = proc.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), proc.wait()).await;
         }
-        inner.stdin = None;
         *self.initialized.lock() = false;
     }
 
@@ -229,34 +236,26 @@ impl LspClient {
     }
 
     /// JSON-RPC notification (no response expected).
-    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+    pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        // Fire-and-forget: we don't await stdout-flushing here.
-        let body = serde_json::to_string(&msg)?;
-        let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-        let mut inner = self.inner.lock();
-        if let Some(stdin) = inner.stdin.as_mut() {
-            // Use try_write where possible — falls back to blocking write_all.
-            futures::executor::block_on(async {
-                let _ = stdin.write_all(framed.as_bytes()).await;
-                let _ = stdin.flush().await;
-            });
-        }
-        Ok(())
+        self.write_message(&msg).await
     }
 
     async fn write_message(&self, msg: &Value) -> Result<()> {
         let body = serde_json::to_string(msg)?;
         let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-        // Take stdin out from under the lock so the guard is dropped before .await.
-        let mut stdin = self.inner.lock().stdin.take()
-            .ok_or_else(|| anyhow!("LSP not started"))?;
-
-        stdin.write_all(framed.as_bytes()).await?;
-        stdin.flush().await?;
-
-        // Put stdin back for future writes.
-        self.inner.lock().stdin = Some(stdin);
+        let mut stdin_guard = self.stdin_tx.lock().await;
+        let Some(ref mut stdin) = *stdin_guard else {
+            return Err(anyhow!("LSP not started"));
+        };
+        if let Err(e) = stdin.write_all(framed.as_bytes()).await {
+            *stdin_guard = None;
+            return Err(e.into());
+        }
+        if let Err(e) = stdin.flush().await {
+            *stdin_guard = None;
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -266,7 +265,7 @@ impl LspClient {
         self.server.lock().as_ref().map(|s| s.language.clone()).unwrap_or_else(|| "plaintext".into())
     }
 
-    pub fn did_open(&self, file_path: &Path, text: &str) -> Result<()> {
+    pub async fn did_open(&self, file_path: &Path, text: &str) -> Result<()> {
         let uri = path_to_uri(file_path);
         self.notify(
             "textDocument/didOpen",
@@ -279,9 +278,10 @@ impl LspClient {
                 }
             }),
         )
+        .await
     }
 
-    pub fn did_change(&self, file_path: &Path, version: i64, text: &str) -> Result<()> {
+    pub async fn did_change(&self, file_path: &Path, version: i64, text: &str) -> Result<()> {
         let uri = path_to_uri(file_path);
         self.notify(
             "textDocument/didChange",
@@ -290,14 +290,16 @@ impl LspClient {
                 "contentChanges": [{ "text": text }],
             }),
         )
+        .await
     }
 
-    pub fn did_close(&self, file_path: &Path) -> Result<()> {
+    pub async fn did_close(&self, file_path: &Path) -> Result<()> {
         let uri = path_to_uri(file_path);
         self.notify(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
         )
+        .await
     }
 
     /// Open the file (if not already), wait up to `timeout` for diagnostics
@@ -307,20 +309,17 @@ impl LspClient {
         let abs = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
         let uri = path_to_uri(&abs);
         let content = std::fs::read_to_string(&abs)?;
-        self.did_open(&abs, &content)?;
+        self.did_open(&abs, &content).await?;
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            {
+            let found = {
                 let diags = self.diagnostics.lock();
-                if let Some(d) = diags.get(&uri) {
-                    if !d.is_empty() {
-                        let out = d.clone();
-                        drop(diags);
-                        let _ = self.did_close(&abs);
-                        return Ok(out);
-                    }
-                }
+                diags.get(&uri).filter(|d| !d.is_empty()).cloned()
+            };
+            if let Some(out) = found {
+                let _ = self.did_close(&abs).await;
+                return Ok(out);
             }
             if std::time::Instant::now() >= deadline {
                 break;
@@ -328,7 +327,7 @@ impl LspClient {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let out = self.diagnostics.lock().get(&uri).cloned().unwrap_or_default();
-        let _ = self.did_close(&abs);
+        let _ = self.did_close(&abs).await;
         Ok(out)
     }
 
@@ -442,11 +441,20 @@ async fn read_loop(
                 }
             };
             let body_start = hdr_end + 4;
-            if buf.len() < body_start + content_length {
+            const MAX_LSP_BODY_BYTES: usize = 64 * 1024 * 1024;
+            if content_length > MAX_LSP_BODY_BYTES {
+                buf.drain(..body_start);
+                continue;
+            }
+            let Some(frame_end) = body_start.checked_add(content_length) else {
+                buf.drain(..body_start);
+                continue;
+            };
+            if buf.len() < frame_end {
                 break; // need more bytes
             }
-            let body_slice = buf[body_start..body_start + content_length].to_vec();
-            buf.drain(..body_start + content_length);
+            let body_slice = buf[body_start..frame_end].to_vec();
+            buf.drain(..frame_end);
 
             let Ok(msg) = serde_json::from_slice::<Value>(&body_slice) else { continue };
             handle_message(msg, &pending, &diagnostics);

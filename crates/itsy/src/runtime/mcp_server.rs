@@ -63,11 +63,22 @@ pub fn build_tool_text_result(id: Value, text: &str) -> Value {
 /// Anti-regression: model-issued `rm -rf /` and `format c:` must be
 /// blocked at this gate before bash ever sees them.
 pub fn is_destructive_command(command: &str) -> bool {
-    static RM_RF_ROOT: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"rm\s+-rf\s+/[^.]").expect("valid regex literal"));
+    static RM_RF_ROOT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"(?x)
+            \brm\s+
+            (?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r|(?:-r\s+-f|-f\s+-r)|--recursive\s+--force|--force\s+--recursive)\s+
+            (?:/(?:\s|$|\*|\.)|/[^.\s])
+            ",
+        )
+        .expect("valid regex literal")
+    });
     static FORMAT_C: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)format\s+c:").expect("valid regex literal"));
-    RM_RF_ROOT.is_match(command) || FORMAT_C.is_match(command)
+        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)\bformat\s+c:").expect("valid regex literal"));
+    static MKFS_OR_DD: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\b(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n]*\bof=/dev/)").expect("valid regex literal")
+    });
+    RM_RF_ROOT.is_match(command) || FORMAT_C.is_match(command) || MKFS_OR_DD.is_match(command)
 }
 
 /// Apply a unique-match patch on file content. Returns Ok(new_content) when
@@ -169,9 +180,16 @@ mod tests {
     /// Anti-regression: the model must NEVER be able to wipe the host.
     #[test]
     fn destructive_rm_rf_root_blocked() {
+        assert!(is_destructive_command("rm -rf /"));
+        assert!(is_destructive_command("rm -fr /"));
+        assert!(is_destructive_command("rm -r -f /"));
+        assert!(is_destructive_command("rm -rf /."));
+        assert!(is_destructive_command("rm -rf /*"));
         assert!(is_destructive_command("rm -rf /etc"));
         assert!(is_destructive_command("rm  -rf  /home"));
         assert!(is_destructive_command("rm -rf /usr/local"));
+        assert!(is_destructive_command("dd if=/dev/zero of=/dev/sda"));
+        assert!(is_destructive_command("mkfs.ext4 /dev/sda1"));
     }
 
     /// Subdirectory `rm -rf` is NOT blocked (the guard only catches root).

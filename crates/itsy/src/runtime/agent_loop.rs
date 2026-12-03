@@ -273,13 +273,11 @@ impl TurnState {
             history.push(json!({
                 "role": "tool",
                 "tool_call_id": id,
-                "content": format!(
-                    "[BLOCKED] No contract yet. Before any mutating action, call `propose_contract` \
+                "content": "[BLOCKED] No contract yet. Before any mutating action, call `propose_contract` \
                      with: (1) a short title, (2) a 2-3 sentence brief, (3) 2-6 assertions you'll verify \
                      (each one-line, testable, ≤120 chars; e.g. \"Exit code is 0 when running pytest\", \
                      \"about.md byte-for-byte matches the lost commit's version\"). Read-only tools \
-                     (read_file, search, find_files, git status/log/show, …) are still allowed."
-                ),
+                     (read_file, search, find_files, git status/log/show, …) are still allowed.",
             }));
             Some(GuardAction::Inject {
                 message: format!("blocked `{name}` — define what 'done' means first ({refused}/{MAX_REFUSALS})"),
@@ -641,9 +639,9 @@ mod tests {
         m.reset_bash_loop_after_mutation();
 
         assert!(m.bash_loop_keys.is_empty(), "bash_loop_keys must be drained");
-        assert!(m.tool_repeat_counts.get("bash:cargo test").is_none(),
+        assert!(!m.tool_repeat_counts.contains_key("bash:cargo test"),
             "bash counter must be removed (not just zeroed in a clone)");
-        assert!(m.tool_repeat_counts.get("bash:ls").is_none(),
+        assert!(!m.tool_repeat_counts.contains_key("bash:ls"),
             "second bash counter must be removed");
         // Non-bash counters are untouched — only the tracked bash keys reset.
         assert_eq!(m.tool_repeat_counts.get("read:foo.rs").copied(), Some(2),

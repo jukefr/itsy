@@ -70,12 +70,11 @@ impl StatusLine {
             let sep_w = if i == 0 { 0 } else { UnicodeWidthStr::width(dot.as_str()) };
 
             if used + sep_w + seg_w > total {
-                if i == 0 {
+                if i == 0 && total > 0 {
                     // First segment doesn't fit even alone — truncate it.
                     let avail = total.saturating_sub(1);
                     out.extend(truncate_spans(seg.spans.clone(), avail));
                     out.push(Span::raw("…"));
-                    used = total;
                 }
                 break;
             }
@@ -318,8 +317,8 @@ mod tests {
     #[test]
     fn render_respects_max_width() {
         let sl = StatusLine {
-            model: Some("m".repeat(10).into()),
-            path: Some("p".repeat(10).into()),
+            model: Some("m".repeat(10)),
+            path: Some("p".repeat(10)),
             cost_usd: 0.123,
             ..Default::default()
         };

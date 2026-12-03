@@ -1,45 +1,133 @@
-//! Endpoint allowlist with
-//! origin (scheme+host+port) comparison and metadata-service refusal.
+//! Endpoint and outbound URL SSRF guard.
+//!
+//! Uses structured [`std::net::IpAddr`] inspection (including IPv4-mapped IPv6
+//! `::ffff:0:0/96`, IPv4-compatible `::/96`, NAT64 `64:ff9b::/96`, IPv6
+//! link-local `fe80::/10`, ULA `fc00::/7`, CGNAT `100.64.0.0/10`, and AWS
+//! IPv6 metadata `fd00:ec2::254`) and origin (scheme + host + port) allowlist
+//! comparison. Closes upstream smallcode SSRF bypass #39 (`cec7894`).
 
 use std::env;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use url::Url;
+use url::{Host, Url};
 
-fn is_loopback(host: &str) -> bool {
-    let h = host.to_lowercase();
-    h == "localhost" || h == "::1" || h == "::" || h.starts_with("127.")
+/// True if `v4` is a metadata, link-local, CGNAT, unspecified, or reserved IP
+/// that must never be reached regardless of public-endpoint settings.
+pub fn is_always_blocked_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    v4.is_link_local() // 169.254.0.0/16 (includes AWS/GCP/Azure IMDS 169.254.169.254)
+        || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10 (incl. Alibaba IMDS)
+        || a == 0 // 0.0.0.0/8 (unspecified / routes to localhost on Linux)
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
 }
 
-fn is_rfc1918(host: &str) -> bool {
-    let parts: Vec<u32> = host.split('.').filter_map(|s| s.parse().ok()).collect();
-    if parts.len() != 4 {
-        return false;
+/// Extract an embedded IPv4 address from IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`), or NAT64
+/// well-known prefix (`64:ff9b::a.b.c.d`) IPv6 addresses.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
     }
-    let (a, b) = (parts[0], parts[1]);
-    a == 10
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
+    let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        ));
+    }
+    // Deprecated IPv4-compatible `::a.b.c.d` (avoid mapping `::` or `::1` as v4)
+    if !v6.is_unspecified() && !v6.is_loopback() {
+        if let Some(v4) = v6.to_ipv4() {
+            return Some(v4);
+        }
+    }
+    None
 }
 
-fn is_always_blocked(host: &str) -> bool {
-    let h = host.to_lowercase();
-    if matches!(h.as_str(), "169.254.169.254" | "fd00:ec2::254" | "[fd00:ec2::254]" | "metadata.google.internal" | "metadata") {
-        return true;
+/// True if `ip` is always blocked (metadata, link-local, unspecified, CGNAT,
+/// multicast, or an IPv6 alias wrapping such an IPv4).
+pub fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_always_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_ipv4(v6) {
+                if is_always_blocked_v4(v4) {
+                    return true;
+                }
+            }
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds_v6
+        }
     }
-    let parts: Vec<u32> = h.split('.').filter_map(|s| s.parse().ok()).collect();
-    if parts.len() == 4 {
-        let (a, b) = (parts[0], parts[1]);
-        if a == 169 && b == 254 {
-            return true;
-        }
-        if a == 100 && (64..=127).contains(&b) {
-            return true;
-        }
-        if a == 0 {
-            return true;
+}
+
+/// True if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or IPv6-wrapped loopback).
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || embedded_ipv4(v6).is_some_and(|v4| v4.is_loopback())
         }
     }
-    false
+}
+
+/// True if `ip` is RFC1918 private IPv4, IPv6 ULA (`fc00::/7`), or IPv6-wrapped RFC1918.
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => {
+            let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+            is_ula || embedded_ipv4(v6).is_some_and(|v4| v4.is_private())
+        }
+    }
+}
+
+/// True if `ip` must be blocked for general outbound web fetching (always-blocked,
+/// loopback, or private).
+pub fn is_blocked_for_web_fetch(ip: IpAddr) -> bool {
+    is_always_blocked_ip(ip) || is_loopback_ip(ip) || is_private_ip(ip)
+}
+
+fn parse_host_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    trimmed.parse::<IpAddr>().ok()
+}
+
+fn strip_trailing_dot_lower(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn is_loopback(host: &str) -> bool {
+    if let Some(ip) = parse_host_ip(host) {
+        return is_loopback_ip(ip);
+    }
+    let h = strip_trailing_dot_lower(host);
+    h == "localhost" || h.ends_with(".localhost")
+}
+
+pub fn is_rfc1918(host: &str) -> bool {
+    parse_host_ip(host).is_some_and(is_private_ip)
+}
+
+pub fn is_always_blocked(host: &str) -> bool {
+    if let Some(ip) = parse_host_ip(host) {
+        return is_always_blocked_ip(ip);
+    }
+    let h = strip_trailing_dot_lower(host);
+    matches!(
+        h.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    )
 }
 
 fn origin_of(url: &Url) -> String {
@@ -50,17 +138,39 @@ fn origin_of(url: &Url) -> String {
     }
 }
 
+/// Validate a parsed `Url` host against `is_always_blocked`.
+pub fn url_is_always_blocked(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => is_always_blocked_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_always_blocked_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(d)) => is_always_blocked(d),
+        None => true,
+    }
+}
+
+/// Validate a parsed `Url` host as loopback or private (RFC1918 / IPv6 ULA).
+pub fn url_is_local_or_private(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(v4)) => is_loopback_ip(IpAddr::V4(v4)) || is_private_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_loopback_ip(IpAddr::V6(v6)) || is_private_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(d)) => is_loopback(d) || is_rfc1918(d),
+        None => false,
+    }
+}
+
 pub fn assert_endpoint_allowed(endpoint: &str) -> Result<(), String> {
     let url = Url::parse(endpoint).map_err(|_| format!("Invalid endpoint URL: {endpoint}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(format!("Endpoint must use http(s): {endpoint}"));
     }
-    if let Some(host) = url.host_str() {
-        if is_always_blocked(host) {
-            return Err(format!("Endpoint {endpoint} targets a metadata/link-local address; refusing."));
-        }
+    if url_is_always_blocked(&url) {
+        return Err(format!(
+            "Endpoint {endpoint} targets a metadata/link-local address; refusing."
+        ));
     }
-    if env::var("LLM_ALLOW_PUBLIC_ENDPOINTS").ok().as_deref() == Some("1") {
+    if crate::settings::get().allow_public_endpoints
+        || env::var("LLM_ALLOW_PUBLIC_ENDPOINTS").ok().as_deref() == Some("1")
+    {
         return Ok(());
     }
     let allow = env::var("LLM_ENDPOINT_ALLOWLIST").unwrap_or_default();
@@ -76,13 +186,12 @@ pub fn assert_endpoint_allowed(endpoint: &str) -> Result<(), String> {
             }
         }
     }
-    let host = url.host_str().unwrap_or("");
-    if is_loopback(host) || is_rfc1918(host) {
+    if url_is_local_or_private(&url) {
         return Ok(());
     }
     Err(format!(
         "Endpoint {endpoint} is not in LLM_ENDPOINT_ALLOWLIST and is not a private host. \
-         Set LLM_ENDPOINT_ALLOWLIST=<comma-separated origins> or LLM_ALLOW_PUBLIC_ENDPOINTS=1 to permit."
+         Set `[security].allow_public_endpoints = true` or LLM_ALLOW_PUBLIC_ENDPOINTS=1 to permit."
     ))
 }
 
@@ -90,30 +199,44 @@ pub fn assert_endpoint_allowed(endpoint: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Cloud metadata addresses MUST always be blocked, regardless of any
-    /// allowlist or public-endpoints env var. This is the SSRF-blocker
-    /// contract; anything that lets these through is a critical security bug.
     #[test]
     fn aws_metadata_ip_is_always_blocked() {
         assert!(is_always_blocked("169.254.169.254"));
-        // And confirmed via the full assert_endpoint_allowed path.
         let r = assert_endpoint_allowed("http://169.254.169.254/latest/meta-data");
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("metadata"));
     }
 
-    /// GCP metadata.google.internal is blocked.
     #[test]
     fn gcp_metadata_host_is_always_blocked() {
         assert!(is_always_blocked("metadata.google.internal"));
+        assert!(is_always_blocked("metadata.google.internal."));
+        assert!(is_always_blocked("metadata.goog"));
         assert!(is_always_blocked("metadata"));
-        let r = assert_endpoint_allowed("http://metadata.google.internal/");
-        assert!(r.is_err());
+        assert!(assert_endpoint_allowed("http://metadata.google.internal/").is_err());
+        assert!(assert_endpoint_allowed("http://metadata.google.internal./").is_err());
     }
 
-    /// All 169.254.0.0/16 link-local addresses are blocked, not just the
-    /// AWS metadata IP. Anti-regression: a future tweak shouldn't narrow
-    /// this to only 169.254.169.254.
+    #[test]
+    fn ipv4_mapped_and_compat_ipv6_metadata_is_always_blocked() {
+        for url in [
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[::ffff:a9fe:a9fe]/latest/meta-data",
+            "http://[0:0:0:0:0:ffff:169.254.169.254]/",
+            "http://[::169.254.169.254]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://[::ffff:0.0.0.0]/",
+            "http://[::]/",
+            "http://[fe80::1]/",
+            "http://[fd00:ec2::254]/",
+            "http://[fd00:0ec2::254]/",
+        ] {
+            let r = assert_endpoint_allowed(url);
+            assert!(r.is_err(), "expected {url} to be blocked; got {r:?}");
+        }
+    }
+
     #[test]
     fn link_local_range_is_blocked() {
         assert!(is_always_blocked("169.254.1.2"));
@@ -121,35 +244,34 @@ mod tests {
         assert!(is_always_blocked("169.254.255.255"));
     }
 
-    /// CGNAT (100.64.0.0/10) blocked — used by some cloud-hosted metadata.
     #[test]
     fn cgnat_range_is_blocked() {
         assert!(is_always_blocked("100.64.0.1"));
         assert!(is_always_blocked("100.127.255.255"));
-        assert!(!is_always_blocked("100.63.255.255"),
-            "100.63.x is outside CGNAT range");
-        assert!(!is_always_blocked("100.128.0.1"),
-            "100.128.x is outside CGNAT range");
+        assert!(!is_always_blocked("100.63.255.255"));
+        assert!(!is_always_blocked("100.128.0.1"));
     }
 
-    /// 0.0.0.0/8 is blocked (unspecified addresses).
     #[test]
     fn zero_block_is_blocked() {
         assert!(is_always_blocked("0.0.0.0"));
         assert!(is_always_blocked("0.1.2.3"));
     }
 
-    /// Loopback variants identified correctly.
     #[test]
     fn loopback_recognition() {
         assert!(is_loopback("127.0.0.1"));
         assert!(is_loopback("127.1.1.1"));
         assert!(is_loopback("localhost"));
+        assert!(is_loopback("localhost."));
+        assert!(is_loopback("sub.localhost"));
         assert!(is_loopback("::1"));
+        assert!(is_loopback("[::1]"));
+        assert!(is_loopback("[::ffff:127.0.0.1]"));
         assert!(!is_loopback("128.0.0.1"));
+        assert!(!is_loopback("127.example.com"));
     }
 
-    /// RFC1918 ranges recognised: 10/8, 172.16-31/12, 192.168/16.
     #[test]
     fn rfc1918_recognition() {
         assert!(is_rfc1918("10.0.0.1"));
@@ -157,31 +279,34 @@ mod tests {
         assert!(is_rfc1918("172.16.0.1"));
         assert!(is_rfc1918("172.31.255.255"));
         assert!(is_rfc1918("192.168.1.1"));
+        assert!(is_rfc1918("[::ffff:10.0.0.1]"));
+        assert!(is_rfc1918("[fc00::1]"));
 
-        assert!(!is_rfc1918("172.15.0.1"), "172.15 is OUTSIDE rfc1918");
-        assert!(!is_rfc1918("172.32.0.1"), "172.32 is OUTSIDE rfc1918");
+        assert!(!is_rfc1918("172.15.0.1"));
+        assert!(!is_rfc1918("172.32.0.1"));
         assert!(!is_rfc1918("11.0.0.1"));
         assert!(!is_rfc1918("8.8.8.8"));
     }
 
-    /// Loopback endpoints are allowed without an allowlist entry — local
-    /// development is the default permitted path.
     #[test]
     fn loopback_endpoint_allowed_by_default() {
-        // Skip if env contaminates the result.
-        if env::var("LLM_ALLOW_PUBLIC_ENDPOINTS").ok().as_deref() == Some("1") { return; }
         let r = assert_endpoint_allowed("http://127.0.0.1:8080/v1");
-        assert!(r.is_ok(), "loopback must be allowed by default; got {:?}", r);
+        assert!(r.is_ok(), "IPv4 loopback must be allowed; got {r:?}");
+        let r6 = assert_endpoint_allowed("http://[::1]:8080/v1");
+        assert!(r6.is_ok(), "IPv6 loopback must be allowed; got {r6:?}");
     }
 
-    /// Invalid URLs are rejected.
+    #[test]
+    fn domain_starting_with_127_is_not_treated_as_loopback() {
+        assert!(!is_loopback("127.example.com"));
+    }
+
     #[test]
     fn invalid_url_rejected() {
         assert!(assert_endpoint_allowed("not a url").is_err());
         assert!(assert_endpoint_allowed("").is_err());
     }
 
-    /// Non-http schemes rejected.
     #[test]
     fn non_http_scheme_rejected() {
         let r = assert_endpoint_allowed("file:///etc/passwd");
@@ -189,11 +314,9 @@ mod tests {
         assert!(r.unwrap_err().contains("http(s)"));
     }
 
-    /// `origin_of` produces stable strings used for allowlist matching.
     #[test]
     fn origin_omits_default_port() {
         let u = Url::parse("https://api.example.com/v1").unwrap();
-        // Default https port (443) is None → no `:443` in origin string.
         assert_eq!(origin_of(&u), "https://api.example.com");
         let u2 = Url::parse("https://api.example.com:8443/v1").unwrap();
         assert_eq!(origin_of(&u2), "https://api.example.com:8443");

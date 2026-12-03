@@ -382,6 +382,15 @@ pub fn rehydrate(cwd: &Path) {
         set_current(None);
         return;
     };
+    if id.is_empty()
+        || id.len() > 80
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        set_current(None);
+        return;
+    }
     let file = ContractFile::for_project(cwd, &id);
     match file.load() {
         Ok(c) => set_current(Some(c)),

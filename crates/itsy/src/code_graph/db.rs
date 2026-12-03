@@ -14,6 +14,7 @@ use rusqlite::Connection;
 /// Safe to call on an already-initialised DB; each statement uses
 /// `IF NOT EXISTS`.
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;

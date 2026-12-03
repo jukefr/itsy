@@ -91,13 +91,14 @@ pub struct SnapshotManager {
 
 impl SnapshotManager {
     pub fn new(workdir: PathBuf) -> Self {
+        let canon_workdir = fs::canonicalize(&workdir).unwrap_or(workdir);
         let s = crate::settings::get();
         let snapshot_dir = s
             .snapshot_dir
             .clone()
-            .unwrap_or_else(|| crate::paths::snapshots_dir(&workdir));
+            .unwrap_or_else(|| crate::paths::snapshots_dir(&canon_workdir));
         Self {
-            workdir,
+            workdir: canon_workdir,
             snapshot_dir,
             disabled: !s.snapshot,
             auto_rollback: s.snapshot_auto_rollback,
@@ -234,8 +235,10 @@ impl SnapshotManager {
                     skipped.push((abs.clone(), "snapshot read failed"));
                 }
                 FileSnap::Absent => {
-                    if abs.exists() {
-                        if let Err(e) = fs::remove_file(abs) {
+                    if fs::symlink_metadata(abs).is_ok() {
+                        if !path_contained(&self.workdir, abs) {
+                            errors.push((abs.clone(), "refused rollback outside workdir".into()));
+                        } else if let Err(e) = fs::remove_file(abs) {
                             errors.push((abs.clone(), e.to_string()));
                         } else {
                             deleted.push(abs.clone());
@@ -243,6 +246,14 @@ impl SnapshotManager {
                     }
                 }
                 FileSnap::Content(content) => {
+                    // Reject symlinks or paths escaping `workdir` before overwriting.
+                    let is_symlink = fs::symlink_metadata(abs)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_symlink || !path_contained(&self.workdir, abs) {
+                        errors.push((abs.clone(), "refused rollback onto symlink or outside workdir".into()));
+                        continue;
+                    }
                     if let Some(parent) = abs.parent() {
                         if !parent.as_os_str().is_empty() && !parent.exists() {
                             if let Err(e) = fs::create_dir_all(parent) {

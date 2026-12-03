@@ -15,14 +15,20 @@
 //!     metadata host unless `ITSY_ALLOW_PUBLIC_ENDPOINTS=1`).
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::Serialize;
 use url::Url;
+
+use crate::runtime::providers::ssrf_guard::{
+    is_always_blocked_ip, is_blocked_for_web_fetch, url_is_always_blocked, url_is_local_or_private,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebSearchResult {
@@ -43,38 +49,111 @@ const USER_AGENT: &str = "Mozilla/5.0 (compatible; itsy/0.9)";
 
 // ── SSRF + robots ────────────────────────────────────────────────────────────
 
-fn assert_url_safe(raw: &str) -> Result<Url> {
+fn assert_url_safe_with_opts(raw: &str, allow_loopback: bool) -> Result<Url> {
     let url = Url::parse(raw).map_err(|e| anyhow!("invalid URL: {e}"))?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(anyhow!("refused: only http/https are allowed, got `{scheme}`"));
     }
-    let host = url.host_str().unwrap_or("").to_lowercase();
-    // Cloud metadata + link-local: always refuse.
-    if host == "169.254.169.254" || host == "metadata.google.internal" {
-        return Err(anyhow!("refused: cloud-metadata host"));
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(anyhow!("refused: URLs with embedded credentials are not allowed"));
     }
-    if crate::settings::get().allow_public_endpoints {
-        return Ok(url);
+    // Cloud metadata + link-local + CGNAT + unspecified + IPv4-mapped IPv6: always refuse.
+    if url_is_always_blocked(&url) {
+        return Err(anyhow!("refused: cloud-metadata/link-local host"));
     }
-    if host == "localhost" || host == "::1" || host.starts_with("127.") {
-        return Err(anyhow!("refused: loopback URL"));
-    }
-    static RFC1918: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)").expect("valid regex literal")
-    });
-    if RFC1918.is_match(&host) {
-        return Err(anyhow!("refused: RFC1918 URL"));
+    if !allow_loopback && url_is_local_or_private(&url) {
+        return Err(anyhow!("refused: loopback or private-network URL"));
     }
     Ok(url)
 }
 
+fn assert_url_safe(raw: &str) -> Result<Url> {
+    assert_url_safe_with_opts(raw, false)
+}
+
+/// DNS resolver wrapper that checks every resolved IP against the SSRF
+/// blocklist before `reqwest` connects, preventing DNS rebinding and
+/// wildcard-DNS (e.g. `169.254.169.254.nip.io`) bypasses.
+struct SafeDnsResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let mut safe_addrs = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                let ip = addr.ip();
+                let blocked = if allow_loopback {
+                    is_always_blocked_ip(ip)
+                } else {
+                    is_blocked_for_web_fetch(ip)
+                };
+                if blocked {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("SSRF blocked resolved IP {ip} for host {}", name.as_str()),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe_addrs.push(addr);
+            }
+            if safe_addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS returned no addresses for {}", name.as_str()),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn safe_redirect_policy(allow_loopback: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.error("too many redirects");
+        }
+        if let Err(e) = assert_url_safe_with_opts(attempt.url().as_str(), allow_loopback) {
+            return attempt.error(e.to_string());
+        }
+        attempt.follow()
+    })
+}
+
+fn build_safe_client(timeout: Duration, allow_loopback: bool) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(timeout)
+        .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
+        .redirect(safe_redirect_policy(allow_loopback))
+        .build()?)
+}
+
+const MAX_ROBOTS_CACHE_ENTRIES: usize = 256;
+
 static ROBOTS_CACHE: Lazy<Mutex<std::collections::HashMap<String, String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 
+fn safe_origin_key(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    match url.port() {
+        Some(port) => Some(format!("{}://{host}:{port}", url.scheme())),
+        None => Some(format!("{}://{host}", url.scheme())),
+    }
+}
+
 async fn fetch_robots(client: &reqwest::Client, url: &Url) -> String {
-    let key = format!("{}://{}", url.scheme(), url.authority());
-    if let Some(v) = ROBOTS_CACHE.lock().unwrap().get(&key).cloned() {
+    let Some(key) = safe_origin_key(url) else {
+        return String::new();
+    };
+    if let Some(v) = ROBOTS_CACHE.lock().get(&key).cloned() {
         return v;
     }
     let robots_url = format!("{key}/robots.txt");
@@ -82,7 +161,11 @@ async fn fetch_robots(client: &reqwest::Client, url: &Url) -> String {
         Ok(r) => r.text().await.unwrap_or_default(),
         Err(_) => String::new(),
     };
-    ROBOTS_CACHE.lock().unwrap().insert(key, body.clone());
+    let mut cache = ROBOTS_CACHE.lock();
+    if cache.len() >= MAX_ROBOTS_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, body.clone());
     body
 }
 
@@ -197,11 +280,7 @@ pub async fn web_search(query: &str, limit: usize) -> Result<Vec<WebSearchResult
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()?)
+    build_safe_client(Duration::from_secs(10), false)
 }
 
 async fn search_ddg(
@@ -259,9 +338,10 @@ async fn search_searxng(
     query: &str,
     limit: usize,
 ) -> Result<Vec<WebSearchResult>> {
+    let safe_base = assert_url_safe(base)?;
     let url = format!(
         "{}/search?q={}&format=json",
-        base.trim_end_matches('/'),
+        safe_base.as_str().trim_end_matches('/'),
         url_encode(query)
     );
     let body: serde_json::Value = client.get(&url).send().await?.json().await?;
@@ -313,12 +393,16 @@ pub async fn web_fetch(url: &str, timeout_secs: u64) -> Result<String> {
 }
 
 pub async fn web_fetch_page(url: &str, timeout_secs: u64) -> Result<WebPage> {
-    let safe = assert_url_safe(url)?;
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .build()?;
+    web_fetch_page_inner(url, timeout_secs, false).await
+}
+
+async fn web_fetch_page_inner(
+    url: &str,
+    timeout_secs: u64,
+    allow_loopback: bool,
+) -> Result<WebPage> {
+    let safe = assert_url_safe_with_opts(url, allow_loopback)?;
+    let client = build_safe_client(Duration::from_secs(timeout_secs), allow_loopback)?;
 
     if crate::settings::get().web_respect_robots {
         let robots = fetch_robots(&client, &safe).await;
@@ -444,11 +528,19 @@ fn extract_role_main(html: &str) -> Option<String> {
 }
 
 fn extract_by_attr(html: &str, attr: &str, value: &str) -> Option<String> {
-    let pat = format!(
-        r#"(?is)<([a-z0-9]+)[^>]+{attr}=["'][^"']*\b{value}\b[^"']*["'][^>]*>(.*?)</\1>"#
+    // Rust's `regex` crate does not support backreferences like `\1`, so match
+    // the opening tag first and then locate its matching closing tag by name.
+    let open_pat = format!(
+        r#"(?is)<([a-z0-9]+)[^>]+{attr}=["'][^"']*\b{value}\b[^"']*["'][^>]*>"#
     );
-    let re = Regex::new(&pat).ok()?;
-    re.captures(html).map(|c| c[2].to_string())
+    let open_re = Regex::new(&open_pat).ok()?;
+    let m = open_re.captures(html)?;
+    let tag = m.get(1)?.as_str();
+    let body_start = m.get(0)?.end();
+    let close_pat = format!(r"(?is)</{tag}\s*>");
+    let close_re = Regex::new(&close_pat).ok()?;
+    let close_m = close_re.find(&html[body_start..])?;
+    Some(html[body_start..body_start + close_m.start()].to_string())
 }
 
 fn score_text(s: &str) -> usize {
@@ -497,11 +589,11 @@ fn strip_tags(s: &str) -> String {
 fn html_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';') {
-                let entity = &s[i..i + semi + 1];
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with('&') {
+            if let Some(semi) = rest.find(';') {
+                let entity = &rest[..=semi];
                 let replacement = match entity {
                     "&amp;" => Some("&"),
                     "&lt;" => Some("<"),
@@ -531,8 +623,9 @@ fn html_unescape(s: &str) -> String {
                 }
             }
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -584,10 +677,20 @@ mod tests {
 
     #[test]
     fn ssrf_blocks_loopback() {
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        lock_loopback();
         assert!(assert_url_safe("http://127.0.0.1/").is_err());
+        assert!(assert_url_safe("http://[::1]/").is_err());
+        assert!(assert_url_safe("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(assert_url_safe("http://localhost./").is_err());
         assert!(assert_url_safe("http://169.254.169.254/").is_err());
+        assert!(assert_url_safe("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(assert_url_safe("http://[::ffff:a9fe:a9fe]/").is_err());
+        assert!(assert_url_safe("http://[::169.254.169.254]/").is_err());
+        assert!(assert_url_safe("http://0.0.0.0/").is_err());
+        assert!(assert_url_safe("http://100.64.0.1/").is_err());
+        assert!(assert_url_safe("http://[fe80::1]/").is_err());
+        assert!(assert_url_safe("http://[fc00::1]/").is_err());
+        assert!(assert_url_safe("http://[fd00:ec2::254]/").is_err());
+        assert!(assert_url_safe("http://user:pass@example.com/").is_err());
     }
 
     #[test]
@@ -706,20 +809,22 @@ mod tests {
 
     #[test]
     fn ssrf_rejects_metadata_hosts() {
-        // Metadata hosts are rejected REGARDLESS of allow_public_endpoints.
         assert!(assert_url_safe("http://169.254.169.254/").is_err());
         assert!(assert_url_safe("http://metadata.google.internal/").is_err());
+        assert!(assert_url_safe("http://metadata.google.internal./").is_err());
     }
 
     #[test]
     fn ssrf_rejects_rfc1918() {
-        // RFC1918 rejection depends on `allow_public_endpoints=false` —
-        // lock first, then assert.
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        lock_loopback();
         assert!(assert_url_safe("http://10.0.0.1/").is_err());
         assert!(assert_url_safe("http://192.168.1.1/").is_err());
         assert!(assert_url_safe("http://172.16.0.1/").is_err());
+        assert!(assert_url_safe("http://[::ffff:10.0.0.1]/").is_err());
+    }
+
+    #[test]
+    fn html_unescape_preserves_multibyte_utf8() {
+        assert_eq!(html_unescape("café &amp; 日本語 🚀"), "café & 日本語 🚀");
     }
 
     // ── decode_ddg_url ────────────────────────────────────────────────────
@@ -736,33 +841,15 @@ mod tests {
 
     // ── HTTP path via wiremock ─────────────────────────────────────────────
     //
-    // `assert_url_safe` rejects 127.0.0.1 by default. Use the `allow_public_endpoints`
-    // settings flag to unlock the loopback path for these tests. Serialised
-    // because the flag is process-global.
+    // Production `web_fetch` always rejects loopback/private URLs. These tests
+    // call `web_fetch_page_inner(..., allow_loopback=true)` so wiremock on
+    // 127.0.0.1 is exercised without weakening production SSRF guards.
 
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    static WEB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn unlock_loopback() {
-        crate::settings::update(|s| {
-            s.allow_public_endpoints = true;
-            s.web_respect_robots = false;
-        });
-    }
-
-    fn lock_loopback() {
-        crate::settings::update(|s| {
-            s.allow_public_endpoints = false;
-            s.web_respect_robots = false;
-        });
-    }
-
     #[tokio::test]
     async fn web_fetch_returns_extracted_content() {
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        unlock_loopback();
         let server = MockServer::start().await;
         let html = r#"<html><head><title>My Article</title>
             <meta name="description" content="A great article"></head>
@@ -772,33 +859,41 @@ mod tests {
             .mount(&server).await;
 
         let url = format!("{}/article", server.uri());
-        let r = web_fetch(&url, 5).await.expect("web_fetch should succeed");
-        assert!(r.contains("My Article"), "title must appear; got: {r}");
-        assert!(r.contains("A great article"), "description must appear; got: {r}");
-        assert!(r.contains("Body content here"), "body must appear; got: {r}");
-        lock_loopback();
+        let p = web_fetch_page_inner(&url, 5, true).await.expect("web_fetch should succeed");
+        assert!(p.title.contains("My Article"), "title must appear; got: {}", p.title);
+        assert!(p.description.contains("A great article"), "description must appear; got: {}", p.description);
+        assert!(p.text.contains("Body content here"), "body must appear; got: {}", p.text);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_blocks_redirect_to_metadata() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/bounce"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&server).await;
+
+        let url = format!("{}/bounce", server.uri());
+        let r = web_fetch_page_inner(&url, 5, true).await;
+        assert!(r.is_err(), "302 redirect to IMDS must be blocked");
     }
 
     #[tokio::test]
     async fn web_fetch_handles_404() {
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        unlock_loopback();
         let server = MockServer::start().await;
         Mock::given(method("GET")).and(path("/missing"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&server).await;
 
         let url = format!("{}/missing", server.uri());
-        let r = web_fetch(&url, 5).await;
-        // 404 still returns body; we just want no panic.
+        let r = web_fetch_page_inner(&url, 5, true).await;
         assert!(r.is_ok());
-        lock_loopback();
     }
 
     #[tokio::test]
     async fn web_fetch_respects_timeout() {
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        unlock_loopback();
         let server = MockServer::start().await;
         Mock::given(method("GET")).and(path("/slow"))
             .respond_with(ResponseTemplate::new(200)
@@ -807,19 +902,18 @@ mod tests {
             .mount(&server).await;
         let url = format!("{}/slow", server.uri());
         let started = std::time::Instant::now();
-        let r = web_fetch(&url, 1).await;
+        let r = web_fetch_page_inner(&url, 1, true).await;
         let elapsed = started.elapsed();
         assert!(r.is_err(), "must error on timeout");
         assert!(elapsed < std::time::Duration::from_secs(5),
             "timeout must fire promptly; took {elapsed:?}");
-        lock_loopback();
     }
 
     #[tokio::test]
     async fn web_fetch_rejects_unsafe_url() {
-        let _g = WEB_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        lock_loopback(); // ensure default SSRF gate is engaged
         let r = web_fetch("http://169.254.169.254/", 5).await;
-        assert!(r.is_err(), "metadata IP must always be rejected, even with mock");
+        assert!(r.is_err(), "metadata IP must always be rejected");
+        let r_loop = web_fetch("http://127.0.0.1/", 5).await;
+        assert!(r_loop.is_err(), "loopback must always be rejected by public web_fetch");
     }
 }

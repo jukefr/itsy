@@ -231,7 +231,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 let mem = shared.memory.lock();
                 itsy::model::prompts::build_full_system_prompt(
                     &snapshot.1, "explanation", &snapshot.0,
-                    &*mem, &shared.skills, &shared.plugins, &session.ro.cwd,
+                    &mem, &shared.skills, &shared.plugins, &session.ro.cwd,
                 )
             };
             let chat_ctx = ChatContext {
@@ -461,7 +461,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             let mem = shared.memory.lock();
             itsy::model::prompts::build_full_system_prompt(
                 &cfg, task_type, &hist,
-                &*mem, &shared.skills, &shared.plugins, &session.ro.cwd,
+                &mem, &shared.skills, &shared.plugins, &session.ro.cwd,
             )
         };
         let chat_ctx = ChatContext {
@@ -1268,7 +1268,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         if let Some(GuardAction::Inject { ref message }) = state.check_text_only_streak(
             content_opt.as_deref(), &mut session.mutable.lock().history,
         ) {
-            println!("  \x1b[33mM-bM-^ZM-  {message}\x1b[0m");
+            println!("  \x1b[33m\u{26a0} {message}\x1b[0m");
         }
 
         // Contract close-the-loop guard: refuse to end turn with unclosed assertions.
@@ -2133,37 +2133,49 @@ use std::io::Read;
 
 // ── MCP server mode ──────────────────────────────────────────────────────────
 
-/// Minimal MCP server speaking JSON-RPC 2.0 over stdio. Mirrors the JS
-/// `runMCP()` / `handleMCPRequest` / `handleMCPToolCall` triad.
+/// Minimal MCP server speaking JSON-RPC 2.0 over stdio.
 async fn run_mcp(session: Arc<AgentSession>) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut reader = TokioBufReader::new(stdin).lines();
     while let Ok(Some(line)) = reader.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(req) => handle_mcp_request(req, &session).await,
-            Err(_) => build_error_response(Value::Null, PARSE_ERROR, "Parse error"),
+            Err(_) => Some(build_error_response(Value::Null, PARSE_ERROR, "Parse error")),
         };
-        println!("{response}");
+        if let Some(resp) = response {
+            println!("{resp}");
+        }
     }
     Ok(())
 }
 
-async fn handle_mcp_request(request: Value, session: &AgentSession) -> Value {
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
+async fn handle_mcp_request(request: Value, session: &AgentSession) -> Option<Value> {
+    // Per JSON-RPC 2.0, notifications omit `id` and must not receive a response.
+    let id = request.get("id").cloned();
     let method = request
         .get("method")
         .and_then(|m| m.as_str())
         .unwrap_or("")
         .to_string();
-    match method.as_str() {
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+    let resp = match method.as_str() {
         "initialize" => build_initialize_response(id, env!("CARGO_PKG_VERSION")),
         "tools/list" => build_tools_list_response(id),
         "tools/call" => handle_mcp_tool_call(id, request.get("params").cloned(), session).await,
         _ => build_error_response(id, METHOD_NOT_FOUND, &format!("Unknown method: {method}")),
-    }
+    };
+    Some(resp)
 }
 
 async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentSession) -> Value {
+    use itsy::security::{safe_resolve_path, sanitize_tool_output, PathOptions};
+
     let params = params.unwrap_or(Value::Null);
     let name = params
         .get("name")
@@ -2176,8 +2188,11 @@ async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentS
     let result_text = match name.as_str() {
         "itsy_read_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            match std::fs::read_to_string(cwd.join(path)) {
-                Ok(s) => s,
+            match safe_resolve_path(path, &cwd, PathOptions::default()) {
+                Ok(safe) => match std::fs::read_to_string(&safe.full_path) {
+                    Ok(s) => sanitize_tool_output(&s),
+                    Err(e) => format!("Error: {e}"),
+                },
                 Err(e) => format!("Error: {e}"),
             }
         }
@@ -2186,48 +2201,61 @@ async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentS
             if is_destructive_command(command) {
                 "Error: destructive command blocked".into()
             } else {
-                let out = Command::new("sh")
-                    .args(["-c", command])
+                let secs = itsy::settings::get().bash_timeout.max(1) as u64;
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.args(["-c", command])
                     .current_dir(&cwd)
-                    .output();
-                match out {
-                    Ok(o) => {
+                    .kill_on_drop(true);
+                match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
+                    Ok(Ok(o)) => {
                         let combined = format!(
                             "{}{}",
                             String::from_utf8_lossy(&o.stdout),
                             String::from_utf8_lossy(&o.stderr)
                         );
-                        combined.chars().take(4000).collect()
+                        sanitize_tool_output(&combined).chars().take(4000).collect()
                     }
-                    Err(e) => format!("Error: {e}"),
+                    Ok(Err(e)) => format!("Error: {e}"),
+                    Err(_) => format!("Error: timed out after {secs}s"),
                 }
             }
         }
         "itsy_search" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            let out = Command::new("rg")
-                .args(["--line-number", "--max-count", "10", pattern, path])
-                .current_dir(&cwd)
-                .output();
-            match out {
-                Ok(o) if !o.stdout.is_empty() => {
-                    String::from_utf8_lossy(&o.stdout).chars().take(3000).collect()
+            match safe_resolve_path(path, &cwd, PathOptions::default()) {
+                Ok(safe) => {
+                    let mut cmd = tokio::process::Command::new("rg");
+                    cmd.args(["--line-number", "--max-count", "10", "-e", pattern, "--"])
+                        .arg(&safe.full_path)
+                        .current_dir(&cwd)
+                        .kill_on_drop(true);
+                    match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+                        Ok(Ok(o)) if !o.stdout.is_empty() => sanitize_tool_output(
+                            &String::from_utf8_lossy(&o.stdout),
+                        )
+                        .chars()
+                        .take(3000)
+                        .collect(),
+                        _ => "No matches".into(),
+                    }
                 }
-                _ => "No matches".into(),
+                Err(e) => format!("Error: {e}"),
             }
         }
         "itsy_patch" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
             let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
-            let full = cwd.join(path);
-            match std::fs::read_to_string(&full) {
-                Ok(content) => match apply_unique_patch(&content, old_str, new_str) {
-                    Ok(updated) => std::fs::write(&full, updated)
-                        .map(|_| format!("Patched {path}"))
-                        .unwrap_or_else(|e| format!("Error: {e}")),
-                    Err(msg) => format!("Error: {msg}"),
+            match safe_resolve_path(path, &cwd, PathOptions::default()) {
+                Ok(safe) => match std::fs::read_to_string(&safe.full_path) {
+                    Ok(content) => match apply_unique_patch(&content, old_str, new_str) {
+                        Ok(updated) => std::fs::write(&safe.full_path, updated)
+                            .map(|_| format!("Patched {path}"))
+                            .unwrap_or_else(|e| format!("Error: {e}")),
+                        Err(msg) => format!("Error: {msg}"),
+                    },
+                    Err(e) => format!("Error: {e}"),
                 },
                 Err(e) => format!("Error: {e}"),
             }
@@ -2350,7 +2378,8 @@ async fn run_eval(config: &Config, suite_name: &str) -> i32 {
 
 /// Probe the llama-server /props endpoint for the configured context window.
 /// Returns `None` when the server doesn't expose /props (non-llama backends).
-async fn probe_context_window(base_url: &str) -> Option<u32> {
+async fn probe_context_window(config: &Config) -> Option<u32> {
+    let base_url = &config.model.base_url;
     // Strip /v1 suffix — /props lives at the root of the llama.cpp HTTP server.
     let root = base_url
         .trim_end_matches('/')
@@ -2361,7 +2390,8 @@ async fn probe_context_window(base_url: &str) -> Option<u32> {
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    let headers = itsy::config::build_auth_headers(config);
+    let resp = client.get(&url).headers(headers).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2371,9 +2401,17 @@ async fn probe_context_window(base_url: &str) -> Option<u32> {
         .map(|n| n as u32)
 }
 
-fn build_session(config: Config, flags: Flags, cwd: PathBuf, mcp_bridge: Arc<McpBridge>) -> AgentSession {
+fn build_session(
+    config: Config,
+    flags: Flags,
+    cwd: PathBuf,
+    mcp_bridge: Arc<McpBridge>,
+    create_session_file: bool,
+) -> AgentSession {
     let mut session_store = SessionStore::new(cwd.clone());
-    session_store.create();
+    if create_session_file {
+        session_store.create();
+    }
 
     let mut skills = SkillManager::with_project_dir(&cwd);
     skills.load_from(&cwd);
@@ -2416,33 +2454,122 @@ fn build_session(config: Config, flags: Flags, cwd: PathBuf, mcp_bridge: Arc<Mcp
     }
 }
 
-fn make_cmd_ctx(session: &AgentSession) -> CommandCtx {
-    let shared = session.shared.read();
-    CommandCtx {
-        config: Arc::new(parking_lot::Mutex::new(shared.config.clone())), // snapshot; command writes go through settings::update()
-        history: {
-            let hist = session.mutable.lock().history.clone();
-            Arc::new(parking_lot::Mutex::new(hist))
-        },
-        memory: Arc::new(parking_lot::Mutex::new(MemoryStore::new(&session.ro.cwd))),
-        tokens: Arc::new(parking_lot::Mutex::new(shared.tokens.clone())),
-        cwd: Some(session.ro.cwd.clone()),
-        token_monitor: Some(Arc::new(parking_lot::Mutex::new(TokenMonitor::new()))),
-        sessions: { let mut s = SessionStore::new(session.ro.cwd.clone()); s.create(); Some(Arc::new(parking_lot::Mutex::new(s))) },
+/// Dispatch a slash command against live `AgentSession` state and sync any
+/// mutations (`config`, `history`, `settings`, `sessions`, `skills`, `trace`)
+/// back without holding session locks across `.await`.
+async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandResult> {
+    let cwd = session.ro.cwd.clone();
+    let (cfg_arc, mem_arc, tokens_arc, tm_arc, sessions_arc, skills_arc, plugins_arc) = {
+        let mut shared = session.shared.write();
+        (
+            Arc::new(parking_lot::Mutex::new(shared.config.clone())),
+            shared.memory.clone(),
+            Arc::new(parking_lot::Mutex::new(shared.tokens.clone())),
+            Arc::new(parking_lot::Mutex::new(std::mem::take(&mut shared.token_monitor))),
+            Arc::new(parking_lot::Mutex::new(std::mem::replace(
+                &mut shared.sessions,
+                SessionStore::new(cwd.clone()),
+            ))),
+            Arc::new(parking_lot::Mutex::new(std::mem::take(&mut shared.skills))),
+            Arc::new(parking_lot::Mutex::new(std::mem::take(&mut shared.plugins))),
+        )
+    };
+    let (hist_arc, snaps_arc, trace_arc) = {
+        let mut locked = session.mutable.lock();
+        (
+            Arc::new(parking_lot::Mutex::new(std::mem::take(&mut locked.history))),
+            Some(locked.snapshot_manager.clone()),
+            Arc::new(parking_lot::Mutex::new(std::mem::replace(
+                &mut locked.trace,
+                TraceRecorder::new(cwd.clone()),
+            ))),
+        )
+    };
+
+    let ctx = CommandCtx {
+        config: cfg_arc.clone(),
+        history: hist_arc.clone(),
+        memory: mem_arc,
+        tokens: tokens_arc,
+        cwd: Some(cwd),
+        token_monitor: Some(tm_arc.clone()),
+        sessions: Some(sessions_arc.clone()),
         multi: None,
         undo: None,
-        snapshots: None,
-        trace: Some(Arc::new(parking_lot::Mutex::new(TraceRecorder::new(session.ro.cwd.clone())))),
-        skills: { let mut s = SkillManager::with_project_dir(&session.ro.cwd); s.load_from(&session.ro.cwd); Some(Arc::new(parking_lot::Mutex::new(s))) },
-        plugins: { let mut p = PluginLoader::new(); p.load_all(&session.ro.cwd); Some(Arc::new(parking_lot::Mutex::new(p))) },
+        snapshots: snaps_arc,
+        trace: Some(trace_arc.clone()),
+        skills: Some(skills_arc.clone()),
+        plugins: Some(plugins_arc.clone()),
         lsp: None,
+    };
+
+    let res = handle_command(cmd, &ctx).await;
+    drop(ctx);
+
+    // Move live state back into `session` and keep global `settings` in sync.
+    {
+        let updated_cfg = cfg_arc.lock().clone();
+        let mut shared = session.shared.write();
+        if updated_cfg.model.name != shared.config.model.name
+            || updated_cfg.model.base_url != shared.config.model.base_url
+        {
+            itsy::settings::update(|s| {
+                s.model_name = updated_cfg.model.name.clone();
+                s.base_url = updated_cfg.model.base_url.clone();
+            });
+        }
+        shared.config = updated_cfg;
+        if let Ok(m) = Arc::try_unwrap(tm_arc) {
+            shared.token_monitor = m.into_inner();
+        }
+        if let Ok(m) = Arc::try_unwrap(sessions_arc) {
+            shared.sessions = m.into_inner();
+        }
+        if let Ok(m) = Arc::try_unwrap(skills_arc) {
+            shared.skills = m.into_inner();
+        }
+        if let Ok(m) = Arc::try_unwrap(plugins_arc) {
+            shared.plugins = m.into_inner();
+        }
     }
+    {
+        let mut locked = session.mutable.lock();
+        if let Ok(m) = Arc::try_unwrap(hist_arc) {
+            locked.history = m.into_inner();
+        }
+        if let Ok(m) = Arc::try_unwrap(trace_arc) {
+            locked.trace = m.into_inner();
+        }
+    }
+
+    res
+}
+
+fn persist_session_after_turn(session: &AgentSession) {
+    let history = session.mutable.lock().history.clone();
+    if history.is_empty() {
+        return;
+    }
+    let mut shared = session.shared.write();
+    let model = shared.config.model.name.clone();
+    let stats = shared.tokens.stats();
+    let tokens = itsy::session::persistence::TokenUsage {
+        input: stats.prompt,
+        output: stats.completion,
+        total: stats.total,
+    };
+    let meta = itsy::session::persistence::SessionMeta {
+        model: Some(model),
+        cost: stats.cost,
+        ..Default::default()
+    };
+    shared.sessions.save(&history, Some(tokens), Some(meta));
+    shared.sessions.prune();
 }
 
 // ── REPL ─────────────────────────────────────────────────────────────────────
 
 async fn run_repl(session: &AgentSession) -> Result<()> {
-    let cmd_ctx = make_cmd_ctx(session);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut input = String::new();
@@ -2469,7 +2596,7 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
             continue;
         }
         if line.starts_with('/') {
-            match handle_command(&line, &cmd_ctx).await? {
+            match run_slash_command(&line, session).await? {
                 CommandResult::Quit => break,
                 CommandResult::Print(s) => {
                     print!("{s}");
@@ -2480,6 +2607,7 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
             continue;
         }
         handle_turn(&line, session).await;
+        persist_session_after_turn(session);
     }
     Ok(())
 }
@@ -2496,7 +2624,8 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
 
     // Build the renderer and stash it on the session so executor + handle_turn
     // can route their output (diffs, tool indicators, streamed tokens).
-    let fs = Arc::new(Fullscreen::with_theme(Theme::from_env()));
+    let theme_name = session.shared.read().config.tui.theme.clone();
+    let fs = Arc::new(Fullscreen::with_theme(Theme::from_name(&theme_name)));
     {
         // Seed the status bar from the current config + cwd.
         let settings = itsy::settings::get();
@@ -2534,8 +2663,6 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
         );
     });
 
-    let cmd_ctx = make_cmd_ctx(&session);
-
     // Async dispatch loop — exits when the UI quits (channel closes) or the
     // user runs `/quit`.
     loop {
@@ -2558,7 +2685,7 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
             Err(_) => continue,           // tick — loop back for a redraw cycle
         };
         if payload.starts_with('/') {
-            match handle_command(&payload, &cmd_ctx).await {
+            match run_slash_command(&payload, &session).await {
                 Ok(CommandResult::Quit) => {
                     fs.request_quit();
                     break;
@@ -2573,6 +2700,7 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
             }
         } else {
             handle_turn(&payload, &session).await;
+            persist_session_after_turn(&session);
         }
     }
 
@@ -2603,7 +2731,9 @@ fn build_config_and_settings(cli: &Cli) -> (Config, Flags) {
         config.second_opinion.model = Some(m);
     }
     if let Some(e) = cli.second_opinion_endpoint.clone() {
-        config.second_opinion.endpoint = Some(e);
+        config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(&e));
+    } else if let Some(ref e) = config.second_opinion.endpoint {
+        config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(e));
     }
 
     if config.model.name.is_empty() {
@@ -2715,17 +2845,18 @@ fn install_timestamped_stdout() {
             let read_file = unsafe { std::fs::File::from_raw_fd(read_fd) };
             let mut writer = unsafe { std::fs::File::from_raw_fd(original_fd) };
             let mut reader = BufReader::new(read_file);
-            let mut line = String::new();
+            let mut raw_line = Vec::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                raw_line.clear();
+                match reader.read_until(b'\n', &mut raw_line) {
                     Ok(0) => break,
                     Ok(_) => {
-                        // User-facing terminal: raw line, no timestamp.
-                        let _ = write!(writer, "{line}");
+                        // User-facing terminal: raw bytes, no UTF-8 abort on binary output.
+                        let _ = writer.write_all(&raw_line);
                         let _ = writer.flush();
                         // Session log on disk: timestamped via session_log::log.
-                        itsy::session_log::log(line.trim_end_matches('\n'));
+                        let text = String::from_utf8_lossy(&raw_line);
+                        itsy::session_log::log(text.trim_end_matches('\n'));
                     }
                     Err(_) => break,
                 }
@@ -2806,15 +2937,29 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // MCP server mode short-circuits before endpoint stdout banners, McpBridge
+    // spawning, or eager session file creation so stdout stays clean JSON-RPC 2.0
+    // and recursive `itsy --mcp` fork-bombs are prevented (upstream #82).
+    if cli.mcp {
+        itsy::tools_impl::mcp_client::set_mcp_server_mode(true);
+        let mcp_bridge = Arc::new(McpBridge::new());
+        let session = Arc::new(build_session(config, flags, cwd, mcp_bridge, false));
+        return run_mcp(session).await;
+    }
+
     let _reachable = check_endpoint(&mut config).await;
 
     // Auto-detect context window from llama-server /props endpoint.
     // Falls back to the configured value when the server doesn't expose /props.
-    if let Some(n_ctx) = probe_context_window(&config.model.base_url).await {
+    if let Some(n_ctx) = probe_context_window(&config).await {
         config.context.detected_window = n_ctx;
     }
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Keep global settings in sync with the probed context window.
+    itsy::settings::update(|s| {
+        s.detected_window = config.context.detected_window;
+    });
 
     // Restore the active contract (if any) into the in-memory cache so
     // tool calls in this session see the same state as the last one.
@@ -2830,19 +2975,12 @@ async fn main() -> Result<()> {
     // Welcome banner reflects the actual state of the native code graph.
     println!("{}", tui::render_welcome(graph_ok));
 
-    let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone()));
+    let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone(), true));
 
     if cli.resume {
         if let Some(record) = session.shared.write().sessions.resume() {
             session.mutable.lock().history.extend(record.messages.iter().cloned());
         }
-    }
-
-    // MCP server mode short-circuits everything else.
-    if cli.mcp {
-        let result = run_mcp(session.clone()).await;
-        mcp_bridge.kill();
-        return result;
     }
 
     // Non-interactive: single prompt + exit.
@@ -2856,9 +2994,11 @@ async fn main() -> Result<()> {
     }
 
     // Default to the fullscreen ratatui REPL. Fall back to the classic
-    // line-based REPL when the user passes `--classic` or stdin isn't a TTY
-    // (piped input would otherwise break the alt-screen renderer).
-    let use_fullscreen = !cli.classic && io::stdin().is_terminal();
+    // line-based REPL when `--classic` / `[tui].classic` is set or stdio isn't a TTY.
+    let use_fullscreen = !cli.classic
+        && !itsy::settings::get().tui_classic
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal();
     let res = if use_fullscreen {
         run_fullscreen_repl(session.clone()).await
     } else {

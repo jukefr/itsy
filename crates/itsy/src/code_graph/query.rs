@@ -120,14 +120,18 @@ pub fn explain_symbol(conn: &Connection, symbol: &str) -> Result<Option<SymbolEx
     let (sym_id, name, kind, file, line, signature, snippet, repo) = match found {
         Some(t) => t,
         None => {
-            // Soft LIKE fallback for case-insensitive / partial match.
-            let like = format!("%{sym}%");
+            // Soft LIKE fallback for case-insensitive / partial match (preserving `_`).
+            let escaped = sym
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let like = format!("%{escaped}%");
             let row = conn
                 .query_row(
                     "SELECT s.id, s.name, s.kind, s.file, s.line, s.signature, s.snippet, r.name
                      FROM symbols s
                      JOIN repos r ON r.id = s.repo_id
-                     WHERE s.name LIKE ?1
+                     WHERE s.name LIKE ?1 ESCAPE '\\'
                      ORDER BY length(s.name) ASC
                      LIMIT 1",
                     params![like],
@@ -276,16 +280,22 @@ fn sanitize_fts_query(input: &str) -> Option<String> {
 }
 
 /// LIKE-based fallback used when an FTS query yields nothing.
+/// Escapes `%`, `_`, and `\` so `snake_case` symbol queries still match.
 fn like_fallback(conn: &Connection, query: &str, cap: u32) -> Result<Vec<SymbolHit>> {
-    let like = format!("%{}%", query.replace(['%', '_'], ""));
-    if like.len() <= 2 {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return Ok(vec![]);
     }
+    let escaped = trimmed
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{escaped}%");
     let mut stmt = conn.prepare(
         "SELECT s.name, s.kind, s.file, s.line, s.signature, s.snippet, r.name
          FROM symbols s
          JOIN repos r ON r.id = s.repo_id
-         WHERE s.name LIKE ?1 OR s.signature LIKE ?1
+         WHERE s.name LIKE ?1 ESCAPE '\\' OR s.signature LIKE ?1 ESCAPE '\\'
          ORDER BY length(s.name)
          LIMIT ?2",
     )?;

@@ -197,9 +197,9 @@ mod tests {
 
     #[test]
     fn itsy_home_override_takes_priority() {
+        let _guard = env_lock();
         let original = std::env::var("ITSY_HOME").ok();
-        // SAFETY: tests in this module are not run in parallel with the rest
-        // of the crate's env-mutating tests.
+        // SAFETY: guarded by `env_lock()` across env-mutating tests.
         unsafe { std::env::set_var("ITSY_HOME", "/tmp/itsy-test-home") };
         assert_eq!(config_dir(), PathBuf::from("/tmp/itsy-test-home"));
         match original {

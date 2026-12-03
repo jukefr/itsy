@@ -721,15 +721,11 @@ fn is_specific_error(line: &str) -> bool {
     }
 
     let lowered = line.to_lowercase();
-    if lowered.contains("traceback")
+    lowered.contains("traceback")
         || contains_phrase(&lowered, "cannot find")
         || contains_phrase(&lowered, "not found")
         || word_boundary_contains(&lowered, "undefined")
         || word_boundary_contains(&lowered, "undeclared")
-    {
-        return true;
-    }
-    false
 }
 
 fn is_generic_failure(line: &str) -> bool {
@@ -972,8 +968,8 @@ mod tests {
             duration_ms: None,
         };
 
-        // Safety: tests in this module are otherwise serial w.r.t. this var.
-        // SAFETY: std::env::set_var is unsafe in edition 2024.
+        let _guard = crate::paths::env_lock();
+        // SAFETY: guarded by `paths::env_lock()` across all env-mutating tests.
         unsafe {
             std::env::set_var("ITSY_EVIDENCE_DISABLE", "true");
         }

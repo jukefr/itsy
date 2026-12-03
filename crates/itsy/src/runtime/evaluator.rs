@@ -213,6 +213,9 @@ mod tests {
     use super::*;
     use crate::session::file_state::reset_file_state_tracker;
 
+    /// Serialize tests that mutate/reset the process-global `FileStateTracker`.
+    static TRACKER_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     // ── run_bash_with_timeout
 
     #[test]
@@ -376,6 +379,7 @@ mod tests {
 
     #[test]
     fn read_original_returns_content_when_recorded() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("test.txt");
@@ -395,6 +399,7 @@ mod tests {
 
     #[test]
     fn read_original_returns_error_when_never_read() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let s = evaluator_read_original("never_read.txt", "/tmp");
         assert!(s.contains("No original content recorded"), "got: {s}");
@@ -402,6 +407,7 @@ mod tests {
 
     #[test]
     fn read_original_truncates_at_3000_chars() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("big.txt");
@@ -417,6 +423,7 @@ mod tests {
 
     #[test]
     fn read_original_resolves_absolute_paths() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("abs.txt");
@@ -434,6 +441,7 @@ mod tests {
     /// model doesn't have to mentally diff two blobs.
     #[test]
     fn diff_from_original_shows_changed_lines() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("t.tex");
@@ -453,6 +461,7 @@ mod tests {
     /// empty string (model shouldn't have to interpret silence).
     #[test]
     fn diff_from_original_reports_no_changes_when_identical() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("same.txt");
@@ -467,6 +476,7 @@ mod tests {
     /// No baseline → explicit explanation, not a misleading empty diff.
     #[test]
     fn diff_from_original_reports_missing_baseline() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let out = evaluator_diff_from_original("/tmp/never_seen_by_session.txt", "/tmp");
         assert!(out.contains("No original content"), "expected baseline-missing message, got: {out}");
@@ -477,6 +487,7 @@ mod tests {
     /// to `record_write` in this same PR).
     #[test]
     fn diff_from_original_uses_record_write_baseline() {
+        let _guard = TRACKER_LOCK.lock();
         reset_file_state_tracker();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("patched.txt");

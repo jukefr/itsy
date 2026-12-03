@@ -32,10 +32,12 @@ impl Default for ReadTracker {
 
 impl ReadTracker {
     pub fn new() -> Self {
+        let disabled = !crate::settings::get().write_guard
+            || env::var("ITSY_WRITE_GUARD").ok().as_deref() == Some("false");
         Self {
             clean_paths: Mutex::new(HashSet::new()),
             dirty_paths: Mutex::new(HashSet::new()),
-            disabled: env::var("ITSY_WRITE_GUARD").ok().as_deref() == Some("false"),
+            disabled,
         }
     }
 

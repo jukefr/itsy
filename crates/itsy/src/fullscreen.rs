@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     event::{
-        self, Event, KeyCode, KeyEvent, KeyEventKind,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
         KeyModifiers, MouseEvent, MouseEventKind,
     },
     execute,
@@ -914,7 +914,7 @@ fn render_input<'a>(st: &'a FullscreenState) -> Paragraph<'a> {
     )
 }
 
-fn render_palette<'a>(st: &'a FullscreenState, area: Rect) -> (Paragraph<'static>, Rect) {
+fn render_palette(st: &FullscreenState, area: Rect) -> (Paragraph<'static>, Rect) {
     use crate::fullscreen_widgets::slash_overlay::{filter, render_overlay, SlashItem};
 
     // Convert the existing `CommandSpec` list into SlashItems and run the
@@ -931,7 +931,7 @@ fn render_palette<'a>(st: &'a FullscreenState, area: Rect) -> (Paragraph<'static
     // never points past the end.
     let visible_max: usize = (area.height.saturating_sub(2).clamp(3, 12)) as usize;
     let visible = matches.len().min(visible_max);
-    let sel = st.palette_selection.min(matches.len().saturating_sub(1).max(0));
+    let sel = st.palette_selection.min(matches.len().saturating_sub(1));
 
     let width = area.width.min(70);
     let lines = render_overlay(&matches, sel, width, visible_max, &st.omp_theme, &st.omp_symbols);
@@ -1002,20 +1002,49 @@ fn render_quit_confirm<'a>(area: Rect, theme: &Theme) -> (Paragraph<'a>, Rect) {
 // ─── Event loop ───────────────────────────────────────────────────────────
 
 /// Run an interactive fullscreen loop. `on_submit` is invoked when the user
+struct FullscreenTerminalGuard;
+
+impl FullscreenTerminalGuard {
+    fn restore() {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+impl Drop for FullscreenTerminalGuard {
+    fn drop(&mut self) {
+        Self::restore();
+    }
+}
+
+static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            FullscreenTerminalGuard::restore();
+            prev(info);
+        }));
+    });
+}
+
 /// presses Enter on non-slash text. `on_command` is invoked for `/...` lines.
 pub fn run_loop<F, G>(state: SharedState, mut on_submit: F, mut on_command: G) -> io::Result<()>
 where
     F: FnMut(String),
     G: FnMut(String),
 {
+    install_terminal_panic_hook();
     enable_raw_mode()?;
+    let _term_guard = FullscreenTerminalGuard;
     let mut stdout = io::stdout();
     // Note: mouse capture intentionally NOT enabled. Some terminals leak
     // partial SGR mouse-tracking bytes (e.g. "<35;50;15M") onto stdout when
     // the TUI interleaves crossterm event reads with raw `println!` writes
     // from the agent loop, leaving garbled digits on screen. PageUp/PageDown
     // cover scroll; no other interaction needs the mouse.
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend)?;
 
@@ -1126,7 +1155,11 @@ where
                 // "│ > " prefix inside the bordered input → x offset = 4.
                 let cursor_x = input_area.x + 4 + cursor_visual;
                 let cursor_y = input_area.y + 1;
-                f.set_cursor_position((cursor_x.min(area.x + area.width - 1), cursor_y));
+                let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+                let max_y = area.y.saturating_add(area.height.saturating_sub(1));
+                if area.width > 0 && area.height > 0 {
+                    f.set_cursor_position((cursor_x.min(max_x), cursor_y.min(max_y)));
+                }
 
                 // Palette overlay (above the input box).
                 if st.palette_open {
@@ -1161,6 +1194,16 @@ where
                     }
                     handle_key(key, &state, &mut on_submit, &mut on_command);
                 }
+                Event::Paste(text) => {
+                    let mut st = state.lock();
+                    if st.modal.is_none() && !st.quit_confirm {
+                        let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
+                        let pos = st.input_cursor.min(st.input.len());
+                        let pos = crate::security::truncate_utf8(&st.input, pos).len();
+                        st.input.insert_str(pos, &cleaned);
+                        st.input_cursor = pos + cleaned.len();
+                    }
+                }
                 Event::Mouse(m) => handle_mouse(m, &state),
                 Event::Resize(_, _) => { /* ratatui redraws on next iteration */ }
                 _ => {}
@@ -1169,8 +1212,8 @@ where
         Ok(())
     })();
 
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
+    drop(term);
+    drop(_term_guard);
     res
 }
 

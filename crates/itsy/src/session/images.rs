@@ -122,9 +122,10 @@ pub fn model_supports_vision(model: &str) -> bool {
 /// the terminal. Returns the absolute resolved path on success.
 pub fn detect_dropped_file(input: &str) -> Option<PathBuf> {
     let trimmed = input.trim();
-    // Strip a single pair of surrounding quotes.
-    let stripped = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    // Strip a single pair of surrounding quotes (requires at least 2 bytes).
+    let stripped = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
         &trimmed[1..trimmed.len() - 1]
     } else {

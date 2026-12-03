@@ -135,14 +135,20 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
         };
     }
     // Run verification in a temp sandbox to isolate from project files.
+    // Copy strictly to `workdir/<basename>` so absolute paths or `../`
+    // segments in `file_path` can never escape `workdir` or self-truncate
+    // `full` via `fs::copy(&full, &full)`.
     let sandbox = tempfile::tempdir().ok();
     let workdir = sandbox.as_ref().map(|s| s.path().to_path_buf()).unwrap_or_else(|| cwd.clone());
     let sandbox_file = if sandbox.is_some() {
-        let dest = workdir.join(file_path);
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
+        let fname = full
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("verify_target"));
+        let dest = workdir.join(fname);
+        if dest != full {
+            let _ = fs::copy(&full, &dest);
         }
-        let _ = fs::copy(&full, &dest);
         dest
     } else {
         full.clone()
@@ -216,30 +222,71 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
 }
 
 fn run_with_timeout(cmd: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
     let mut child = Command::new(cmd)
         .args(args)
         .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
 
     let start = std::time::Instant::now();
     loop {
         if start.elapsed() >= timeout {
             let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err("timed out".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let _ = out_handle.join();
+                let stderr = err_handle.join().unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 } else {
-                    return Err(format!("exit code: {}", status.code().unwrap_or(-1)));
+                    let detail = stderr.trim();
+                    if detail.is_empty() {
+                        return Err(format!("exit code: {}", status.code().unwrap_or(-1)));
+                    } else {
+                        return Err(format!(
+                            "exit code {}: {}",
+                            status.code().unwrap_or(-1),
+                            detail
+                        ));
+                    }
                 }
             }
             Ok(None) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
     }
 }
@@ -543,5 +590,19 @@ mod tests {
         let score = s.get_score("bash", "coding");
         assert!(score <= 0.95,
             "score must cap at 0.95, got {score}");
+    }
+
+    /// Anti-regression: verifying an absolute file path must copy into the
+    /// temp sandbox by basename and never truncate/modify the source file.
+    #[test]
+    fn verify_code_absolute_path_does_not_truncate_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sample.py");
+        let original = "def add(a, b):\n    return a + b\n";
+        std::fs::write(&file, original).unwrap();
+
+        let _res = verify_code(file.to_str().unwrap());
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(after, original, "verify_code must never truncate or overwrite the source file");
     }
 }

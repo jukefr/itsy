@@ -224,9 +224,13 @@ impl SqliteBackend {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Ensure `INSERT OR REPLACE` fires AFTER DELETE triggers so `memory_fts`
+        // does not accumulate stale orphan rows.
+        conn.pragma_update(None, "recursive_triggers", "ON")?;
 
         // Verify FTS5 is available — bundled rusqlite ships with it, but a
         // mis-built environment could be missing it. If FTS5 init fails the
@@ -362,7 +366,7 @@ impl SqliteBackend {
         let query = build_fts_query(task);
         if !query.is_empty() {
             let conn = self.conn.lock();
-            let mut stmt = conn.prepare(
+            if let Ok(mut stmt) = conn.prepare(
                 "SELECT m.id, m.type, m.title, m.content, m.tags, m.relations, m.source,
                         m.created_at, m.updated_at
                  FROM memory_objects m
@@ -370,22 +374,29 @@ impl SqliteBackend {
                  WHERE memory_fts MATCH ?1
                  ORDER BY bm25(memory_fts), m.updated_at DESC
                  LIMIT ?2",
-            )?;
-            let rows: Vec<MemoryObject> = stmt
-                .query_map(params![query, limit as i64], row_to_object)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !rows.is_empty() {
-                return Ok(rows);
+            ) {
+                if let Ok(rows) = stmt
+                    .query_map(params![query, limit as i64], row_to_object)
+                    .and_then(|iter| iter.collect::<rusqlite::Result<Vec<_>>>())
+                {
+                    if !rows.is_empty() {
+                        return Ok(rows);
+                    }
+                }
             }
         }
-        // Fallback: substring match on title / content / tags.
+        // Fallback: substring match on title / content / tags (preserves `_` via ESCAPE '\').
         let mut hits = Vec::new();
         let conn = self.conn.lock();
-        let needle = format!("%{}%", task.replace(['%', '_'], ""));
+        let escaped = task
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let needle = format!("%{escaped}%");
         let mut stmt = conn.prepare(
             "SELECT id, type, title, content, tags, relations, source, created_at, updated_at
              FROM memory_objects
-             WHERE title LIKE ?1 OR content LIKE ?1 OR tags LIKE ?1
+             WHERE title LIKE ?1 ESCAPE '\\' OR content LIKE ?1 ESCAPE '\\' OR tags LIKE ?1 ESCAPE '\\'
              ORDER BY updated_at DESC LIMIT ?2",
         )?;
         for row in stmt.query_map(params![needle, limit as i64], row_to_object)? {
@@ -429,8 +440,12 @@ fn build_fts_query(task: &str) -> String {
         }
         if seen.insert(lc.clone()) {
             // FTS5 phrase-quote each term so reserved words ("AND", "OR",
-            // "NOT", "NEAR") don't get interpreted as operators.
+            // "NOT", "NEAR") don't get interpreted as operators. Cap at 32
+            // terms so huge pasted prompts don't exceed SQLite's expression depth.
             terms.push(format!("\"{}\"", lc.replace('"', "\"\"")));
+            if terms.len() >= 32 {
+                break;
+            }
         }
     }
     terms.join(" OR ")
@@ -499,10 +514,28 @@ impl JsonBackend {
             updated_at: Utc::now().to_rfc3339(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&file) {
-            let _ = fs::write(self.mem_dir.join("index.json"), json);
+            let index_path = self.mem_dir.join("index.json");
+            let tmp_path = self.mem_dir.join(format!("index.json.tmp.{}", std::process::id()));
+            if fs::write(&tmp_path, json).is_ok() {
+                if fs::rename(&tmp_path, &index_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
         for obj in &self.objects {
-            let filename = format!("{}-{}.md", obj.kind, obj.id);
+            let safe_kind: String = obj
+                .kind
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let safe_id: String = obj
+                .id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let filename = format!("{safe_kind}-{safe_id}.md");
             let md = format!(
                 "# {}\n\nType: {}\nTags: {}\nCreated: {}\n\n{}\n",
                 obj.title,
@@ -577,7 +610,7 @@ impl JsonBackend {
                 if title_lc.contains(word) {
                     score += 3;
                 }
-                if obj.tags.iter().any(|t| t.contains(word)) {
+                if obj.tags.iter().any(|t| t.to_lowercase().contains(word)) {
                     score += 2;
                 }
             }

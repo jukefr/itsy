@@ -26,11 +26,10 @@ pub struct IndexStats {
 pub fn index_repo(conn: &mut Connection, path: &Path, name: &str) -> Result<RepoSummary> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-    // Reset any previous data for this repo name; ON DELETE CASCADE drops
-    // symbols + calls.
-    conn.execute("DELETE FROM repos WHERE name = ?1", params![name])?;
-
+    // Reset any previous data for this repo name inside the transaction so a
+    // crash or I/O error mid-index never wipes the existing graph.
     let tx = conn.transaction()?;
+    tx.execute("DELETE FROM repos WHERE name = ?1", params![name])?;
     let indexed_at = Utc::now().to_rfc3339();
     tx.execute(
         "INSERT INTO repos (name, path, indexed_at, file_count, symbol_count, languages)
@@ -316,7 +315,8 @@ fn first_line_signature(source: &str, node: &Node) -> Option<String> {
     }
     let mut s = line.to_string();
     if s.len() > 200 {
-        s.truncate(200);
+        let cut = crate::security::truncate_utf8(&s, 200).len();
+        s.truncate(cut);
         s.push('…');
     }
     Some(s)

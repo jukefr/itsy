@@ -115,16 +115,22 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
 
 async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
     if rest.is_empty() {
-        let (model_name, base_url) = {
+        let (model_name, base_url, headers) = {
             let cfg = ctx.config.lock();
-            (cfg.model.name.clone(), cfg.model.base_url.clone())
+            (
+                cfg.model.name.clone(),
+                cfg.model.base_url.clone(),
+                crate::config::build_auth_headers(&cfg),
+            )
         };
-        let mut out = format!("  Current: {}\n  Endpoint: {}\n\n", model_name, base_url);
+        let display_url = crate::config::redact_url_credentials(&base_url);
+        let mut out = format!("  Current: {}\n  Endpoint: {}\n\n", model_name, display_url);
         out.push_str("  Fetching available models... ");
 
         let url = format!("{}/models", base_url.trim_end_matches('/'));
         match reqwest::Client::new()
             .get(&url)
+            .headers(headers)
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
@@ -160,6 +166,7 @@ async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
         let new_model = rest.join(" ");
         let mut cfg = ctx.config.lock();
         cfg.model.name = new_model.clone();
+        crate::settings::update(|s| s.model_name = new_model.clone());
         format!("  ✓ Switched to {new_model}\n\n")
     }
 }
@@ -169,12 +176,17 @@ fn cmd_endpoint(ctx: &CommandCtx, rest: &[&str]) -> String {
         let cfg = ctx.config.lock();
         format!(
             "  Current: {}\n  Switch: /endpoint http://host:port/v1\n\n",
-            cfg.model.base_url
+            crate::config::redact_url_credentials(&cfg.model.base_url)
         )
     } else {
+        let normalized = crate::config::normalize_base_url(rest[0]);
         let mut cfg = ctx.config.lock();
-        cfg.model.base_url = rest[0].into();
-        format!("  ✓ Endpoint: {}\n\n", rest[0])
+        cfg.model.base_url = normalized.clone();
+        crate::settings::update(|s| s.base_url = normalized.clone());
+        format!(
+            "  ✓ Endpoint: {}\n\n",
+            crate::config::redact_url_credentials(&normalized)
+        )
     }
 }
 

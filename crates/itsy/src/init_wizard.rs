@@ -345,7 +345,7 @@ pub fn run() -> Result<ConfigFile> {
     println!();
 
     let choice = ask("  Choose provider (1-5)", "1");
-    let (_, prov) = provider_for(&choice);
+    let (provider_id, prov) = provider_for(&choice);
 
     let base_url = if prov.default_url.is_empty() {
         ask("  Base URL (e.g. http://host:port/v1)", "http://localhost:1234/v1")
@@ -499,7 +499,7 @@ pub fn run() -> Result<ConfigFile> {
     let file = ConfigFile {
         version: CURRENT_CONFIG_VERSION.into(),
         model: Some(ModelConfig {
-            provider: "openai".into(),
+            provider: provider_id.into(),
             name: model_name,
             base_url: normalized_base,
             timeout: 600,

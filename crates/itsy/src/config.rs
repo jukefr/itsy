@@ -34,12 +34,25 @@ pub struct Flags {
     pub verbose: bool,
 }
 
+fn default_provider() -> String { "openai".into() }
+fn default_base_url() -> String { "http://localhost:1234/v1".into() }
+fn default_timeout() -> u64 { 300 }
+fn default_max_budget_pct() -> u32 { 70 }
+fn default_detected_window() -> u32 { 128_000 }
+fn default_working_memory_tokens() -> u32 { 500 }
+fn default_summary_threshold() -> u32 { 200 }
+fn default_bash_timeout() -> u32 { 30 }
+fn default_theme() -> String { "dark".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
+    #[serde(default = "default_provider")]
     pub provider: String,
+    #[serde(default)]
     pub name: String,
-    #[serde(rename = "baseUrl", alias = "base_url")]
+    #[serde(rename = "baseUrl", alias = "base_url", default = "default_base_url")]
     pub base_url: String,
+    #[serde(default = "default_timeout")]
     pub timeout: u64,
     #[serde(default)]
     pub api_key: Option<String>,
@@ -47,14 +60,19 @@ pub struct ModelConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextConfig {
+    #[serde(default = "default_max_budget_pct")]
     pub max_budget_pct: u32,
+    #[serde(default = "default_detected_window")]
     pub detected_window: u32,
+    #[serde(default = "default_working_memory_tokens")]
     pub working_memory_tokens: u32,
+    #[serde(default = "default_summary_threshold")]
     pub summary_threshold: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolsConfig {
+    #[serde(default = "default_bash_timeout")]
     pub bash_timeout: u32,
     /// Tool routing mode: "direct" or "two_stage" or "auto".
     #[serde(default = "default_tool_routing")]
@@ -168,23 +186,30 @@ impl Default for FeaturesConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TuiConfig {
+    #[serde(default = "default_true")]
     pub show_token_usage: bool,
+    #[serde(default)]
     pub auto_approve: bool,
+    #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
     pub classic: bool,
 }
 
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GitConfig {
+    #[serde(default)]
     pub auto_commit: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MultiModels {
+    #[serde(default)]
     pub fast: String,
+    #[serde(default)]
     pub default: String,
+    #[serde(default)]
     pub strong: String,
 }
 
@@ -634,9 +659,30 @@ impl ConfigFile {
         body.push_str("# is honored on load and the file is rewritten in newer\n");
         body.push_str("# layouts as needed. Do not remove `version`.\n\n");
         body.push_str(&toml::to_string_pretty(self).with_context(|| "serialise config")?);
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("rename {} → {}", tmp.display(), path.display()))?;
+        let pid = std::process::id();
+        let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let tmp = path.with_extension(format!("toml.tmp.{pid}.{ts}"));
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .with_context(|| format!("create {}", tmp.display()))?;
+            if let Err(e) = f.write_all(body.as_bytes()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("write {}", tmp.display()));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("rename {} → {}", tmp.display(), path.display()));
+        }
         Ok(())
     }
 
@@ -804,12 +850,13 @@ pub fn load_config(flags: &Flags) -> Config {
         second_opinion: SecondOpinionConfig::default(),
     };
 
-    // Merge the persisted TOML file on top of defaults. If the file is
-    // missing or fails to parse, defaults stand.
+    // Merge the persisted TOML file on top of defaults. Surface parse/migration
+    // failures to stderr so users know why config.toml was skipped.
     let toml_path = crate::paths::config_file();
     if toml_path.exists() {
-        if let Ok(file) = ConfigFile::load_from_path(&toml_path) {
-            file.apply_to(&mut config);
+        match ConfigFile::load_from_path(&toml_path) {
+            Ok(file) => file.apply_to(&mut config),
+            Err(e) => eprintln!("  ⚠ Failed to load {}: {e}", toml_path.display()),
         }
     }
 
@@ -836,9 +883,11 @@ pub fn load_config(flags: &Flags) -> Config {
     config
 }
 
-/// Prepend `http://` if the URL string lacks a scheme. Trims a trailing
-/// slash so `host:port/v1/` and `host:port/v1` are equivalent. Falls back
-/// to the input unchanged when it already has a scheme.
+/// Normalize a model endpoint base URL:
+/// - Trims whitespace and trailing slashes.
+/// - Prepends `http://` when no scheme (`http://`, `https://`, `unix://`) is given.
+/// - Appends `/v1` when targeting known OpenAI-compatible local server ports
+///   (Ollama `:11434`, LM Studio `:1234`, `:11435`) with an empty path (upstream #44).
 pub fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -847,32 +896,72 @@ pub fn normalize_base_url(raw: &str) -> String {
     let has_scheme = trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("unix://");
-    if has_scheme {
+    let with_scheme = if has_scheme {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
+    };
+    if let Ok(parsed) = url::Url::parse(&with_scheme) {
+        let path = parsed.path();
+        let has_path = !path.is_empty() && path != "/";
+        if !has_path && matches!(parsed.port(), Some(11434 | 1234 | 11435)) {
+            return format!("{with_scheme}/v1");
+        }
     }
+    with_scheme
+}
+
+/// Remove any embedded `user:pass@` credentials from a URL before printing.
+pub fn redact_url_credentials(raw: &str) -> String {
+    if let Ok(mut u) = url::Url::parse(raw) {
+        if !u.username().is_empty() || u.password().is_some() {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            return u.to_string().trim_end_matches('/').to_string();
+        }
+    }
+    raw.to_string()
+}
+
+/// Select the provider-appropriate API key for `base_url`, preferring an
+/// explicit `config.model.api_key` over unrelated ambient env vars and
+/// checking URL-embedded basic auth credentials when present.
+fn resolve_auth_header(api_key: Option<&str>, base_url: &str) -> Option<String> {
+    // 1. Explicit key in config.toml wins over ambient env vars.
+    if let Some(k) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("Bearer {k}"));
+    }
+    // 2. URL-embedded basic auth (`https://user:pass@host`) → Authorization: Basic ...
+    if let Ok(u) = url::Url::parse(base_url) {
+        if !u.username().is_empty() || u.password().is_some() {
+            use base64::Engine;
+            let pair = format!("{}:{}", u.username(), u.password().unwrap_or(""));
+            let encoded = base64::engine::general_purpose::STANDARD.encode(pair.as_bytes());
+            return Some(format!("Basic {encoded}"));
+        }
+    }
+    // 3. Provider-aware ambient env var selection (avoids leaking OpenAI key to DeepSeek/Anthropic).
+    let lower = base_url.to_ascii_lowercase();
+    let env_key = if lower.contains("anthropic.com") {
+        env_str("ANTHROPIC_API_KEY")
+    } else if lower.contains("deepseek.com") {
+        env_str("DEEPSEEK_API_KEY")
+    } else if lower.contains("openrouter.ai") {
+        env_str("OPENROUTER_API_KEY").or_else(|| env_str("OPENAI_API_KEY"))
+    } else if lower.contains("api.openai.com") {
+        env_str("OPENAI_API_KEY")
+    } else {
+        env_str("OPENAI_API_KEY")
+            .or_else(|| env_str("ANTHROPIC_API_KEY"))
+            .or_else(|| env_str("DEEPSEEK_API_KEY"))
+            .or_else(|| env_str("OPENROUTER_API_KEY"))
+    };
+    env_key.map(|k| format!("Bearer {k}"))
 }
 
 /// Build auth headers for API requests (mirrors `buildAuthHeaders`).
 pub fn build_auth_headers(config: &Config) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let api_key = env_str("OPENAI_API_KEY")
-        .or_else(|| env_str("ANTHROPIC_API_KEY"))
-        .or_else(|| env_str("DEEPSEEK_API_KEY"))
-        .or_else(|| config.model.api_key.clone());
-    if let Some(k) = api_key {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {k}")) {
-            headers.insert(AUTHORIZATION, v);
-        }
-    }
-    if config.model.base_url.contains("openrouter.ai") {
-        if let Ok(v) = HeaderValue::from_str("itsy") {
-            headers.insert("X-Title", v);
-        }
-    }
-    headers
+    build_auth_headers_for(config.model.api_key.as_deref(), &config.model.base_url)
 }
 
 /// Build auth headers from explicit fields (no &Config dependency).
@@ -882,16 +971,12 @@ pub fn build_auth_headers_for(
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let key = env_str("OPENAI_API_KEY")
-        .or_else(|| env_str("ANTHROPIC_API_KEY"))
-        .or_else(|| env_str("DEEPSEEK_API_KEY"))
-        .or_else(|| api_key.map(String::from));
-    if let Some(k) = key {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {k}")) {
+    if let Some(auth) = resolve_auth_header(api_key, base_url) {
+        if let Ok(v) = HeaderValue::from_str(&auth) {
             headers.insert(AUTHORIZATION, v);
         }
     }
-    if base_url.contains("openrouter.ai") {
+    if base_url.to_ascii_lowercase().contains("openrouter.ai") {
         if let Ok(v) = HeaderValue::from_str("itsy") {
             headers.insert("X-Title", v);
         }
@@ -908,6 +993,7 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
     } else {
         ollama_host.clone()
     };
+    let display_url = redact_url_credentials(&base_url);
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -917,20 +1003,16 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
         Err(_) => return false,
     };
 
+    let headers = build_auth_headers(config);
+
     if config.model.provider == "openai" || base_url.contains("/v1") {
-        let mut req = client.get(format!("{base_url}/models"));
-        let api_key = env_str("OPENAI_API_KEY")
-            .or_else(|| env_str("ANTHROPIC_API_KEY"))
-            .or_else(|| env_str("DEEPSEEK_API_KEY"));
-        if let Some(k) = api_key {
-            req = req.bearer_auth(k);
-        }
+        let req = client.get(format!("{base_url}/models")).headers(headers);
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(data) = resp.json::<serde_json::Value>().await {
                     let models = data.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
                     if !models.is_empty() {
-                        println!("  Connected: {base_url}");
+                        println!("  Connected: {display_url}");
                         println!("  Model: {}", config.model.name);
                         let want = config.model.name.as_str();
                         let active = models
@@ -951,22 +1033,33 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
             }
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                println!("  ⚠ Cannot reach endpoint at {base_url}");
-                println!("  Check that your model server is running and accessible.");
+                println!("  ⚠ Cannot reach endpoint at {display_url} (HTTP {status})");
+                if status == 404 && !base_url.contains("/v1") {
+                    println!("  Tip: this URL has no /v1 path. Try {display_url}/v1.");
+                } else {
+                    println!("  Check that your model server is running and accessible.");
+                }
                 if status == 401 || status == 403 {
-                    println!("  Got {status} — set OPENAI_API_KEY in .env if your server requires auth.");
+                    println!("  Got {status} — set `api_key` in config.toml or export OPENAI_API_KEY.");
                 }
                 false
             }
-            Err(_) => {
-                println!("  ⚠ Cannot reach endpoint at {base_url}");
+            Err(e) => {
+                println!("  ⚠ Cannot reach endpoint at {display_url}: {e}");
                 println!("  Check that your model server is running and the URL is correct.");
                 false
             }
         }
     } else {
-        let host = ollama_host;
-        match client.get(format!("{host}/api/tags")).send().await {
+        // Remote Ollama fix (upstream #59): prefer config.model.base_url over
+        // localhost/OLLAMA_HOST, strip any trailing /v1, and carry auth headers.
+        let host = base_url
+            .trim_end_matches('/')
+            .strip_suffix("/v1")
+            .unwrap_or(base_url.trim_end_matches('/'));
+        let display_host = redact_url_credentials(host);
+        let tags_url = format!("{host}/api/tags");
+        match client.get(&tags_url).headers(headers).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let data: serde_json::Value = resp.json().await.unwrap_or_default();
                 let want = config.model.name.split(':').next().unwrap_or("");
@@ -980,14 +1073,19 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
                     })
                     .unwrap_or(false);
                 if !has_model {
-                    println!("  ⚠ Model \"{}\" not found in Ollama.", config.model.name);
+                    println!("  ⚠ Model \"{}\" not found on Ollama at {display_host}.", config.model.name);
                     println!("  Run: ollama pull {}", config.model.name);
                     return false;
                 }
                 true
             }
-            _ => {
-                println!("  ⚠ Ollama not running. Start it with: ollama serve");
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                println!("  ⚠ Ollama returned HTTP {status} from {display_host}/api/tags");
+                false
+            }
+            Err(e) => {
+                println!("  ⚠ Cannot reach Ollama at {display_host}/api/tags: {e}");
                 false
             }
         }
@@ -996,10 +1094,15 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
 
 /// Resolve which API key, if any, would be used for the current provider.
 pub fn resolve_api_key(config: &Config) -> Option<String> {
-    env_str("OPENAI_API_KEY")
+    config
+        .model
+        .api_key
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_str("OPENAI_API_KEY"))
         .or_else(|| env_str("ANTHROPIC_API_KEY"))
         .or_else(|| env_str("DEEPSEEK_API_KEY"))
-        .or_else(|| config.model.api_key.clone())
+        .or_else(|| env_str("OPENROUTER_API_KEY"))
 }
 
 /// Returns a stable map of provider → env-var name for diagnostic UI.
@@ -1269,5 +1372,56 @@ temp_adapt = true
         assert!(default_diff_ratio() > 0.0 && default_diff_ratio() <= 1.0);
         assert!(default_dedup_window() > 0);
         assert!(default_dedup_sim() > 0.0 && default_dedup_sim() <= 1.0);
+    }
+
+    #[test]
+    fn normalize_base_url_appends_v1_for_known_local_ports() {
+        assert_eq!(normalize_base_url("http://localhost:11434"), "http://localhost:11434/v1");
+        assert_eq!(normalize_base_url("localhost:11434/"), "http://localhost:11434/v1");
+        assert_eq!(normalize_base_url("http://127.0.0.1:1234"), "http://127.0.0.1:1234/v1");
+        // Existing path is preserved untouched
+        assert_eq!(normalize_base_url("http://localhost:11434/v1"), "http://localhost:11434/v1");
+        assert_eq!(normalize_base_url("http://localhost:11434/api"), "http://localhost:11434/api");
+        // Non-matching ports are untouched
+        assert_eq!(normalize_base_url("https://api.openai.com/v1"), "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn redact_url_credentials_strips_userinfo() {
+        assert_eq!(
+            redact_url_credentials("https://alice:s3cr3t@ollama.example.com:11434/v1"),
+            "https://ollama.example.com:11434/v1"
+        );
+        assert_eq!(
+            redact_url_credentials("http://localhost:8080/v1"),
+            "http://localhost:8080/v1"
+        );
+    }
+
+    #[test]
+    fn build_auth_headers_prefers_explicit_key_and_supports_basic_auth() {
+        let h_explicit = build_auth_headers_for(Some("explicit-key"), "https://user:pass@example.com/v1");
+        assert_eq!(h_explicit.get(AUTHORIZATION).unwrap(), "Bearer explicit-key");
+
+        let h_basic = build_auth_headers_for(None, "https://alice:secret@ollama.example.com/v1");
+        // base64("alice:secret") == "YWxpY2U6c2VjcmV0"
+        assert_eq!(h_basic.get(AUTHORIZATION).unwrap(), "Basic YWxpY2U6c2VjcmV0");
+    }
+
+    #[test]
+    fn partial_toml_sections_deserialize_with_defaults() {
+        let raw = r#"
+version = "2"
+[model]
+name = "qwen3-coder"
+[context]
+max_budget_pct = 80
+[tui]
+theme = "light"
+"#;
+        let parsed: ConfigFile = toml::from_str(raw).expect("partial TOML should deserialize");
+        assert_eq!(parsed.model.as_ref().unwrap().name, "qwen3-coder");
+        assert_eq!(parsed.context.as_ref().unwrap().max_budget_pct, 80);
+        assert_eq!(parsed.tui.as_ref().unwrap().theme, "light");
     }
 }

@@ -79,7 +79,19 @@ pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disa
     let is_openai_cloud =
         base_url.contains("api.openai.com") || base_url.contains("openrouter.ai");
     let is_anthropic = base_url.contains("anthropic.com") || base_url.contains("claude");
-    let is_local_llama_cpp = !is_openai_cloud && !is_anthropic;
+    // Ollama's `/v1` shim and other non-llama.cpp cloud APIs reject
+    // llama.cpp's `chat_template_kwargs` / `enable_thinking` with HTTP 400
+    // (upstream smallcode `4883b5d`). Keep local llama-server / LM Studio
+    // behaviour intact.
+    let is_ollama = base_url.contains(":11434") || base_url.contains("ollama");
+    let is_other_cloud = base_url.contains("api.deepseek.com")
+        || base_url.contains("api.groq.com")
+        || base_url.contains("api.together.xyz")
+        || base_url.contains("api.mistral.ai")
+        || base_url.contains("openai.azure.com")
+        || base_url.contains("generativelanguage.googleapis.com");
+    let is_local_llama_cpp =
+        !is_openai_cloud && !is_anthropic && !is_ollama && !is_other_cloud;
 
     let model_name = body
         .get("model")
@@ -93,8 +105,8 @@ pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disa
         None => return, // not a JSON object — nothing we can safely mutate
     };
 
-    // Anthropic-style `thinking` block. Anthropic always; local only when
-    // the model is itself a reasoning model.
+    // Anthropic-style `thinking` block. Anthropic always; local llama.cpp
+    // only when the model is itself a reasoning model.
     if is_anthropic || (is_local_llama_cpp && is_reasoning_model) {
         let thinking = if disable {
             json!({ "type": "disabled" })
@@ -104,11 +116,10 @@ pub fn apply_thinking_budget(body: &mut Value, base_url: &str, tokens: u32, disa
         body_obj.insert("thinking".to_string(), thinking);
     }
 
-    // OpenAI-style `reasoning_effort`. Only safe on reasoning models — plain
-    // gpt-4o / gpt-5.5 reject the field with HTTP 400.
-    // Note: JS sends reasoning_effort='low' even when disabled, but we omit
-    // it entirely when disabled to avoid confusing servers that don't support it.
-    if is_reasoning_model && !disable {
+    // OpenAI-style `reasoning_effort`. Never send to Anthropic (rejects with 400)
+    // or Ollama/other non-OpenAI clouds. Keep on OpenAI cloud / OpenRouter and
+    // local llama.cpp reasoning models.
+    if is_reasoning_model && !disable && (is_openai_cloud || is_local_llama_cpp) {
         let effort = if tokens <= 500 {
             "low"
         } else if tokens <= 3000 {
@@ -163,10 +174,24 @@ mod tests {
         apply_thinking_budget(&mut body, "https://api.anthropic.com/v1", 2000, false);
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 2000);
-        // Reasoning model regex matches claude-3-7 → effort is set.
-        assert_eq!(body["reasoning_effort"], "medium");
-        // Not local → no chat_template_kwargs.
+        // Anthropic rejects OpenAI's reasoning_effort and llama.cpp's chat_template_kwargs.
+        assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn ollama_and_deepseek_do_not_get_llama_cpp_fields() {
+        let mut ollama = json!({ "model": "qwen3:8b" });
+        apply_thinking_budget(&mut ollama, "http://localhost:11434/v1", 2000, false);
+        assert!(ollama.get("thinking").is_none());
+        assert!(ollama.get("chat_template_kwargs").is_none());
+        assert!(ollama.get("reasoning_effort").is_none());
+
+        let mut ds = json!({ "model": "deepseek-r1" });
+        apply_thinking_budget(&mut ds, "https://api.deepseek.com/v1", 2000, false);
+        assert!(ds.get("thinking").is_none());
+        assert!(ds.get("chat_template_kwargs").is_none());
+        assert!(ds.get("reasoning_effort").is_none());
     }
 
     #[test]

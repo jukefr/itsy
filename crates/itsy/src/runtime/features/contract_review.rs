@@ -319,11 +319,9 @@ fn normalize_for_dedup(s: &str) -> String {
                 out.push(lower);
             }
             prev_space = false;
-        } else if c.is_whitespace() || c.is_ascii_punctuation() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
+        } else if (c.is_whitespace() || c.is_ascii_punctuation()) && !prev_space {
+            out.push(' ');
+            prev_space = true;
         }
         // Non-ASCII non-alphanumeric symbols (emoji, etc.) are dropped silently.
     }

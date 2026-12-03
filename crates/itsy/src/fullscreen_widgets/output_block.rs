@@ -16,7 +16,7 @@
 //! Border color is picked from [`BlockState`] via the active [`Theme`]
 //! (accent for running/pending, dim for success, error for error, etc.).
 
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -124,6 +124,7 @@ pub fn render_output_block(opts: OutputBlock<'_>) -> Vec<Line<'static>> {
 }
 
 /// Render a single bar (`┌──[ label · meta ]──┐` / `├──[ label ]──┤` / `└──┘`).
+#[allow(clippy::too_many_arguments)]
 fn bar_line(
     left_corner: char,
     right_corner: char,
@@ -148,7 +149,7 @@ fn bar_line(
     let right_w = right_cap.chars().count();
     let label_w = label_text.as_deref().map(UnicodeWidthStr::width).unwrap_or(0);
     let fill_w = width.saturating_sub(left_w + label_w + right_w);
-    let fill: String = std::iter::repeat(horizontal).take(fill_w).collect();
+    let fill: String = std::iter::repeat_n(horizontal, fill_w).collect();
 
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(4);
     spans.push(Span::styled(cap, style));
@@ -221,7 +222,7 @@ fn wrap_content_line(
 }
 
 fn repeat_char(c: char, n: usize) -> String {
-    std::iter::repeat(c).take(n).collect()
+    std::iter::repeat_n(c, n).collect()
 }
 
 #[cfg(test)]

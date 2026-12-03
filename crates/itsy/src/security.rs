@@ -79,16 +79,47 @@ pub fn redact_value(value: &serde_json::Value) -> serde_json::Value {
 
 static SENSITIVE_PATH_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
     vec![
-        Regex::new(r"(?i)[/\\]\\.ssh[/\\]").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.aws[/\\]credentials").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.gnupg[/\\]").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.netrc$").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]etc[/\\](shadow|gshadow|sudoers)").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.password-store[/\\]").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.docker[/\\]config\.json$").expect("valid regex literal"),
-        Regex::new(r"(?i)[/\\]\\.kube[/\\]config$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.ssh(?:[/\\]|$)").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.aws[/\\](?:credentials|config)$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.gnupg(?:[/\\]|$)").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.netrc$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.npmrc$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.pypirc$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.git-credentials$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]etc[/\\](?:shadow|gshadow|sudoers(?:\.d[/\\].*)?)$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]proc[/\\][^/\\]+[/\\]environ$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.password-store(?:[/\\]|$)").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.docker[/\\]config\.json$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.kube[/\\]config$").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.config[/\\]gcloud(?:[/\\]|$)").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.azure(?:[/\\]|$)").expect("valid regex literal"),
+        Regex::new(r"(?i)[/\\]\.config[/\\]itsy[/\\](?:config\.toml|\.env)$").expect("valid regex literal"),
     ]
 });
+
+/// Truncate `s` to at most `max_bytes` bytes without splitting a UTF-8 codepoint.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Return the trailing slice of `s` of at most `max_bytes` bytes on a UTF-8 char boundary.
+pub fn tail_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
 
 pub struct SafePath {
     pub full_path: PathBuf,
@@ -136,8 +167,15 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
             return Err("home-relative paths are blocked".into());
         }
         let home = dirs::home_dir().ok_or_else(|| "no home directory".to_string())?;
-        let rest = &candidate[2..];
-        candidate = home.join(rest).to_string_lossy().into_owned();
+        let rest = candidate
+            .strip_prefix("~/")
+            .or_else(|| candidate.strip_prefix("~\\"))
+            .unwrap_or("");
+        candidate = if rest.is_empty() {
+            home.to_string_lossy().into_owned()
+        } else {
+            home.join(rest).to_string_lossy().into_owned()
+        };
     }
     if let Some(stripped) = candidate.strip_prefix("./") {
         candidate = stripped.to_string();
@@ -147,22 +185,28 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
 
     let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let candidate_path = Path::new(&candidate);
-    let full = if candidate_path.is_absolute() {
+    let raw_full = if candidate_path.is_absolute() {
         candidate_path.to_path_buf()
     } else {
         cwd.join(candidate_path)
     };
-    let full = normalize(&full);
+    let lexical = normalize(&raw_full);
+    // Resolve symlinks on the target or its deepest existing ancestor so a
+    // symlink inside `cwd` pointing to `/etc/shadow` or outside `cwd` cannot
+    // bypass either SENSITIVE_PATH_RES or `allow_outside == false`.
+    let resolved = resolve_with_symlinks(&lexical);
 
-    let full_str = full.to_string_lossy();
-    for re in SENSITIVE_PATH_RES.iter() {
-        if re.is_match(&full_str) {
-            return Err("path is sensitive (auth credentials)".into());
+    for check_path in [&lexical, &resolved] {
+        let s = check_path.to_string_lossy();
+        for re in SENSITIVE_PATH_RES.iter() {
+            if re.is_match(&s) {
+                return Err("path is sensitive (auth credentials)".into());
+            }
         }
     }
 
     if !options.allow_outside {
-        let rel = pathdiff(&full, &cwd);
+        let rel = pathdiff(&resolved, &cwd);
         if let Some(r) = &rel {
             if r.starts_with("..") || Path::new(r).is_absolute() {
                 return Err("path resolves outside project root".into());
@@ -172,11 +216,37 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
         }
     }
 
+    let full = resolved;
+    let full_str = full.to_string_lossy();
     let display = pathdiff(&full, &cwd).unwrap_or_else(|| {
         full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| full_str.to_string())
     });
 
     Ok(SafePath { full_path: full, display_path: display })
+}
+
+/// Canonicalize `path` if it exists; otherwise canonicalize the deepest existing
+/// ancestor and re-append the normalized remaining components.
+fn resolve_with_symlinks(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return normalize(&out);
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -277,4 +347,88 @@ pub fn sanitize_tool_output(input: &str) -> String {
     let stripped = strip_ansi(input);
     let redacted = redact_string(&stripped);
     redacted.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_paths_are_blocked_even_when_allow_outside_is_true() {
+        let cwd = Path::new("/tmp");
+        let opts = PathOptions { allow_outside: true, allow_home: false };
+        for p in [
+            "/home/alice/.ssh/id_rsa",
+            "/home/alice/.ssh",
+            "/home/alice/.aws/credentials",
+            "/home/alice/.aws/config",
+            "/home/alice/.gnupg/secring.gpg",
+            "/home/alice/.netrc",
+            "/home/alice/.npmrc",
+            "/home/alice/.pypirc",
+            "/home/alice/.git-credentials",
+            "/etc/shadow",
+            "/etc/gshadow",
+            "/etc/sudoers",
+            "/etc/sudoers.d/wheel",
+            "/proc/self/environ",
+            "/home/alice/.password-store/bank.gpg",
+            "/home/alice/.docker/config.json",
+            "/home/alice/.kube/config",
+            "/home/alice/.config/gcloud/credentials.db",
+            "/home/alice/.azure/accessTokens.json",
+            "/home/alice/.config/itsy/config.toml",
+            "/home/alice/.config/itsy/.env",
+        ] {
+            let res = safe_resolve_path(p, cwd, opts);
+            assert!(res.is_err(), "expected sensitive path to be blocked: {p}");
+        }
+    }
+
+    #[test]
+    fn bare_tilde_does_not_panic_when_allow_home_is_true() {
+        let cwd = Path::new("/tmp");
+        let opts = PathOptions { allow_outside: true, allow_home: true };
+        let res = safe_resolve_path("~", cwd, opts);
+        assert!(res.is_ok(), "bare ~ should resolve cleanly: {:?}", res.err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_blocked_for_both_outside_and_sensitive() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "nope").unwrap();
+
+        let link_outside = root.path().join("escape_link");
+        std::os::unix::fs::symlink(&outside_file, &link_outside).unwrap();
+
+        let strict = PathOptions { allow_outside: false, allow_home: false };
+        assert!(
+            safe_resolve_path("escape_link", root.path(), strict).is_err(),
+            "symlink outside cwd must be blocked when allow_outside=false"
+        );
+
+        let link_shadow = root.path().join("shadow_link");
+        std::os::unix::fs::symlink("/etc/shadow", &link_shadow).unwrap();
+        let loose = PathOptions { allow_outside: true, allow_home: false };
+        assert!(
+            safe_resolve_path("shadow_link", root.path(), loose).is_err(),
+            "symlink to /etc/shadow must be blocked even when allow_outside=true"
+        );
+    }
+
+    #[test]
+    fn truncate_and_tail_utf8_respect_char_boundaries() {
+        let s = "hello — world 🚀!";
+        for n in 0..=s.len() + 2 {
+            let head = truncate_utf8(s, n);
+            assert!(head.len() <= n);
+            assert!(s.starts_with(head));
+            let tail = tail_utf8(s, n);
+            assert!(tail.len() <= n);
+            assert!(s.ends_with(tail));
+        }
+    }
 }

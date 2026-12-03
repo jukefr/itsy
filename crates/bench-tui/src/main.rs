@@ -147,7 +147,9 @@ impl Default for App {
             log_scroll: usize::MAX,
             log_lines: Vec::new(),
             finished: false,
-            last_poll: Instant::now() - Duration::from_secs(60),
+            last_poll: Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now),
             last_log_trial: String::new(),
             last_log_file_count: 0,
             status_msg: None,
@@ -701,6 +703,41 @@ fn is_source_newer_than(binary_mtime: Option<std::time::SystemTime>, path: &Path
 
 // ─── Harbor subprocess ────────────────────────────────────────────────────────
 
+fn discover_workspace_root(hint: Option<&Path>) -> PathBuf {
+    if let Some(p) = hint {
+        if let Some(found) = p
+            .ancestors()
+            .find(|a| a.join("Cargo.toml").exists() && a.join("crates").exists())
+        {
+            return found.to_path_buf();
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = cwd
+            .ancestors()
+            .find(|a| a.join("Cargo.toml").exists() && a.join("crates").exists())
+        {
+            return found.to_path_buf();
+        }
+    }
+    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|a| a.join("Cargo.toml").exists() && a.join("crates").exists())
+    {
+        return manifest_root.to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = s.chars().take(keep).collect();
+    format!("{prefix}…")
+}
+
 fn build_harbor_command(
     tasks: &[String],
     model: &str,
@@ -710,7 +747,7 @@ fn build_harbor_command(
     job_name: &str,
     itsy_binary: &Path,
 ) -> std::process::Command {
-    let workspace = PathBuf::from("/workspace/itsy");
+    let workspace = discover_workspace_root(Some(itsy_binary));
     let pythonpath = workspace.join(".agents/skills/terminal-bench-2");
 
     let mut cmd = std::process::Command::new("uv");
@@ -850,11 +887,7 @@ fn render_trial_list(f: &mut Frame, app: &App, area: Rect) {
             None    => String::new(),
         };
         let max_name = (area.width as usize).saturating_sub(8);
-        let name = if t.task.len() > max_name {
-            format!("{}…", &t.task[..max_name.saturating_sub(1)])
-        } else {
-            t.task.clone()
-        };
+        let name = truncate_utf8_chars(&t.task, max_name);
 
         ListItem::new(Line::from(vec![
             Span::raw(" "),
@@ -884,11 +917,7 @@ fn render_contract(f: &mut Frame, app: &App, area: Rect, assertions: &[ContractA
             _ => ("○", DIM_COLOR),
         };
         let max_text = (area.width as usize).saturating_sub(6);
-        let text = if a.text.len() > max_text {
-            format!("{}…", &a.text[..max_text.saturating_sub(1)])
-        } else {
-            a.text.clone()
-        };
+        let text = truncate_utf8_chars(&a.text, max_text);
         ListItem::new(Line::from(vec![
             Span::raw(" "),
             Span::styled(icon, Style::default().fg(color)),
@@ -1007,18 +1036,51 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
 
 // ─── Main event loop ─────────────────────────────────────────────────────────
 
-fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    Ok(Terminal::new(CrosstermBackend::new(stdout))?)
+struct BenchTerminalGuard;
+
+impl BenchTerminalGuard {
+    fn restore() {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+    }
 }
 
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
-    Ok(())
+impl Drop for BenchTerminalGuard {
+    fn drop(&mut self) {
+        Self::restore();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.harbor_child {
+            let _ = child.try_wait();
+        }
+    }
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        BenchTerminalGuard::restore();
+        prev(info);
+    }));
+}
+
+fn setup_terminal() -> Result<(Terminal<CrosstermBackend<Stdout>>, BenchTerminalGuard)> {
+    install_panic_hook();
+    enable_raw_mode()?;
+    let guard = BenchTerminalGuard;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let term = Terminal::new(CrosstermBackend::new(stdout))?;
+    Ok((term, guard))
+}
+
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) {
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture);
+    let _ = terminal.show_cursor();
 }
 
 fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, mut app: App) -> Result<()> {
@@ -1075,25 +1137,25 @@ fn main() -> Result<()> {
             let job_name = abs.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string();
             let model = detect_model(&abs);
 
-            let mut app = App {
-                job_dir: abs,
-                job_name,
-                model,
-                started_at: Some(Instant::now()),
-                ..Default::default()
-            };
+            let mut app = App::default();
+            app.job_dir = abs;
+            app.job_name = job_name;
+            app.model = model;
+            app.started_at = Some(Instant::now());
             poll_job_dir(&mut app);
 
-            let mut terminal = setup_terminal()?;
+            let (mut terminal, _guard) = setup_terminal()?;
             let result = run_app(&mut terminal, app);
-            restore_terminal(&mut terminal)?;
+            restore_terminal(&mut terminal);
             result
         }
 
         Cmd::Run { tasks, model, attempts, concurrent, job_name, jobs_dir, itsy_binary } => {
             let binary = itsy_binary.unwrap_or_else(|| {
                 std::env::var("ITSY_BINARY").map(PathBuf::from).unwrap_or_else(|_| {
-                    PathBuf::from("/workspace/itsy/target/x86_64-unknown-linux-musl/release/itsy")
+                    let ws = discover_workspace_root(None);
+                    let musl = ws.join("target/x86_64-unknown-linux-musl/release/itsy");
+                    if musl.exists() { musl } else { ws.join("target/release/itsy") }
                 })
             });
 
@@ -1114,32 +1176,37 @@ fn main() -> Result<()> {
 
             eprintln!("Launching harbor — job: {}  dir: {}", name, job_dir.display());
 
-            let harbor_child = build_harbor_command(&tasks, &model, attempts, concurrent, &abs_jobs_dir, &name, &binary)
+            let mut harbor_child = build_harbor_command(&tasks, &model, attempts, concurrent, &abs_jobs_dir, &name, &binary)
                 .spawn()
                 .context("failed to spawn harbor")?;
 
-            // Wait for harbor to create the job directory (up to 30s for image build)
+            // Wait for harbor to create the job directory (up to 30s for image build),
+            // failing promptly if harbor exits early with an error.
             let wait_start = Instant::now();
             while !job_dir.exists() && wait_start.elapsed() < Duration::from_secs(30) {
+                if let Ok(Some(status)) = harbor_child.try_wait() {
+                    if !job_dir.exists() && !status.success() {
+                        anyhow::bail!("harbor exited early with status {status} before creating {}", job_dir.display());
+                    }
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
             if !job_dir.exists() {
                 std::fs::create_dir_all(&job_dir)?;
             }
 
-            let mut app = App {
-                job_dir,
-                job_name: name,
-                model,
-                started_at: Some(Instant::now()),
-                harbor_child: Some(harbor_child),
-                ..Default::default()
-            };
+            let mut app = App::default();
+            app.job_dir = job_dir;
+            app.job_name = name;
+            app.model = model;
+            app.started_at = Some(Instant::now());
+            app.harbor_child = Some(harbor_child);
             poll_job_dir(&mut app);
 
-            let mut terminal = setup_terminal()?;
+            let (mut terminal, _guard) = setup_terminal()?;
             let result = run_app(&mut terminal, app);
-            restore_terminal(&mut terminal)?;
+            restore_terminal(&mut terminal);
             result
         }
     }

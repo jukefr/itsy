@@ -63,7 +63,7 @@ pub fn get_skill_context(messages: &[Value], skills: &SkillManager) -> String {
     if formatted.len() > 4000 {
         format!(
             "{}\n... (skills truncated to fit context)",
-            &formatted[..4000]
+            crate::security::truncate_utf8(&formatted, 4000)
         )
     } else {
         formatted
@@ -77,7 +77,10 @@ pub fn get_plugin_prompts(plugins: &PluginLoader, task_type: Option<&str>) -> St
         return String::new();
     }
     let capped = if injection.len() > 2000 {
-        format!("{}\n... (plugin prompts truncated)", &injection[..2000])
+        format!(
+            "{}\n... (plugin prompts truncated)",
+            crate::security::truncate_utf8(&injection, 2000)
+        )
     } else {
         injection
     };

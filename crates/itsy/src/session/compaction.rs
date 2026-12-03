@@ -79,7 +79,7 @@ pub fn mid_turn_evict(history: &mut [Value]) -> u32 {
                             Value::String(s) if s.len() > 100 => {
                                 out.insert(
                                     k.clone(),
-                                    Value::String(format!("{}…", &s[..80.min(s.len())])),
+                                    Value::String(format!("{}…", crate::security::truncate_utf8(s, 80))),
                                 );
                             }
                             other => {

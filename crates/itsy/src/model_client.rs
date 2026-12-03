@@ -55,6 +55,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
 
     let mut messages = vec![json!({"role": "system", "content": ctx.system_prompt})];
     messages.extend(processed);
+    let messages = consolidate_system_messages(messages);
 
     // Adaptive temperature: bumps with repair history if enabled.
     let temperature = if ctx.temp_adapt {
@@ -99,9 +100,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let mut body = json!({
         "model": ctx.model_name,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
     });
+    apply_token_and_temp_fields(&mut body, ctx.base_url, ctx.model_name, max_tokens, temperature);
     // INTENTIONAL: only include `tools` when the list is non-empty.
     // Qwen3 via llama-server interprets `"tools": []` as "tool use
     // enabled with no tools", which still triggers the tool-call
@@ -153,7 +153,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             let redacted = crate::security::redact_string(&text);
             eprintln!(
                 "  \x1b[31m✗ API error {status}: {}\x1b[0m",
-                &redacted[..redacted.len().min(200)]
+                crate::security::truncate_utf8(&redacted, 200)
             );
             return None;
         }
@@ -272,6 +272,7 @@ pub async fn chat_completion_streaming(
 
     let mut messages = vec![json!({"role": "system", "content": ctx.system_prompt})];
     messages.extend(processed);
+    let messages = consolidate_system_messages(messages);
 
     let temperature = if ctx.temp_adapt {
         let task = ctx.current_task_type.unwrap_or("coding");
@@ -291,10 +292,9 @@ pub async fn chat_completion_streaming(
     let mut body = json!({
         "model": ctx.model_name,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
         "stream": true,
     });
+    apply_token_and_temp_fields(&mut body, ctx.base_url, ctx.model_name, max_tokens, temperature);
     if !ctx.tools.is_empty() {
         body["tools"] = json!(ctx.tools);
     }
@@ -321,8 +321,10 @@ pub async fn chat_completion_streaming(
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
         let redacted = crate::security::redact_string(&text);
-        eprintln!("  \x1b[31m✗ API error {status}: {}\x1b[0m",
-            &redacted[..redacted.len().min(200)]);
+        eprintln!(
+            "  \x1b[31m✗ API error {status}: {}\x1b[0m",
+            crate::security::truncate_utf8(&redacted, 200)
+        );
         return None;
     }
 
@@ -501,9 +503,10 @@ impl ThinkSplitter {
                     self.inside = false;
                     continue;
                 }
-                // No close tag yet — but we mustn't emit the last few bytes
-                // since they could be the start of "</think>".
-                let safe_tail = self.pending.len().saturating_sub("</think>".len() - 1);
+                // No close tag yet — hold back the last few bytes on a UTF-8
+                // char boundary since they could be the start of "</think>".
+                let raw_tail = self.pending.len().saturating_sub("</think>".len() - 1);
+                let safe_tail = crate::security::truncate_utf8(&self.pending, raw_tail).len();
                 think.push_str(&self.pending[..safe_tail]);
                 self.pending.drain(..safe_tail);
                 break;
@@ -513,8 +516,9 @@ impl ThinkSplitter {
                 self.inside = true;
                 continue;
             } else {
-                // Hold back the trailing bytes that could start "<think>".
-                let safe_tail = self.pending.len().saturating_sub("<think>".len() - 1);
+                // Hold back the trailing bytes (on a UTF-8 char boundary) that could start "<think>".
+                let raw_tail = self.pending.len().saturating_sub("<think>".len() - 1);
+                let safe_tail = crate::security::truncate_utf8(&self.pending, raw_tail).len();
                 vis.push_str(&self.pending[..safe_tail]);
                 self.pending.drain(..safe_tail);
                 break;
@@ -538,6 +542,7 @@ pub async fn stream_final_response(
     let mut messages = vec![system];
     let start = conversation.len().saturating_sub(6);
     messages.extend(conversation[start..].iter().cloned());
+    let messages = consolidate_system_messages(messages);
 
     let body = json!({
         "model": model_name,
@@ -788,11 +793,16 @@ fn extract_xml_tool_calls(msg: &mut Value) {
         tc_id += 1;
         let id = format!("call_{tc_id}");
 
-        // JSON format: {"name":"fn","arguments":{...}}
-        if let Ok(obj) = serde_json::from_str::<Value>(inner) {
+        // JSON format: {"name":"fn","arguments":{...}} (also tolerates trailing commas)
+        let parsed_obj = serde_json::from_str::<Value>(inner)
+            .or_else(|_| serde_json::from_str::<Value>(&strip_trailing_json_commas(inner)));
+        if let Ok(obj) = parsed_obj {
             if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
                 let args = obj.get("arguments").cloned().unwrap_or(json!({}));
-                let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                let args_str = match args {
+                    Value::String(s) => s,
+                    other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
+                };
                 tool_calls.push(json!({
                     "id": id,
                     "type": "function",
@@ -819,7 +829,7 @@ fn extract_xml_tool_calls(msg: &mut Value) {
                 let ve = p.find("</parameter>").unwrap_or(p.len());
                 let val = p[..ve].trim();
                 p = if ve < p.len() { &p[ve + "</parameter>".len()..] } else { "" };
-                params.insert(key.to_string(), Value::String(val.to_string()));
+                params.insert(key.to_string(), parse_xml_param_value(val));
             }
 
             if !fn_name.is_empty() {
@@ -858,6 +868,118 @@ fn extract_xml_tool_calls(msg: &mut Value) {
             obj.insert("content".into(), Value::String(clean));
         }
     }
+}
+
+/// Collapse all `role: "system"` messages into a single leading message at
+/// index 0 (preserving order and deduplicating consecutive identical blocks).
+///
+/// Strict Jinja chat templates (Qwen3 / Mistral / Gemma under `llama-server
+/// --jinja`) return HTTP 400 when a `system` message appears past index 0.
+/// No-op when there is at most one `system` message already at index 0.
+/// Ports upstream smallcode #62 (`e923c9d`).
+pub fn consolidate_system_messages(messages: Vec<Value>) -> Vec<Value> {
+    let sys_count = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        .count();
+    let first_is_system = messages
+        .first()
+        .and_then(|m| m.get("role").and_then(|r| r.as_str()))
+        == Some("system");
+    if sys_count == 0 || (sys_count == 1 && first_is_system) {
+        return messages;
+    }
+
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if msg.get("role").and_then(|r| r.as_str()) == Some("system") {
+            let content = msg
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .trim();
+            if !content.is_empty() && sys_parts.last().map(|s| s.as_str()) != Some(content) {
+                sys_parts.push(content.to_string());
+            }
+        } else {
+            rest.push(msg);
+        }
+    }
+
+    if sys_parts.is_empty() {
+        return rest;
+    }
+    let mut out = Vec::with_capacity(rest.len() + 1);
+    out.push(json!({"role": "system", "content": sys_parts.join("\n\n")}));
+    out.extend(rest);
+    out
+}
+
+/// Apply `max_tokens` / `max_completion_tokens` and `temperature` according to
+/// OpenAI cloud reasoning-model requirements (`o1`, `o3`, `o4`, `gpt-5` reject
+/// `max_tokens` and custom `temperature` with HTTP 400). Local servers and
+/// other providers receive standard `max_tokens` + `temperature`.
+fn apply_token_and_temp_fields(
+    body: &mut Value,
+    base_url: &str,
+    model_name: &str,
+    max_tokens: u32,
+    temperature: f64,
+) {
+    let url_lower = base_url.to_ascii_lowercase();
+    let model_lower = model_name.to_ascii_lowercase();
+    let is_openai_cloud = url_lower.contains("api.openai.com");
+    let is_openai_reasoning = is_openai_cloud
+        && (model_lower.starts_with("o1")
+            || model_lower.starts_with("o3")
+            || model_lower.starts_with("o4")
+            || model_lower.starts_with("gpt-5")
+            || model_lower.contains("/o1")
+            || model_lower.contains("/o3")
+            || model_lower.contains("/o4"));
+    if is_openai_reasoning {
+        body["max_completion_tokens"] = json!(max_tokens);
+    } else {
+        body["temperature"] = json!(temperature);
+        body["max_tokens"] = json!(max_tokens);
+    }
+}
+
+fn strip_trailing_json_commas(input: &str) -> String {
+    static TRAILING_COMMA_RE: once_cell::sync::Lazy<regex::Regex> =
+        once_cell::sync::Lazy::new(|| {
+            regex::Regex::new(r",(\s*[}\]])").expect("valid regex literal")
+        });
+    TRAILING_COMMA_RE.replace_all(input, "$1").into_owned()
+}
+
+fn parse_xml_param_value(val: &str) -> Value {
+    if val == "true" {
+        return Value::Bool(true);
+    }
+    if val == "false" {
+        return Value::Bool(false);
+    }
+    if (val.starts_with('{') && val.ends_with('}'))
+        || (val.starts_with('[') && val.ends_with(']'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(val) {
+            return parsed;
+        }
+    }
+    if !val.is_empty()
+        && !val.starts_with('0')
+        && (val.chars().all(|c| c.is_ascii_digit())
+            || (val.starts_with('-')
+                && val.len() > 1
+                && val[1..].chars().all(|c| c.is_ascii_digit())))
+    {
+        if let Ok(n) = val.parse::<i64>() {
+            return Value::Number(n.into());
+        }
+    }
+    Value::String(val.to_string())
 }
 
 /// Build the canonical system prompt used by [`chat_completion`].
@@ -1110,7 +1232,7 @@ mod tests {
             .up_to_n_times(1)
             .mount(&server).await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -1169,7 +1291,7 @@ mod tests {
         // Match a POST whose body does NOT contain "tools".
         Mock::given(method("POST")).and(path("/chat/completions"))
             .and(wiremock::matchers::body_partial_json(json!({"model":"test-model"})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -1190,7 +1312,7 @@ mod tests {
     async fn chat_completion_includes_tools_when_list_non_empty() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -1211,7 +1333,7 @@ mod tests {
     async fn chat_completion_sends_bearer_token() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -1501,6 +1623,91 @@ mod tests {
         let convo = vec![json!({"role":"user","content":"x"})];
         let r = chat_completion_streaming(&chat_ctx(&server.uri(), vec![], &convo), |_| {}).await;
         assert!(r.is_none());
+    }
+
+    #[test]
+    fn consolidate_system_messages_merges_and_dedups() {
+        let msgs = vec![
+            json!({"role": "system", "content": "sys A"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "system", "content": "sys A"}),
+            json!({"role": "system", "content": "sys B"}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        let out = consolidate_system_messages(msgs);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["role"], "system");
+        assert_eq!(out[0]["content"], "sys A\n\nsys B");
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[2]["role"], "assistant");
+    }
+
+    #[test]
+    fn consolidate_system_messages_noop_for_single_leading_system() {
+        let msgs = vec![
+            json!({"role": "system", "content": "only"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let out = consolidate_system_messages(msgs.clone());
+        assert_eq!(out, msgs);
+    }
+
+    #[test]
+    fn think_splitter_handles_multibyte_utf8_across_chunks() {
+        let mut s = ThinkSplitter::default();
+        let mut thinking = String::new();
+        let mut content = String::new();
+        for chunk in ["日本語", "テスト<thi", "nk>考え中🚀</th", "ink>答え✨"] {
+            let (vis, th) = s.feed(chunk);
+            content.push_str(&vis);
+            thinking.push_str(&th);
+        }
+        let (vis, th) = s.flush();
+        content.push_str(&vis);
+        thinking.push_str(&th);
+        assert_eq!(thinking, "考え中🚀");
+        assert_eq!(content, "日本語テスト答え✨");
+    }
+
+    #[test]
+    fn extract_xml_tool_calls_handles_string_args_trailing_commas_and_typed_params() {
+        // Double-encoded string arguments + trailing comma
+        let mut msg = json!({
+            "role": "assistant",
+            "content": "<tool_call>{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\",}</tool_call>"
+        });
+        extract_xml_tool_calls(&mut msg);
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.rs\"}");
+
+        // Typed XML <parameter> values
+        let mut msg2 = json!({
+            "role": "assistant",
+            "content": "<tool_call><function=read_file><parameter=path>a.rs</parameter><parameter=start_line>10</parameter><parameter=flag>true</parameter></function></tool_call>"
+        });
+        extract_xml_tool_calls(&mut msg2);
+        let args: Value = serde_json::from_str(
+            msg2["tool_calls"][0]["function"]["arguments"].as_str().unwrap()
+        ).unwrap();
+        assert_eq!(args["path"], "a.rs");
+        assert_eq!(args["start_line"], 10);
+        assert_eq!(args["flag"], true);
+    }
+
+    #[test]
+    fn apply_token_and_temp_fields_uses_max_completion_tokens_for_openai_reasoning() {
+        let mut body = json!({});
+        apply_token_and_temp_fields(&mut body, "https://api.openai.com/v1", "o3-mini", 4096, 0.2);
+        assert_eq!(body["max_completion_tokens"], 4096);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+
+        let mut local_body = json!({});
+        apply_token_and_temp_fields(&mut local_body, "http://localhost:8080/v1", "o3-local", 4096, 0.2);
+        assert_eq!(local_body["max_tokens"], 4096);
+        assert_eq!(local_body["temperature"], 0.2);
     }
 }
 

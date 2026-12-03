@@ -9,7 +9,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,18 +153,19 @@ pub fn export(session: &Value, format: ShareFormat) -> String {
     }
 }
 
-/// Write a rendered transcript to `output_path` with `0600` permissions.
+/// Write a rendered transcript to `output_path` with `0600` permissions set
+/// atomically at creation time (no TOCTOU window).
 pub fn export_to_file(session: &Value, output_path: &Path, format: ShareFormat) -> std::io::Result<PathBuf> {
     let body = export(session, format);
-    let mut f = fs::File::create(output_path)?;
-    f.write_all(body.as_bytes())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(output_path)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(output_path, perms)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(output_path)?;
+    f.write_all(body.as_bytes())?;
     Ok(output_path.to_path_buf())
 }
 
@@ -180,15 +180,23 @@ pub fn export_messages_markdown(messages: &[Value]) -> String {
 /// binary to be on PATH and authenticated.
 pub fn export_to_gist(session: &Value) -> GistResult {
     let safe_id = sanitize_id(session.get("id").and_then(|v| v.as_str()).unwrap_or(""));
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_millis();
-    let tmp_file = std::env::temp_dir().join(format!("itsy-session-{}-{}.md", safe_id, now_ms));
-
-    if let Err(e) = export_to_file(session, &tmp_file, ShareFormat::Markdown) {
+    let body = export(session, ShareFormat::Markdown);
+    let prefix = format!("itsy-session-{safe_id}-");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(".md");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut tmp = match builder.tempfile() {
+        Ok(f) => f,
+        Err(e) => return GistResult { success: false, url: None, error: Some(redact_string(&e.to_string())) },
+    };
+    if let Err(e) = tmp.write_all(body.as_bytes()) {
         return GistResult { success: false, url: None, error: Some(redact_string(&e.to_string())) };
     }
+    let tmp_path = tmp.path().to_path_buf();
 
     let raw_title = session.get("title").and_then(|v| v.as_str()).unwrap_or("untitled");
     let title_truncated: String = raw_title.chars().take(80).collect();
@@ -198,14 +206,13 @@ pub fn export_to_gist(session: &Value) -> GistResult {
         .args([
             "gist",
             "create",
-            tmp_file.to_string_lossy().as_ref(),
+            tmp_path.to_string_lossy().as_ref(),
             "--desc",
             &desc,
-            "--public",
         ])
         .output();
 
-    let _ = fs::remove_file(&tmp_file);
+    drop(tmp);
 
     match output {
         Ok(out) if out.status.success() => {

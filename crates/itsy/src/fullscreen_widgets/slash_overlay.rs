@@ -94,23 +94,21 @@ fn score_match(hay: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
                 break;
             }
         }
-        match found {
-            Some(i) => {
-                if first_match.is_none() { first_match = Some(i); }
-                score += 10;
-                if let Some(last) = last_idx {
-                    let gap = i.saturating_sub(last).saturating_sub(1);
-                    if gap == 0 {
-                        score += 5; // contiguous
-                    } else {
-                        score -= gap as i32;
-                    }
-                }
-                last_idx = Some(i);
-                indices.push(i);
-            }
-            None => return None,
+        let i = found?;
+        if first_match.is_none() {
+            first_match = Some(i);
         }
+        score += 10;
+        if let Some(last) = last_idx {
+            let gap = i.saturating_sub(last).saturating_sub(1);
+            if gap == 0 {
+                score += 5; // contiguous
+            } else {
+                score -= gap as i32;
+            }
+        }
+        last_idx = Some(i);
+        indices.push(i);
     }
 
     if first_match == Some(0) {

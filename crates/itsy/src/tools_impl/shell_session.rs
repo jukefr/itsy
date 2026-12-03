@@ -40,9 +40,10 @@ pub struct ShellOptions {
 
 impl Default for ShellOptions {
     fn default() -> Self {
+        let secs = crate::settings::get().bash_timeout.max(1) as u64;
         Self {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            timeout: Duration::from_secs(30),
+            timeout: Duration::from_secs(secs),
             contain_cwd: crate::settings::get().shell_contain,
             max_output_bytes: 1024 * 1024,
         }
@@ -73,6 +74,7 @@ struct Inner {
 pub struct ShellSession {
     options: ShellOptions,
     root_dir: PathBuf,
+    run_lock: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
     notify: Arc<Notify>,
 }
@@ -83,6 +85,7 @@ impl ShellSession {
         Self {
             options,
             root_dir,
+            run_lock: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 proc: None,
                 stdin: None,
@@ -96,6 +99,11 @@ impl ShellSession {
 
     /// Spawn (or respawn) the persistent shell. Idempotent.
     pub async fn start(self: &Arc<Self>) -> bool {
+        let _guard = self.run_lock.lock().await;
+        self.start_locked().await
+    }
+
+    async fn start_locked(self: &Arc<Self>) -> bool {
         {
             let inner = self.inner.lock();
             if inner.proc.is_some() && !inner.dead {
@@ -117,6 +125,7 @@ impl ShellSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
         {
             Ok(c) => c,
@@ -138,6 +147,10 @@ impl ShellSession {
 
         {
             let mut inner = self.inner.lock();
+            if let Some(mut old) = inner.proc.take() {
+                let _ = old.start_kill();
+                let _ = old.try_wait();
+            }
             inner.proc = Some(child);
             inner.stdin = Some(stdin);
             inner.buffer.clear();
@@ -159,26 +172,29 @@ impl ShellSession {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut buf = BufReader::new(reader);
-            let mut line = String::new();
+            let mut raw = Vec::new();
             loop {
-                line.clear();
-                let n = match buf.read_line(&mut line).await {
+                raw.clear();
+                match buf.read_until(b'\n', &mut raw).await {
                     Ok(0) => break,
-                    Ok(n) => n,
+                    Ok(_) => {}
                     Err(_) => break,
-                };
-                let _ = n;
+                }
+                let line = String::from_utf8_lossy(&raw);
                 let Some(strong) = weak.upgrade() else { break };
                 {
                     let mut inner = strong.inner.lock();
                     inner.buffer.push_str(&line);
                     // Hard cap on buffered output (4x the configured max).
-                    // Trim from the start, keep the tail intact so we don't
-                    // slice through an in-flight sentinel.
+                    // Trim from the start on a UTF-8 char boundary, keeping
+                    // the tail intact so we don't slice through a sentinel.
                     let cap = strong.options.max_output_bytes.saturating_mul(4);
                     if inner.buffer.len() > cap {
                         let keep = strong.options.max_output_bytes.saturating_mul(2);
-                        let start = inner.buffer.len() - keep;
+                        let mut start = inner.buffer.len().saturating_sub(keep);
+                        while start < inner.buffer.len() && !inner.buffer.is_char_boundary(start) {
+                            start += 1;
+                        }
                         inner.buffer = inner.buffer.split_off(start);
                     }
                 }
@@ -186,7 +202,8 @@ impl ShellSession {
                 strong.notify.notify_waiters();
             }
             if let Some(strong) = weak.upgrade() {
-                strong.inner.lock().dead = true;
+                // Fail any waiting commands promptly instead of stalling until timeout.
+                strong.kill_and_reset("shell exited");
                 strong.notify.notify_waiters();
             }
         });
@@ -202,12 +219,16 @@ impl ShellSession {
             }
         }
 
+        // Serialize command execution so concurrent calls cannot spawn
+        // duplicate shells or race on stdin/queue ordering.
+        let _run_guard = self.run_lock.lock().await;
+
         // Lazy / auto-restart.
         let need_start = {
             let inner = self.inner.lock();
             inner.dead || inner.proc.is_none() || inner.stdin.is_none()
         };
-        if need_start && !self.start().await {
+        if need_start && !self.start_locked().await {
             return ShellResult {
                 exit_code: -1,
                 error: Some("shell unavailable".into()),
@@ -231,17 +252,21 @@ impl ShellSession {
         if let Some(mut s) = stdin_taken.take() {
             let write_res = s.write_all(wrapped.as_bytes()).await;
             let flush_res = s.flush().await;
-            self.inner.lock().stdin = Some(s);
             if write_res.is_err() || flush_res.is_err() {
+                // Pipe broken (e.g. EPIPE): do not put broken stdin back; reset shell so next call respawns.
+                drop(s);
                 self.evict_sentinel(&sentinel);
+                self.kill_and_reset("write failed — shell reset");
                 return ShellResult {
                     exit_code: -1,
                     error: Some("write failed".into()),
                     ..Default::default()
                 };
             }
+            self.inner.lock().stdin = Some(s);
         } else {
             self.evict_sentinel(&sentinel);
+            self.kill_and_reset("no stdin — shell reset");
             return ShellResult {
                 exit_code: -1,
                 error: Some("no stdin".into()),
@@ -346,6 +371,7 @@ impl ShellSession {
         let mut inner = self.inner.lock();
         if let Some(mut child) = inner.proc.take() {
             let _ = child.start_kill();
+            let _ = child.try_wait();
         }
         inner.stdin = None;
         inner.buffer.clear();

@@ -176,7 +176,10 @@ async fn chat(rendered: &str, timeout: Duration) -> Result<String> {
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("API {status}: {}", &text[..text.len().min(200)]));
+        return Err(anyhow!(
+            "API {status}: {}",
+            crate::security::truncate_utf8(&text, 200)
+        ));
     }
     let data: Value = res.json().await?;
     let content = data
@@ -229,7 +232,10 @@ pub async fn call_prompt_with_endpoint(
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("API {status}: {}", &text[..text.len().min(200)]));
+        return Err(anyhow!(
+            "API {status}: {}",
+            crate::security::truncate_utf8(&text, 200)
+        ));
     }
     let data: Value = res.json().await?;
     let content = data

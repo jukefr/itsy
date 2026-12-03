@@ -91,9 +91,12 @@ pub struct SkillManager {
     pub skills: Vec<Skill>,
 }
 
-static FRONTMATTER_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?s)^---\n(.*?)\n---\n(.*)$").expect("valid regex literal"));
+static FRONTMATTER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n(.*)|$)").expect("valid regex literal")
+});
 static META_LINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(\w+):\s*(.+)$").expect("valid regex literal"));
+
+const IGNORED_SKILL_FILES: &[&str] = &["readme.md", "changelog.md", "license.md", "contributing.md"];
 
 impl SkillManager {
     pub fn new() -> Self {
@@ -107,7 +110,14 @@ impl SkillManager {
     }
 
     fn skill_dirs(&self) -> Vec<PathBuf> {
-        vec![crate::paths::skills_dir()]
+        let mut dirs = vec![crate::paths::skills_dir()];
+        for sub in [".itsy/skills", ".agents/skills", ".claude/skills"] {
+            let candidate = self.project_dir.join(sub);
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+        dirs
     }
 
     /// Backward-compatible alias for old API. Resets the project dir and reloads.
@@ -128,14 +138,34 @@ impl SkillManager {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
+                if path.is_dir() {
+                    // Support nested Claude Code / itsy layout: `<dir>/<name>/SKILL.md`
+                    let skill_md = path.join("SKILL.md");
+                    if skill_md.is_file() {
+                        if let Ok(content) = fs::read_to_string(&skill_md) {
+                            let fallback_name = path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "skill".into());
+                            if let Some(skill) = parse_skill(&content, &fallback_name, &skill_md) {
+                                self.skills.retain(|s| s.name != skill.name);
+                                self.skills.push(skill);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                let filename = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                if IGNORED_SKILL_FILES.contains(&filename.to_ascii_lowercase().as_str()) {
                     continue;
                 }
                 let content = match fs::read_to_string(&path) {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
-                let filename = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                 if let Some(skill) = parse_skill(&content, &filename, &path) {
                     // Replace existing skill with same name (project overrides global).
                     self.skills.retain(|s| s.name != skill.name);
@@ -259,6 +289,7 @@ impl SkillManager {
 }
 
 fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let stem = filename.trim_end_matches(".md").to_string();
     if let Some(caps) = FRONTMATTER_RE.captures(content) {
         let frontmatter = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -270,6 +301,7 @@ fn parse_skill(content: &str, filename: &str, path: &Path) -> Option<Skill> {
         let mut description = String::new();
 
         for line in frontmatter.lines() {
+            let line = line.trim_end_matches('\r');
             if let Some(m) = META_LINE_RE.captures(line) {
                 let key = m.get(1).unwrap().as_str();
                 let value = m.get(2).unwrap().as_str().trim();
@@ -327,6 +359,27 @@ mod tests {
         assert_eq!(s.trigger, Trigger::Match);
         assert_eq!(s.keywords, vec!["a", "b", "c"]);
         assert_eq!(s.content, "body text");
+    }
+
+    #[test]
+    fn parses_crlf_and_bom_frontmatter() {
+        let src = "\u{feff}---\r\nname: win-skill\r\ntrigger: auto\r\nkeywords: [rust, cargo]\r\n---\r\nhello windows\r\n";
+        let s = parse_skill(src, "SKILL.md", Path::new("win-skill/SKILL.md")).unwrap();
+        assert_eq!(s.name, "win-skill");
+        assert_eq!(s.trigger, Trigger::Auto);
+        assert_eq!(s.keywords, vec!["rust", "cargo"]);
+        assert_eq!(s.content, "hello windows");
+    }
+
+    #[test]
+    fn discovers_nested_skill_md_with_parent_dir_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join(".agents/skills/my-nested-skill");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("SKILL.md"), "# Guidance\nUse cargo check.\n").unwrap();
+        let sm = SkillManager::with_project_dir(dir.path());
+        let skill = sm.get("my-nested-skill").expect("nested SKILL.md should load");
+        assert!(skill.content.contains("Use cargo check"));
     }
 
     #[test]

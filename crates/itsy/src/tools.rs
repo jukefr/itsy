@@ -237,7 +237,12 @@ pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &Tool
     }
 
     let context_window = config.context.detected_window;
-    let routing_override = env::var("ITSY_TOOL_ROUTING").ok();
+    let routing_setting = crate::settings::get().tool_routing.clone();
+    let routing_override = if !routing_setting.is_empty() {
+        Some(routing_setting)
+    } else {
+        env::var("ITSY_TOOL_ROUTING").ok()
+    };
     let mode = get_routing_mode(context_window, routing_override.as_deref());
 
     if context_window <= 16384 && mode == RoutingMode::TwoStage && stage2_category.is_none() {

@@ -498,7 +498,7 @@ mod tests {
         let opts = RunOptions::default();
         assert!(opts.tools.is_none(), "default allows all tools");
         assert!(opts.timeout > Duration::from_millis(0), "timeout must be positive");
-        assert!(opts.cwd.exists() || opts.cwd == PathBuf::from("."),
+        assert!(opts.cwd.exists() || opts.cwd.as_os_str() == ".",
             "cwd must be reachable; got {:?}", opts.cwd);
     }
 

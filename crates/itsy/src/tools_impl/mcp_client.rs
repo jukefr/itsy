@@ -7,8 +7,17 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static MCP_SERVER_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Mark this process as running in `--mcp` server mode so external MCP servers
+/// cannot be spawned recursively (fork-bomb guard).
+pub fn set_mcp_server_mode(enabled: bool) {
+    MCP_SERVER_MODE.store(enabled, Ordering::SeqCst);
+}
 
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
@@ -25,10 +34,11 @@ use crate::security::sanitize_tool_output;
 const SECRET_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
     "OPENAI_COMPAT_API_KEY", "OPENROUTER_API_KEY",
-    "GOOGLE_API_KEY", "GEMINI_API_KEY",
-    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
-    "GITHUB_TOKEN", "GITLAB_TOKEN",
-    "ITSY_API_KEY",
+    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN",
+    "NPM_TOKEN", "HF_TOKEN", "PYPI_TOKEN", "DATABASE_URL",
+    "SSH_AUTH_SOCK", "ITSY_API_KEY",
 ];
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -91,6 +101,7 @@ pub struct McpClient {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub auto_approve: Vec<String>,
+    stdin_tx: tokio::sync::Mutex<Option<ChildStdin>>,
     inner: Mutex<Inner>,
 }
 
@@ -98,7 +109,6 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
 struct Inner {
     proc: Option<Child>,
-    stdin: Option<ChildStdin>,
     pending: PendingMap,
     tools: Vec<McpToolDef>,
     resources: Vec<McpResource>,
@@ -116,9 +126,9 @@ impl McpClient {
             args,
             env: HashMap::new(),
             auto_approve: Vec::new(),
+            stdin_tx: tokio::sync::Mutex::new(None),
             inner: Mutex::new(Inner {
                 proc: None,
-                stdin: None,
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 tools: Vec::new(),
                 resources: Vec::new(),
@@ -130,10 +140,57 @@ impl McpClient {
         }
     }
 
+    /// Returns true if `(command, args)` would recursively launch `itsy --mcp`
+    /// (fork-bomb protection, ported from upstream smallcode #82 `d19a820`).
+    pub fn is_self_reference(command: &str, args: &[String]) -> bool {
+        let has_mcp_flag = args.iter().any(|a| a == "--mcp");
+        if !has_mcp_flag {
+            return false;
+        }
+        let base = std::path::Path::new(command)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(command)
+            .to_ascii_lowercase();
+        if base == "itsy" || base == "itsy.exe" {
+            return true;
+        }
+        if let (Ok(curr), Ok(resolved)) = (
+            std::env::current_exe().and_then(|p| p.canonicalize()),
+            which::which(command).ok().map(|p| p.canonicalize()).unwrap_or_else(|| std::path::Path::new(command).canonicalize()),
+        ) {
+            if curr == resolved {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Start (or restart) the server process and run the JSON-RPC
     /// initialize handshake. Discovers tools/resources/prompts based on
     /// advertised capabilities.
     pub async fn start(&self) -> Result<()> {
+        // Refuse to act as an MCP host while already running as an MCP server,
+        // or when a server entry points back at `itsy --mcp` (fork-bomb guard).
+        if MCP_SERVER_MODE.load(Ordering::SeqCst)
+            || std::env::var("ITSY_MCP_SERVER").ok().as_deref() == Some("1")
+        {
+            return Err(anyhow!(
+                "refusing to spawn external MCP server '{}' while running in --mcp server mode",
+                self.name
+            ));
+        }
+        if Self::is_self_reference(&self.command, &self.args) {
+            return Err(anyhow!(
+                "refusing to spawn self-referential MCP server '{}' ({})",
+                self.name,
+                self.command
+            ));
+        }
+
+        // Tear down any existing process before respawning to avoid leaking children.
+        self.disconnect_async().await;
+
         // Build env: inherit but strip host secrets unless explicitly re-exported
         let mut env_map: HashMap<String, String> = std::env::vars().collect();
         for k in SECRET_ENV_VARS {
@@ -150,6 +207,7 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .env_clear();
         for (k, v) in &env_map {
             cmd.env(k, v);
@@ -182,10 +240,10 @@ impl McpClient {
             }
         });
 
+        *self.stdin_tx.lock().await = Some(stdin);
         {
             let mut inner = self.inner.lock();
             inner.proc = Some(child);
-            inner.stdin = Some(stdin);
             inner.connected = false;
         }
 
@@ -273,29 +331,34 @@ impl McpClient {
     /// or the response contains an error.
     pub async fn call(&self, method: &str, params: Value) -> Option<Value> {
         let (tx, rx) = oneshot::channel();
-        let request_line = {
+        let (id, pending_map, request_line) = {
             let mut inner = self.inner.lock();
             let id = inner.next_id;
             inner.next_id += 1;
-            inner.pending.lock().insert(id, tx);
             let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            format!("{}\n", serde_json::to_string(&req).ok()?)
+            let line = format!("{}\n", serde_json::to_string(&req).ok()?);
+            inner.pending.lock().insert(id, tx);
+            (id, inner.pending.clone(), line)
         };
 
-        // Pull stdin out briefly to write (parking_lot mutex can't be held
-        // across await). Put it back regardless of outcome.
-        let mut stdin_taken = self.inner.lock().stdin.take();
-        let mut s = stdin_taken.take()?;
-        let write_res = s.write_all(request_line.as_bytes()).await;
-        let flush_res = s.flush().await;
-        self.inner.lock().stdin = Some(s);
-        if write_res.is_err() || flush_res.is_err() {
-            return None;
+        {
+            let mut stdin_guard = self.stdin_tx.lock().await;
+            let Some(ref mut s) = *stdin_guard else {
+                pending_map.lock().remove(&id);
+                return None;
+            };
+            if s.write_all(request_line.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                pending_map.lock().remove(&id);
+                return None;
+            }
         }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(Ok(v)) if !v.is_null() => Some(v),
-            _ => None,
+            _ => {
+                pending_map.lock().remove(&id);
+                None
+            }
         }
     }
 
@@ -306,11 +369,10 @@ impl McpClient {
             Ok(s) => format!("{s}\n"),
             Err(_) => return,
         };
-        let mut stdin_taken = self.inner.lock().stdin.take();
-        let Some(mut s) = stdin_taken.take() else { return };
+        let mut stdin_guard = self.stdin_tx.lock().await;
+        let Some(ref mut s) = *stdin_guard else { return };
         let _ = s.write_all(line.as_bytes()).await;
         let _ = s.flush().await;
-        self.inner.lock().stdin = Some(s);
     }
 
     /// Call a tool by name. Auto-reconnects once on transport failure.
@@ -476,12 +538,29 @@ impl McpClient {
         }
     }
 
+    pub async fn disconnect_async(&self) {
+        *self.stdin_tx.lock().await = None;
+        let child_opt = {
+            let mut inner = self.inner.lock();
+            inner.connected = false;
+            inner.pending.lock().clear();
+            inner.proc.take()
+        };
+        if let Some(mut child) = child_opt {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+
     pub fn disconnect(&self) {
+        if let Ok(mut guard) = self.stdin_tx.try_lock() {
+            *guard = None;
+        }
         let mut inner = self.inner.lock();
         if let Some(mut child) = inner.proc.take() {
             let _ = child.start_kill();
+            let _ = child.try_wait();
         }
-        inner.stdin = None;
         inner.connected = false;
         inner.pending.lock().clear();
     }
@@ -490,5 +569,18 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_reference_detects_itsy_mcp_variants() {
+        assert!(McpClient::is_self_reference("itsy", &["--mcp".into()]));
+        assert!(McpClient::is_self_reference("/usr/local/bin/itsy", &["--classic".into(), "--mcp".into()]));
+        assert!(!McpClient::is_self_reference("itsy", &["--version".into()]));
+        assert!(!McpClient::is_self_reference("node", &["server.js".into(), "--mcp".into()]));
     }
 }

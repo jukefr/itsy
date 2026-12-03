@@ -439,6 +439,28 @@ pub fn run_detected(
         .spawn()
         .map_err(|e| e.to_string())?;
 
+    // Drain stdout and stderr concurrently on reader threads so children
+    // emitting >64 KiB of output cannot deadlock the OS pipe buffer while we
+    // poll for timeout.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut o) = stdout_pipe {
+            let _ = o.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(ref mut e) = stderr_pipe {
+            let _ = e.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
     let start = Instant::now();
     let mut timed_out = false;
     let status = if let Some(limit) = timeout {
@@ -451,7 +473,7 @@ pub fn run_detected(
                         timed_out = true;
                         break child.wait().map_err(|e| e.to_string())?;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         }
@@ -459,16 +481,8 @@ pub fn run_detected(
         child.wait().map_err(|e| e.to_string())?
     };
 
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        use std::io::Read;
-        let _ = o.read_to_string(&mut stdout);
-    }
-    if let Some(mut e) = child.stderr.take() {
-        use std::io::Read;
-        let _ = e.read_to_string(&mut stderr);
-    }
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
     let output = format!("{stdout}{stderr}");
 
     let (passed, failed, skipped) = parse_counts(&detected.framework, &output);

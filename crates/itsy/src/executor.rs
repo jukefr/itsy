@@ -14,7 +14,7 @@ use crate::config::Flags;
 use crate::mcp_bridge::McpBridge;
 use crate::memory::MemoryStore;
 use crate::security::{
-    build_command, escape_shell_arg, redact_string, safe_resolve_path, sanitize_tool_output,
+    build_command, escape_shell_arg, safe_resolve_path, sanitize_tool_output,
     strip_ansi, PathOptions,
 };
 use crate::session::file_state::get_file_state_tracker;
@@ -359,15 +359,20 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
 
     let marker = create_bash_marker();
 
+    let bash_timeout_secs = crate::settings::get().bash_timeout.max(1) as u64;
     let persistent = crate::settings::get().shell_persist;
     if persistent {
-        let shell = get_shell(ShellOptions { cwd: cwd.to_path_buf(), ..Default::default() });
+        let shell = get_shell(ShellOptions {
+            cwd: cwd.to_path_buf(),
+            timeout: std::time::Duration::from_secs(bash_timeout_secs),
+            ..Default::default()
+        });
         let result = shell.run(&command).await;
         let max_output = if crate::settings::get().detected_window < 64_000 { 1500 } else { 3000 };
         let trimmed = trim_output(&result.stdout, max_output);
         if result.timed_out {
             if let Some(ref m) = marker { let _ = fs::remove_file(m); }
-            return json!({"result": if trimmed.is_empty() { "(no output before timeout)".to_string() } else { trimmed.clone() }, "error": "Timed out (killed after 30s)", "command": command});
+            return json!({"result": if trimmed.is_empty() { "(no output before timeout)".to_string() } else { trimmed.clone() }, "error": format!("Timed out (killed after {bash_timeout_secs}s)"), "command": command});
         }
         if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
         if let Some(err) = result.error {
@@ -392,39 +397,32 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
         return json!({"result": if trimmed.is_empty() { "(no output)".to_string() } else { trimmed }, "command": command});
     }
 
-    // Fallback: one-shot
-    let output = Command::new(if cfg!(windows) { "cmd.exe" } else { "bash" })
-        .args(if cfg!(windows) { ["/C"].as_slice() } else { ["-c"].as_slice() })
-        .arg(&command)
-        .current_dir(cwd)
-        .output();
+    // Fallback: one-shot with enforced timeout
+    let timeout = std::time::Duration::from_secs(bash_timeout_secs);
+    let output = run_shell_with_timeout(&command, cwd, timeout);
+    if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
     match output {
-        Ok(out) => {
-            if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
-            let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        Ok(combined) => {
             let trimmed = trim_output(&sanitize_tool_output(&combined), 3000);
-            if !out.status.success() {
-                let code = out.status.code().unwrap_or(-1);
-                // grep/rg exit 1 with no output = no matches found, not an error.
-                if code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                    return json!({"result": "(no matches found)", "command": command});
-                }
-                let error_diagnosis = crate::settings::get().error_diagnosis;
-                let with_hint = maybe_prepend_error_diagnosis(
-                    error_diagnosis,
-                    &command,
-                    &trimmed,
-                    code,
-                )
-                .await;
-                json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
-            } else {
-                json!({"result": if trimmed.is_empty() { "(no output)".to_string() } else { trimmed }, "command": command})
-            }
+            json!({"result": if trimmed.is_empty() { "(no output)".to_string() } else { trimmed }, "command": command})
         }
-        Err(e) => {
-            if let Some(ref m) = marker { let _ = fs::remove_file(m); }
-            json!({"result": redact_string(&e.to_string()), "error": e.to_string(), "command": command})
+        Err((combined, code)) => {
+            let trimmed = trim_output(&sanitize_tool_output(&combined), 3000);
+            if code == 1 && trimmed.is_empty() && is_grep_command(&command) {
+                return json!({"result": "(no matches found)", "command": command});
+            }
+            if code == 124 {
+                return json!({"result": if trimmed.is_empty() { "(no output before timeout)".to_string() } else { trimmed }, "error": format!("Timed out (killed after {bash_timeout_secs}s)"), "command": command});
+            }
+            let error_diagnosis = crate::settings::get().error_diagnosis;
+            let with_hint = maybe_prepend_error_diagnosis(
+                error_diagnosis,
+                &command,
+                &trimmed,
+                code,
+            )
+            .await;
+            json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
     }
 }
@@ -501,8 +499,8 @@ fn trim_output(s: &str, max: usize) -> String {
         return s.to_string();
     }
     let head_len = max.saturating_sub(500);
-    let head = &s[..head_len.min(s.len())];
-    let tail = &s[s.len().saturating_sub(300)..];
+    let head = crate::security::truncate_utf8(s, head_len);
+    let tail = crate::security::tail_utf8(s, 300);
     format!("{head}\n...(truncated)...\n{tail}")
 }
 
@@ -517,8 +515,8 @@ async fn exec_search(args: &Value, cwd: &Path) -> Value {
         None => ".".into(),
     };
     let cmd = format!(
-        "{} {}",
-        build_command("rg", &["--line-number", "--max-count", "10", "-C", "1"], &[pattern]),
+        "{} -- {}",
+        build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
         escape_shell_arg(&safe_path),
     );
     let out = run_shell(&cmd, cwd);
@@ -533,10 +531,10 @@ async fn exec_find_files(args: &Value, cwd: &Path) -> Value {
         return json!({"result": listing});
     }
     let cmd = format!(
-        "rg --files --glob {} --glob {} --glob {}",
-        escape_shell_arg(pattern),
-        escape_shell_arg("!node_modules"),
-        escape_shell_arg("!.git"),
+        "rg --files {} {} {}",
+        escape_shell_arg(&format!("--glob={pattern}")),
+        escape_shell_arg("--glob=!node_modules"),
+        escape_shell_arg("--glob=!.git"),
     );
     match run_shell(&cmd, cwd) {
         Ok(output) => {
@@ -635,7 +633,7 @@ async fn exec_graph_search(args: &Value, ctx: &ExecCtx<'_>, cwd: &Path) -> Value
             }
         }
     }
-    let cmd = build_command("rg", &["--line-number", "--max-count", "5"], &[query]) + " .";
+    let cmd = build_command("rg", &["--line-number", "--max-count", "5", "-e"], &[query]) + " -- .";
     let out = run_shell(&cmd, cwd).unwrap_or_else(|_| "No matches found in code graph or files.".into());
     json!({"result": truncate(&sanitize_tool_output(&out), 3000)})
 }
@@ -768,7 +766,7 @@ async fn exec_create_and_run(args: &Value, cwd: &Path) -> Value {
         }
     }
     if cmd_error {
-        json!({"result": output, "action": "Created", "path": path, "lines": lines, "error": format!("Command failed")})
+        json!({"result": output, "action": "Created", "path": path, "lines": lines, "error": "Command failed"})
     } else {
         json!({"result": output, "action": "Created", "path": path, "lines": lines})
     }
@@ -777,10 +775,10 @@ async fn exec_create_and_run(args: &Value, cwd: &Path) -> Value {
 async fn exec_find_and_read(args: &Value, cwd: &Path) -> Value {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
     let cmd = format!(
-        "rg --files --glob {} --glob {} --glob {}",
-        escape_shell_arg(pattern),
-        escape_shell_arg("!node_modules"),
-        escape_shell_arg("!.git"),
+        "rg --files {} {} {}",
+        escape_shell_arg(&format!("--glob={pattern}")),
+        escape_shell_arg("--glob=!node_modules"),
+        escape_shell_arg("--glob=!.git"),
     );
     let found = match run_shell(&cmd, cwd) {
         Ok(s) => s,
@@ -822,10 +820,10 @@ async fn exec_search_and_read(args: &Value, cwd: &Path) -> Value {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
     let read_ctx = args.get("read_context").and_then(|v| v.as_u64()).map(|n| n as usize).filter(|n| *n > 0 && *n < 200).unwrap_or(10);
     let cmd = format!(
-        "{} . --glob {} --glob {}",
-        build_command("rg", &["--line-number", "-C", &read_ctx.to_string(), "--max-count", "3"], &[pattern]),
-        escape_shell_arg("!node_modules"),
-        escape_shell_arg("!.git"),
+        "{} {} {} -- .",
+        build_command("rg", &["--line-number", "-C", &read_ctx.to_string(), "--max-count", "3", "-e"], &[pattern]),
+        escape_shell_arg("--glob=!node_modules"),
+        escape_shell_arg("--glob=!.git"),
     );
     let out = run_shell(&cmd, cwd).unwrap_or_default();
     let clean = sanitize_tool_output(&out);
@@ -945,9 +943,10 @@ async fn exec_web_fetch(args: &Value) -> Value {
 /// every file the bash command actually modified — regardless of how it did so.
 /// Returns the marker path; caller must clean it up.
 fn create_bash_marker() -> Option<PathBuf> {
-    let p = std::env::temp_dir().join(format!(".itsy-watch-{}", std::process::id()));
-    fs::write(&p, "").ok()?;
-    Some(p)
+    let mut builder = tempfile::Builder::new();
+    let f = builder.prefix(".itsy-watch-").tempfile().ok()?;
+    let (_, path) = f.keep().ok()?;
+    Some(path)
 }
 
 /// After a bash command completes, find all files newer than `marker` under `cwd`
@@ -983,22 +982,82 @@ fn record_bash_mutations(marker: &Path, cwd: &Path) {
 // ─── Shell helpers ──────────────────────────────────────────────────────────
 
 fn run_shell(cmd: &str, cwd: &Path) -> Result<String, String> {
-    run_shell_with_timeout(cmd, cwd, std::time::Duration::from_secs(30)).map_err(|(out, _)| out)
+    let secs = crate::settings::get().bash_timeout.max(1) as u64;
+    run_shell_with_timeout(cmd, cwd, std::time::Duration::from_secs(secs)).map_err(|(out, _)| out)
 }
 
-fn run_shell_with_timeout(cmd: &str, cwd: &Path, _timeout: std::time::Duration) -> Result<String, (String, i32)> {
-    let (program, args): (&str, Vec<&str>) = if cfg!(windows) { ("cmd.exe", vec!["/C", cmd]) } else { ("bash", vec!["-c", cmd]) };
-    match Command::new(program).args(args).current_dir(cwd).output() {
-        Ok(out) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-            combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            if out.status.success() {
-                Ok(combined)
-            } else {
-                Err((combined, out.status.code().unwrap_or(-1)))
+fn run_shell_with_timeout(
+    cmd: &str,
+    cwd: &Path,
+    timeout: std::time::Duration,
+) -> Result<String, (String, i32)> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+        ("cmd.exe", vec!["/C", cmd])
+    } else {
+        ("bash", vec!["-c", cmd])
+    };
+    let mut child = match Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Err((e.to_string(), -1)),
+    };
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    loop {
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let out_bytes = out_handle.join().unwrap_or_default();
+            let err_bytes = err_handle.join().unwrap_or_default();
+            let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&err_bytes));
+            return Err((combined, 124));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out_bytes = out_handle.join().unwrap_or_default();
+                let err_bytes = err_handle.join().unwrap_or_default();
+                let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+                combined.push_str(&String::from_utf8_lossy(&err_bytes));
+                if status.success() {
+                    return Ok(combined);
+                } else {
+                    return Err((combined, status.code().unwrap_or(-1)));
+                }
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err((e.to_string(), -1));
             }
         }
-        Err(e) => Err((e.to_string(), -1)),
     }
 }
 

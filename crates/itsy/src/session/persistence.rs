@@ -335,10 +335,17 @@ impl SessionStore {
 
     // ── internals ────────────────────────────────────────────────────
 
-    /// Redact + atomic write (tmp + rename) so crashes never leave a
-    /// half-written session file behind.
+    /// Redact + atomic write (tmp + rename) with `0o600` created atomically
+    /// so crashes never leave a half-written session file behind and secrets
+    /// are never momentarily world-readable.
     fn write_atomic(&self, rec: &SessionRecord) {
+        if !valid_id(&rec.id) {
+            return;
+        }
         let path = self.root_dir.join(format!("{}.json", rec.id));
+        if !path_contained(&path, &self.root_dir) {
+            return;
+        }
         // Round-trip through JSON to apply blanket redaction over the whole record.
         let raw = match serde_json::to_value(rec) {
             Ok(v) => v,
@@ -352,14 +359,22 @@ impl SessionStore {
         let pid = std::process::id();
         let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let tmp = self.root_dir.join(format!("{}.json.tmp.{}.{}", rec.id, pid, ts));
-        if fs::write(&tmp, json.as_bytes()).is_err() {
+        let write_ok = {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp)
+                .and_then(|mut f| f.write_all(json.as_bytes()))
+                .is_ok()
+        };
+        if !write_ok {
             let _ = fs::remove_file(&tmp);
             return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
         if fs::rename(&tmp, &path).is_err() {
             // Best-effort cleanup of the orphaned tmp.
@@ -405,9 +420,25 @@ fn valid_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn lexical_normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn path_contained(candidate: &Path, base: &Path) -> bool {
-    let cand = candidate.parent().unwrap_or(candidate);
-    cand.starts_with(base) || candidate.starts_with(base)
+    let norm_base = fs::canonicalize(base).unwrap_or_else(|_| lexical_normalize(base));
+    let norm_cand = fs::canonicalize(candidate).unwrap_or_else(|_| lexical_normalize(candidate));
+    norm_cand.starts_with(&norm_base)
 }
 
 #[cfg(test)]
@@ -436,7 +467,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let id2 = short_id();
         // Lexicographically, id1 (earlier "now" → larger SAFE_MAX-now) sorts FIRST.
-        assert!(id1 < id2 || id1 > id2,
+        assert!(id1 != id2,
             "ids must be ordered; got id1={id1} id2={id2}");
     }
 

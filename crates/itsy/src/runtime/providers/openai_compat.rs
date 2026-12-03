@@ -86,7 +86,10 @@ impl OpenAICompatProvider {
         if !res.status().is_success() {
             let status = res.status().as_u16();
             let text = res.text().await.unwrap_or_default();
-            return Err(anyhow!("openai_compat {status}: {}", &text[..text.len().min(256)]));
+            return Err(anyhow!(
+                "openai_compat {status}: {}",
+                crate::security::truncate_utf8(&text, 256)
+            ));
         }
         let data: Value = res.json().await?;
         let msg = data.pointer("/choices/0/message").cloned().unwrap_or(Value::Null);
@@ -170,33 +173,21 @@ pub async fn chat_oneshot(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()?;
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let api_key = env::var("OPENAI_API_KEY")
-        .or_else(|_| env::var("ANTHROPIC_API_KEY"))
-        .or_else(|_| env::var("DEEPSEEK_API_KEY"))
-        .ok()
-        .filter(|s| !s.is_empty());
-    if let Some(k) = api_key {
-        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {k}")) {
-            headers.insert(AUTHORIZATION, v);
-        }
-    }
+    let headers = crate::config::build_auth_headers_for(None, endpoint);
     let thinking_budget = thinking_budget.unwrap_or(2048);
     let max_tokens = thinking_budget + 4096;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
         "max_tokens": max_tokens,
-        "enable_thinking": true,
-        "thinking_budget": thinking_budget,
-        "chat_template_kwargs": {
-            "enable_thinking": true,
-            "thinking_budget": thinking_budget,
-        },
-        "thinking": {"type": "enabled", "budget_tokens": thinking_budget},
     });
+    crate::model::thinking_budget::apply_thinking_budget(
+        &mut body,
+        endpoint,
+        thinking_budget,
+        false,
+    );
     let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
     let res = client
         .post(&url)
@@ -208,7 +199,10 @@ pub async fn chat_oneshot(
     if !res.status().is_success() {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("API {status}: {}", &text[..text.len().min(200)]));
+        return Err(anyhow!(
+            "API {status}: {}",
+            crate::security::truncate_utf8(&text, 200)
+        ));
     }
     let data: Value = res.json().await?;
     data.pointer("/choices/0/message/content")
@@ -270,7 +264,7 @@ mod tests {
     async fn chat_parses_successful_response() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices": [{
                     "index": 0,
                     "message": {
@@ -306,7 +300,7 @@ mod tests {
     async fn chat_filters_empty_tool_calls_to_none() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices": [{
                     "index": 0,
                     "message": {"role": "assistant", "content": "no tools", "tool_calls": []},
@@ -351,7 +345,7 @@ mod tests {
         use super::super::types::ToolSpec;
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -379,7 +373,7 @@ mod tests {
         use super::super::types::ToolSpec;
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
@@ -397,7 +391,7 @@ mod tests {
         // (b) json=true, tools present → response_format REMOVED.
         let server2 = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]
             })))
             .mount(&server2).await;
@@ -418,7 +412,7 @@ mod tests {
     async fn confidence_derived_from_logprobs() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{
                     "index":0,
                     "message":{"role":"assistant","content":"hi"},
@@ -444,7 +438,7 @@ mod tests {
     async fn confidence_is_none_when_no_logprobs() {
         let server = MockServer::start().await;
         Mock::given(method("POST")).and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&json!({
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]
             })))
             .mount(&server).await;
