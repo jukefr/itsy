@@ -374,10 +374,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         user_msg.clone(), task_type, stage2_category, max_tool_calls_per_turn(),
     );
     const MAX_CONSECUTIVE_BLOCKS: u32 = 2;
-    // Stuck-detector retry budget: first stuck → inject recovery directive
-    // and continue; second stuck → break out for real.
+    // Stuck-detector retry budget: allow up to 3 recoveries across a long
+    // multi-step turn so escaping one stall doesn't leave zero margin later.
     let mut stuck_recoveries_used: u32 = 0;
-    const MAX_STUCK_RECOVERIES: u32 = 1;
+    const MAX_STUCK_RECOVERIES: u32 = 3;
 
     // Reset any pending Ctrl+C presses from earlier turns; the user starts
     // each turn with a clean slate.
@@ -547,30 +547,49 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         // Hard-stop alone was wrong because it threw away in-progress
         // work when the model was just slow to act. The forced-recovery
         // path preserves that work while still bounding wallclock.
-        if state.note_response_and_check_stuck(response_content, &tool_calls) {
+        if let Some(cycle_len) = state.note_response_and_detect_cycle(response_content, &tool_calls) {
             if stuck_recoveries_used < MAX_STUCK_RECOVERIES {
                 stuck_recoveries_used += 1;
+                let (warn_label, directive) = if cycle_len == 1 {
+                    (
+                        "same response 3× in a row".to_string(),
+                        "[SYSTEM] You repeated the exact same response/tool call 3 times in a row. \
+                         Do NOT emit that same call again. Inspect the actual error or source file \
+                         with a different tool/command, make one concrete code change, or stop \
+                         calling tools and summarize if your work is already verified."
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        format!("repeating {cycle_len}-step tool cycle"),
+                        format!(
+                            "[SYSTEM] You are repeating the same {cycle_len}-step tool cycle without \
+                             modifying any files. STOP repeating those commands. Read the error output \
+                             or relevant source file to diagnose the root cause, fix the code, or stop \
+                             and summarize if complete."
+                        ),
+                    )
+                };
                 emit_line(
                     session,
-                    &format!("\n  \x1b[33m⚠ stuck — same response 3× in a row, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"),
+                    &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"),
                 );
                 session.mutable.lock().history.push(json!({
                     "role": "user",
-                    "content":
-                        "[SYSTEM] You are repeating the same analysis. Re-reading the same \
-                         files will not produce new information. Make ONE small, concrete \
-                         change based on what you have already observed, then run a \
-                         verification command and look at the result before deciding the \
-                         next step. Do not broaden scope or make speculative edits across \
-                         multiple locations.",
+                    "content": directive,
                 }));
-                state.force_disable_thinking = true;
+                // Keep thinking enabled on the first recovery strike (bounded by
+                // the SSE thinking cap) so the model can actually diagnose WHY it
+                // was cycling; only disable thinking if it loops again.
+                if stuck_recoveries_used >= 2 {
+                    state.force_disable_thinking = true;
+                }
                 state.recent_response_sigs.clear();
                 continue;
             }
             emit_line(
                 session,
-                "\n  \x1b[31m⚠ stuck — same response 3× in a row after recovery, ending turn\x1b[0m",
+                "\n  \x1b[31m⚠ stuck — repeating response/tool cycle after recovery, ending turn\x1b[0m",
             );
             break;
         }
@@ -621,9 +640,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             // (upstream 767d178) so real tools from other categories are never
             // falsely rejected as hallucinated.
             let known: Vec<&str> = full_known_tools.iter().map(|s| s.as_str()).collect();
-            if let Some(GuardAction::Inject { ref message }) = state.check_quality_monitor(
-                &tool_calls, &known, &mut session.mutable.lock().history,
-            ) {
+            let quality_action = {
+                let mut locked = session.mutable.lock();
+                state.check_quality_monitor(&tool_calls, &known, &mut locked.history)
+            };
+            if let Some(GuardAction::Inject { ref message }) = quality_action {
                 emit_err(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
                 continue;
             }
@@ -678,10 +699,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 };
                 if name == "bash" && is_mutating { batch_had_active_bash = true; }
 
-                // Loop detection: block identical tool calls after 3 repeats.
-                if let Some(_action) = state.check_loop_detection(
-                    &name, &args, &id, &mut session.mutable.lock(),
-                ) {
+                // Loop detection: block identical tool calls after 2 repeats.
+                let loop_action = {
+                    let mut locked = session.mutable.lock();
+                    state.check_loop_detection(&name, &args, &id, &mut locked)
+                };
+                if let Some(action) = loop_action {
+                    if let GuardAction::Inject { ref message } = action {
+                        emit_line(session, &format!("  \x1b[33m⚠ {message}\x1b[0m"));
+                    }
                     replied_ids.insert(id.clone());
                     state.consecutive_blocks += 1;
                     if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
@@ -695,7 +721,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 // on it before execution.
                 if name == "patch" || name == "read_and_patch" {
                     if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                        if let Some(signal) = session.mutable.lock().early_stop.check_patch_blocked(path) {
+                        let blocked_signal = {
+                            session.mutable.lock().early_stop.check_patch_blocked(path)
+                        };
+                        if let Some(signal) = blocked_signal {
                             emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                             session.mutable.lock().history.push(json!({
                                 "role": "tool",
@@ -781,6 +810,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     "write_file", "patch", "read_and_patch", "create_file",
                     "move_file", "delete_file", "append_file",
                 ];
+                if MUTATING_TOOLS.contains(&name.as_str()) {
+                    // Even a failed edit attempt (e.g. patch mismatch) is an
+                    // action, not a read-only round — don't fire "STOP reading".
+                    batch_had_active_bash = true;
+                }
                 if MUTATING_TOOLS.contains(&name.as_str()) && result.get("error").is_none() {
                     state.had_mutating_call = true;
                     batch_had_mutating = true;
@@ -792,11 +826,22 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         // re-read after patching.
                         session.mutable.lock().mutated_paths.insert(p.to_string());
                     }
-                    // Reset all bash loop counters after any successful mutation.
-                    // The model legitimately runs the same verify command after each
-                    // edit cycle (patch → coqc → patch → coqc …); only consecutive
-                    // bash calls with no mutation in between indicate a stuck loop.
+                    // Reset all bash loop counters and cycle history after any
+                    // successful file edit: legitimate edit -> verify -> edit ->
+                    // verify workflows must never be tripped by pre-edit checks.
                     session.mutable.lock().reset_bash_loop_after_mutation();
+                    state.recent_response_sigs.clear();
+                } else if name == "bash" && is_mutating && result.get("error").is_none() {
+                    state.had_mutating_call = true;
+                    let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
+                    let mut locked = session.mutable.lock();
+                    locked.total_mutating_calls += 1;
+                    // Clear repeat counters for *other* bash commands so a
+                    // rebuild/test after a shell file write (e.g. `cat > file`,
+                    // `mv`, `sed -i`) isn't falsely blocked, while keeping this
+                    // command's own counter intact so a repeating mutating bash
+                    // snippet can never clear itself.
+                    locked.reset_other_bash_loop_keys(&current_key);
                 }
 
                 // Pretty-print outcome — into the fullscreen TUI's running
@@ -865,10 +910,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     let is_read_guard = err_str.contains("call read_file");
                     let is_not_found = err_str.contains("not found") && name == "patch";
                     let patch_success = result.get("error").is_none() || is_read_guard;
-                    // When old_str isn't found, immediately tell the model to use
-                    // read_and_patch which atomically reads then patches.
+                    // When old_str isn't found, defer steering until all tool
+                    // replies for this batch are recorded.
                     if is_not_found {
-                        session.mutable.lock().history.push(json!({
+                        deferred_user_msgs.push(json!({
                             "role": "user",
                             "content": format!(
                                 "[SYSTEM] patch failed: old_str not found in {patch_file}. \
@@ -878,12 +923,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             )
                         }));
                     }
-                    if let Some(signal) = session.mutable.lock().early_stop.record_patch_result(
-                        &patch_file,
-                        patch_success,
-                        old_str,
-                        new_str,
-                    ) {
+                    let patch_signal = {
+                        session.mutable.lock().early_stop.record_patch_result(
+                            &patch_file,
+                            patch_success,
+                            old_str,
+                            new_str,
+                        )
+                    };
+                    if let Some(signal) = patch_signal {
                         emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                         // Still emit this call's tool reply before breaking, and defer
                         // the user injection until all tool_call_ids are answered.
@@ -1178,7 +1226,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         .filter(|&c| c != 1)   // exit 1 = informational, not a hard failure
                         .unwrap_or_else(|| if result.get("error").is_none() { 0 } else { 2 });
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some(signal) = session.mutable.lock().early_stop.record_bash_result(exit_code, command) {
+                    let bash_signal = {
+                        session.mutable.lock().early_stop.record_bash_result(exit_code, command)
+                    };
+                    if let Some(signal) = bash_signal {
                         emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                         deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
@@ -1214,6 +1265,35 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             }
 
+            // Exploration-without-implementation nudge: small models sometimes
+            // spend 10+ consecutive bash experiments probing edge cases without
+            // ever writing code. Inject one calm general nudge at 10 calls if
+            // no file-editing tool has succeeded yet.
+            if state.edited_files.is_empty()
+                && state.tool_calls_this_turn >= 10
+                && !state.per_turn_repeats.contains_key("__no_edit_nudge")
+            {
+                state.per_turn_repeats.insert("__no_edit_nudge".into(), 1);
+                emit_line(
+                    session,
+                    &format!(
+                        "  \x1b[33m⚠ {} tool calls with no file edits yet — nudging to start implementing\x1b[0m",
+                        state.tool_calls_this_turn
+                    ),
+                );
+                session.mutable.lock().history.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[SYSTEM] You have run {} tool calls without creating or editing any files yet. \
+                         If this task requires writing or modifying files, stop running exploratory \
+                         experiments and start implementing your solution now with write_file or \
+                         read_and_patch, then verify it. If it only needed shell commands and you are \
+                         already done, stop calling tools and give your concise final summary.",
+                        state.tool_calls_this_turn
+                    ),
+                }));
+            }
+
             // Loop back to chat_completion — model may want to call more tools.
             continue;
         }
@@ -1229,16 +1309,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         // attached, so there's no non-streaming branch that needs to surface
         // reasoning to the TUI.
 
-        // Empty-response retry: model returned no content AND no tool
-        // calls. This is the IQ2_XXS "I give up" failure mode. Push the
-        // empty assistant turn (so the model sees its own no-op) and ask
-        // it to try again. Bounded by `MAX_EMPTY_RETRIES` to prevent
-        // spinning on a model that keeps refusing.
-        if state.tool_calls_this_turn == 0
-            && state.current_category.as_deref() != Some("respond")
+        // Empty-response retry: model returned no visible content AND no tool
+        // calls (either at turn start or mid-turn when a reasoning model stalls
+        // inside its thinking scratchpad and forgets to emit a tool call).
+        if state.current_category.as_deref() != Some("respond")
             && content_trimmed_len == 0
         {
-            const MAX_EMPTY_RETRIES: u32 = 2;
+            const MAX_EMPTY_RETRIES: u32 = 3;
             let n = *state.per_turn_repeats.entry("__empty_response".into()).and_modify(|n| *n += 1).or_insert(1);
             if n <= MAX_EMPTY_RETRIES {
                 state.force_disable_thinking = true;
@@ -1250,7 +1327,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 }));
                 session.mutable.lock().history.push(json!({
                     "role": "user",
-                    "content": "[SYSTEM] Your previous turn was empty. Thinking is disabled for the retry. Respond with exactly one concrete next step: either call a tool, or give a direct text answer. Do not return an empty turn.",
+                    "content": "[SYSTEM] Your previous turn produced no visible answer or tool call. Thinking is disabled for this retry. Do NOT repeat your previous tool call. Immediately call the next concrete tool you intended, or give a concise final summary if all work is complete.",
                 }));
                 continue;
             }
@@ -1288,9 +1365,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         }
 
         // Text-only streak guard: force tool use after N consecutive text responses.
-        if let Some(GuardAction::Inject { ref message }) = state.check_text_only_streak(
-            content_opt.as_deref(), &mut session.mutable.lock().history,
-        ) {
+        let text_streak_action = {
+            let mut locked = session.mutable.lock();
+            state.check_text_only_streak(content_opt.as_deref(), &mut locked.history)
+        };
+        if let Some(GuardAction::Inject { ref message }) = text_streak_action {
             emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             continue;
         }

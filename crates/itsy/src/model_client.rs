@@ -161,6 +161,27 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         /* disable = */ ctx.force_disable_thinking,
     );
 
+    // For reasoning models with an active thinking budget, stream SSE internally
+    // so runaway thinking spirals can be aborted client-side (closing the socket
+    // to cancel local GPU inference immediately) instead of burning all
+    // `max_tokens` waiting for `finish_reason=length`. Non-SSE JSON responses
+    // are still parsed transparently.
+    let use_sse_guard = tokens > 0
+        && !ctx.force_disable_thinking
+        && crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
+    let reasoning_char_cap = if use_sse_guard {
+        (tokens as usize).saturating_mul(4).max(4096)
+    } else {
+        0
+    };
+    if use_sse_guard {
+        body["stream"] = json!(true);
+        let url_lower = ctx.base_url.to_ascii_lowercase();
+        if !url_lower.contains("anthropic.com") && !url_lower.contains("claude") {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+    }
+
     // Retry transient server/rate-limit errors (429, 5xx) up to 2 times and
     // transient transport errors once. Permanent client errors (400/401/403/404)
     // fail immediately without wasting backoff time.
@@ -215,7 +236,37 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             return None;
         }
 
-        let mut value: Value = res.json().await.ok()?;
+        let requested_stream = body.get("stream") == Some(&json!(true));
+        let ct_lower = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_sse_resp = ct_lower.contains("text/event-stream")
+            || (requested_stream && !ct_lower.contains("application/json"));
+
+        let mut value: Value = if is_sse_resp {
+            let cap = if length_retried { 0 } else { reasoning_char_cap };
+            match read_sse_completion(res, &body, ctx.model_name, cap, &mut |_| {}).await {
+                Some(SseCompletion::Complete(v)) => v,
+                Some(SseCompletion::ThinkingBudgetExceeded { reasoning_chars })
+                    if !length_retried =>
+                {
+                    length_retried = true;
+                    emit_client_stderr(&format!(
+                        "  \x1b[33m⚠ thinking exceeded budget (~{} tokens with no output) — \
+                         retrying with thinking disabled\x1b[0m",
+                        reasoning_chars / 4
+                    ));
+                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
+                    continue;
+                }
+                _ => return None,
+            }
+        } else {
+            res.json().await.ok()?
+        };
 
         // INTENTIONAL: persist raw request + response for inspection.
         // No behaviour change; just observability.
@@ -234,12 +285,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 "  \x1b[33m⚠ finish_reason=length with thinking enabled — \
                  retrying with thinking disabled\x1b[0m",
             );
-            crate::model::thinking_budget::apply_thinking_budget(
-                &mut body,
-                ctx.base_url,
-                tokens,
-                /* disable = */ true,
-            );
+            prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
             continue;
         }
 
@@ -288,8 +334,14 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 }
             }
             // Issue #49: promote final answers stuck in `reasoning_content`
-            // when `content` is empty and there are no tool calls.
-            recover_reasoning_answer(msg);
+            // ONLY on non-tool conversational turns (`ctx.tools.is_empty()`).
+            // During active tool-calling turns, empty `content` + empty
+            // `tool_calls` with only `reasoning_content` means the model
+            // stalled in its scratchpad and forgot to call a tool — leaving
+            // `content` empty lets the empty-response retry recover cleanly.
+            if ctx.tools.is_empty() {
+                recover_reasoning_answer(msg);
+            }
         }
 
         return Some(value);
@@ -370,39 +422,175 @@ pub async fn chat_completion_streaming(
         &mut body, ctx.base_url, tokens, ctx.force_disable_thinking,
     );
 
+    let reasoning_char_cap = if tokens > 0
+        && !ctx.force_disable_thinking
+        && crate::model::thinking_budget::is_reasoning_model(ctx.model_name)
+    {
+        (tokens as usize).saturating_mul(4).max(4096)
+    } else {
+        0
+    };
+
     let client = match reqwest::Client::builder().timeout(ctx.timeout).build() {
         Ok(c) => c,
         Err(_) => return chat_completion(ctx).await, // fall back
     };
     let url = format!("{}/chat/completions", ctx.base_url);
-    let res = match client.post(&url)
-        .headers(build_auth_headers_for(ctx.api_key.as_deref(), ctx.base_url))
-        .json(&body).send().await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return fallback_non_streaming(ctx, &mut on_event).await;
+    let mut thinking_retried = false;
+
+    let mut value = loop {
+        let res = match client
+            .post(&url)
+            .headers(build_auth_headers_for(ctx.api_key.as_deref(), ctx.base_url))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return fallback_non_streaming(ctx, &mut on_event).await;
+            }
+        };
+        if !res.status().is_success() {
+            let status = res.status().as_u16();
+            // Transient server/rate-limit errors or servers that reject `stream: true`
+            // fall back cleanly to `chat_completion` (which includes transient retry).
+            if status == 429 || (500..600).contains(&status) || matches!(status, 400 | 405 | 501) {
+                return fallback_non_streaming(ctx, &mut on_event).await;
+            }
+            let text = res.text().await.unwrap_or_default();
+            let redacted = crate::security::redact_string(&text);
+            emit_client_stderr(&format!(
+                "  \x1b[31m✗ API error {status}: {}\x1b[0m",
+                crate::security::truncate_utf8(&redacted, 200)
+            ));
+            return None;
+        }
+
+        let cap = if thinking_retried { 0 } else { reasoning_char_cap };
+        match read_sse_completion(res, &body, ctx.model_name, cap, &mut on_event).await {
+            Some(SseCompletion::Complete(v)) => break v,
+            Some(SseCompletion::ThinkingBudgetExceeded { reasoning_chars })
+                if !thinking_retried =>
+            {
+                thinking_retried = true;
+                emit_client_stderr(&format!(
+                    "  \x1b[33m⚠ thinking exceeded budget (~{} tokens with no output) — \
+                     retrying with thinking disabled\x1b[0m",
+                    reasoning_chars / 4
+                ));
+                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false);
+                continue;
+            }
+            _ => return None,
         }
     };
-    if !res.status().is_success() {
-        let status = res.status().as_u16();
-        // Transient server/rate-limit errors or servers that reject `stream: true`
-        // fall back cleanly to `chat_completion` (which includes transient retry).
-        if status == 429 || (500..600).contains(&status) || matches!(status, 400 | 405 | 501) {
-            return fallback_non_streaming(ctx, &mut on_event).await;
+
+    // Same normalisation chat_completion does — handle Qwen3 XML tool calls
+    // and promote final answers stuck in reasoning_content on non-tool turns.
+    if let Some(msg) = value.pointer_mut("/choices/0/message") {
+        extract_xml_tool_calls(msg);
+        if ctx.tools.is_empty() && recover_reasoning_answer(msg) {
+            if let Some(promoted) = msg.get("content").and_then(|v| v.as_str()) {
+                on_event(StreamEvent::Content(promoted.to_string()));
+            }
         }
-        let text = res.text().await.unwrap_or_default();
-        let redacted = crate::security::redact_string(&text);
-        emit_client_stderr(&format!(
-            "  \x1b[31m✗ API error {status}: {}\x1b[0m",
-            crate::security::truncate_utf8(&redacted, 200)
-        ));
-        return None;
     }
 
-    // Stream the SSE response.
+    crate::model::chat_log::record(&body, &value, if thinking_retried { 2 } else { 1 });
+    Some(value)
+}
+
+/// Mutate an outgoing chat-completion request body for a one-shot retry after
+/// thinking exceeded its budget or hit `finish_reason=length`.
+///
+/// Disables thinking, gently raises greedy temperatures to at least `0.3`
+/// (only when the body already carries `temperature`, preserving endpoints
+/// that forbid it), and appends a transient `[SYSTEM]` steer telling the model
+/// not to repeat its immediately preceding tool call.
+fn prepare_thinking_disabled_retry(
+    body: &mut Value,
+    base_url: &str,
+    tokens: u32,
+    strip_stream: bool,
+) {
+    if strip_stream {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("stream");
+            obj.remove("stream_options");
+        }
+    }
+    crate::model::thinking_budget::apply_thinking_budget(
+        body,
+        base_url,
+        tokens,
+        /* disable = */ true,
+    );
+    if let Some(temp) = body.get("temperature").and_then(|v| v.as_f64()) {
+        if temp < 0.3 {
+            body["temperature"] = json!(0.3);
+        }
+    }
+    if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
+        let already_steered = msgs
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.starts_with("[SYSTEM]"))
+            .unwrap_or(false);
+        if !already_steered {
+            msgs.push(json!({
+                "role": "user",
+                "content": "[SYSTEM] Your internal reasoning exceeded the step budget before producing an action, so thinking is disabled for this retry. Do NOT repeat your previous tool call. Take the next concrete step now (edit a file, run a different command, or give your final answer).",
+            }));
+        }
+    }
+}
+
+enum SseCompletion {
+    Complete(Value),
+    ThinkingBudgetExceeded { reasoning_chars: usize },
+}
+
+/// Detect true degeneration loops inside reasoning text: a contiguous 40..120-char
+/// block repeated 3 times back-to-back at the tail of reasoning (avoiding false
+/// positives when the model cites the same filename/URL/snippet across different
+/// paragraphs while comparing diffs).
+fn reasoning_is_looping(reasoning: &str) -> bool {
+    if reasoning.len() < 3200 {
+        return false;
+    }
+    let bytes = reasoning.as_bytes();
+    let n = bytes.len();
+    for win in 40..=120usize {
+        if n < win * 3 {
+            break;
+        }
+        let a = &bytes[n - win..n];
+        let b = &bytes[n - 2 * win..n - win];
+        let c = &bytes[n - 3 * win..n - 2 * win];
+        if a == b && b == c {
+            return true;
+        }
+    }
+    false
+}
+
+/// Consume an OpenAI-compatible SSE chat-completion response into a standard
+/// `chat/completions` JSON Value. Aborts early with `ThinkingBudgetExceeded`
+/// if pure reasoning exceeds `reasoning_char_cap` (or loops) with zero content
+/// and zero tool calls.
+async fn read_sse_completion(
+    res: reqwest::Response,
+    body: &Value,
+    fallback_model: &str,
+    reasoning_char_cap: usize,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Option<SseCompletion> {
     let mut stream = res.bytes_stream();
     let mut buffer = String::new();
+    let mut raw_fallback = String::new();
+    let mut saw_sse_data = false;
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls_acc: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
@@ -412,26 +600,40 @@ pub async fn chat_completion_streaming(
     let mut model_name: Option<String> = None;
 
     while let Some(Ok(bytes)) = stream.next().await {
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        let chunk_str = String::from_utf8_lossy(&bytes);
+        if !saw_sse_data && raw_fallback.len() < 65_536 {
+            raw_fallback.push_str(&chunk_str);
+        }
+        buffer.push_str(&chunk_str);
         while let Some(nl) = buffer.find('\n') {
             let line = buffer[..nl].to_string();
             buffer.drain(..=nl);
             let line = line.trim();
-            if !line.starts_with("data: ") { continue; }
+            if !line.starts_with("data: ") {
+                continue;
+            }
+            saw_sse_data = true;
             let payload = &line[6..];
-            if payload == "[DONE]" { break; }
-            let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+            if payload == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
             if let Some(m) = chunk.get("model").and_then(|v| v.as_str()) {
-                if model_name.is_none() { model_name = Some(m.to_string()); }
+                if model_name.is_none() {
+                    model_name = Some(m.to_string());
+                }
             }
             if let Some(u) = chunk.get("usage") {
-                if !u.is_null() { usage = Some(u.clone()); }
+                if !u.is_null() {
+                    usage = Some(u.clone());
+                }
             }
             if let Some(fr) = chunk.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
                 finish_reason = Some(fr.to_string());
             }
             if let Some(delta) = chunk.pointer("/choices/0/delta") {
-                // delta.content → may contain inline <think>...</think>.
                 if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
                     let (vis, think) = think_state.feed(c);
                     if !vis.is_empty() {
@@ -443,8 +645,6 @@ pub async fn chat_completion_streaming(
                         on_event(StreamEvent::Thinking(think));
                     }
                 }
-                // delta.reasoning_content (llama.cpp/DeepSeek) or delta.reasoning (Ollama)
-                // → emit as thinking directly.
                 if let Some(r) = delta
                     .get("reasoning_content")
                     .or_else(|| delta.get("reasoning"))
@@ -455,29 +655,52 @@ pub async fn chat_completion_streaming(
                         on_event(StreamEvent::Thinking(r.to_string()));
                     }
                 }
-                // delta.tool_calls → accumulate per-index entries.
                 if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tc_arr {
                         let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
                         let entry = tool_calls_acc.entry(idx).or_default();
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                            entry.id = id.to_string();
+                            if !id.is_empty() {
+                                entry.id = id.to_string();
+                            }
                         }
                         if let Some(fname) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
-                            entry.name = fname.to_string();
+                            if !fname.is_empty() {
+                                entry.name.push_str(fname);
+                            }
                         }
-                        if let Some(fargs) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                        if let Some(fargs) =
+                            tc.pointer("/function/arguments").and_then(|v| v.as_str())
+                        {
                             entry.arguments.push_str(fargs);
                         }
                     }
                 }
             }
+
+            if reasoning_char_cap > 0
+                && content.trim().is_empty()
+                && tool_calls_acc.is_empty()
+                && (reasoning.len() > reasoning_char_cap || reasoning_is_looping(&reasoning))
+            {
+                drop(stream);
+                return Some(SseCompletion::ThinkingBudgetExceeded {
+                    reasoning_chars: reasoning.len(),
+                });
+            }
         }
     }
 
-    // Drain any bytes the splitter held back as a safety buffer for partial
-    // tags. Without this, the trailing ≤ "</think>".len() bytes of the last
-    // content chunk would never reach the caller.
+    // If the server ignored `stream: true` and returned a single JSON payload
+    // without `application/json` content-type, parse it transparently.
+    if !saw_sse_data {
+        if let Ok(v) = serde_json::from_str::<Value>(raw_fallback.trim()) {
+            if v.get("choices").is_some() {
+                return Some(SseCompletion::Complete(v));
+            }
+        }
+    }
+
     let (tail_vis, tail_think) = think_state.flush();
     if !tail_vis.is_empty() {
         content.push_str(&tail_vis);
@@ -488,18 +711,25 @@ pub async fn chat_completion_streaming(
         on_event(StreamEvent::Thinking(tail_think));
     }
 
-    // Build the final Value matching chat_completion's shape.
-    let tool_calls: Vec<Value> = tool_calls_acc.into_values().enumerate().map(|(i, t)| {
-        let id = if t.id.is_empty() { format!("call_{i}") } else { t.id };
-        json!({
-            "id": id,
-            "type": "function",
-            "function": {
-                "name": t.name,
-                "arguments": if t.arguments.is_empty() { "{}".into() } else { t.arguments },
-            }
+    let tool_calls: Vec<Value> = tool_calls_acc
+        .into_values()
+        .enumerate()
+        .map(|(i, t)| {
+            let id = if t.id.is_empty() {
+                format!("call_{i}")
+            } else {
+                t.id
+            };
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "arguments": if t.arguments.is_empty() { "{}".into() } else { t.arguments },
+                }
+            })
         })
-    }).collect();
+        .collect();
 
     let est_completion_chars = content.len()
         + reasoning.len()
@@ -517,11 +747,12 @@ pub async fn chat_completion_streaming(
         message["tool_calls"] = Value::Array(tool_calls);
     }
     if !reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(reasoning.clone());
         message["_itsy_thinking_blocks"] = Value::Array(vec![Value::String(reasoning)]);
     }
 
     let mut value = json!({
-        "model": model_name.unwrap_or_else(|| ctx.model_name.into()),
+        "model": model_name.unwrap_or_else(|| fallback_model.into()),
         "choices": [{
             "index": 0,
             "message": message,
@@ -531,8 +762,6 @@ pub async fn chat_completion_streaming(
     if let Some(u) = usage {
         value["usage"] = u;
     } else {
-        // Fallback token estimate when a streaming server omits `usage` even
-        // with `stream_options.include_usage = true`.
         let prompt_bytes = serde_json::to_string(&body["messages"])
             .map(|s| s.len())
             .unwrap_or(0)
@@ -549,20 +778,7 @@ pub async fn chat_completion_streaming(
             "total_tokens": pt + ct,
         });
     }
-
-    // Same normalisation chat_completion does — handle Qwen3 XML tool calls
-    // and promote final answers stuck in reasoning_content when content is empty.
-    if let Some(msg) = value.pointer_mut("/choices/0/message") {
-        extract_xml_tool_calls(msg);
-        if recover_reasoning_answer(msg) {
-            if let Some(promoted) = msg.get("content").and_then(|v| v.as_str()) {
-                on_event(StreamEvent::Content(promoted.to_string()));
-            }
-        }
-    }
-
-    crate::model::chat_log::record(&body, &value, 1);
-    Some(value)
+    Some(SseCompletion::Complete(value))
 }
 
 async fn fallback_non_streaming(
@@ -1992,6 +2208,59 @@ mod tests {
         let reqs = server.received_requests().await.unwrap();
         let req_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
         assert_eq!(req_body["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_aborts_runaway_reasoning_stream_and_retries_disabled() {
+        let server = MockServer::start().await;
+        // Attempt 1 (streaming): emits > 6000 chars of pure reasoning with no content/tools.
+        let big_chunk = "r".repeat(1200);
+        let mut sse = String::new();
+        for _ in 0..7 {
+            sse.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning\":\"{big_chunk}\"}}}}]}}\n"
+            ));
+        }
+        sse.push_str("data: [DONE]\n");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Attempt 2 (retry with thinking disabled): returns clean JSON answer.
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+            })))
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"fix bug"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        let resp = chat_completion(&ctx).await.expect("must recover on retry");
+        assert_eq!(resp["choices"][0]["message"]["content"], "done");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "must abort runaway stream and retry once");
+        let first_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let retry_body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(first_body["stream"], true);
+        assert!(retry_body.get("stream").is_none());
+        assert!(retry_body["temperature"].as_f64().unwrap_or(0.0) >= 0.3);
+        let retry_last = retry_body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(retry_last["role"], "user");
+        assert!(retry_last["content"].as_str().unwrap().contains("Do NOT repeat your previous tool call"));
     }
 }
 

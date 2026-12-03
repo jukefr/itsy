@@ -78,6 +78,35 @@ impl AgentSessionMutable {
             self.tool_repeat_counts.remove(&k);
         }
     }
+
+    /// After a successful mutating `bash` command (e.g. `cat > file`, `mv`,
+    /// `sed -i`), clear repeat counts for *other* bash commands so subsequent
+    /// rebuild/test commands aren't falsely flagged as loops after the workspace
+    /// changed — while preserving `except_key`'s own repeat count so a repeating
+    /// mutating bash command can never clear its own loop counter.
+    pub fn reset_other_bash_loop_keys(&mut self, except_key: &str) {
+        let to_clear: Vec<String> = self
+            .bash_loop_keys
+            .iter()
+            .filter(|k| k.as_str() != except_key)
+            .cloned()
+            .collect();
+        for k in to_clear {
+            self.bash_loop_keys.remove(&k);
+            self.tool_repeat_counts.remove(&k);
+        }
+    }
+}
+
+/// Stable repeat-detection key for a `(tool_name, args)` pair.
+pub fn tool_repeat_key(name: &str, args: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let args_str = serde_json::to_string(args).unwrap_or_default();
+    let key = format!("{}{}", name, args_str);
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    let hash = format!("{:x}", h.finalize());
+    format!("__tool_repeat_{}", &hash[..16])
 }
 
 /// Bundle of state that lives across user turns within a single agent run.
@@ -156,36 +185,76 @@ impl TurnState {
             per_turn_repeats: HashMap::new(),
             per_turn_write_seen: HashSet::new(),
             recent_tool_failures: HashMap::new(),
-            recent_response_sigs: std::collections::VecDeque::with_capacity(3),
+            recent_response_sigs: std::collections::VecDeque::with_capacity(12),
         }
     }
 
-    /// Record a model response signature and report whether the agent has
-    /// emitted the SAME response (same content + same tool-call sequence)
-    /// three times in a row. The caller is expected to break out of the
-    /// turn loop on `true`.
+    /// Record a model response signature and detect either a period-1 repeat
+    /// (3 identical responses in a row: `A, A, A`) or a multi-step periodic
+    /// cycle of length 2..=4 repeated twice back-to-back (`A, B, A, B`,
+    /// `A, B, C, A, B, C`, or `A, B, C, D, A, B, C, D`).
+    ///
+    /// When tool calls are present, only the tool names + arguments are hashed
+    /// so cosmetic prose chatter ("Let me try again") does not mask identical
+    /// tool-call cycles. Returns `Some(period)` when a cycle is detected.
+    pub fn note_response_and_detect_cycle(
+        &mut self,
+        content: &str,
+        tool_calls: &[Value],
+    ) -> Option<usize> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if tool_calls.is_empty() {
+            0u8.hash(&mut h);
+            content.trim().hash(&mut h);
+        } else {
+            1u8.hash(&mut h);
+            for tc in tool_calls {
+                let n = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+                let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("");
+                n.hash(&mut h);
+                a.hash(&mut h);
+            }
+        }
+        let sig = h.finish();
+        const MAX_WINDOW: usize = 12;
+        self.recent_response_sigs.push_back(sig);
+        while self.recent_response_sigs.len() > MAX_WINDOW {
+            self.recent_response_sigs.pop_front();
+        }
+        let len = self.recent_response_sigs.len();
+        // Period 1: 3 identical responses in a row (A, A, A).
+        if len >= 3
+            && self.recent_response_sigs[len - 1] == sig
+            && self.recent_response_sigs[len - 2] == sig
+            && self.recent_response_sigs[len - 3] == sig
+        {
+            return Some(1);
+        }
+        // Periods 2..=4: 2 identical consecutive cycles (e.g. A, B, C, A, B, C).
+        for p in 2..=4usize {
+            if len >= p * 2 {
+                let first_start = len - p * 2;
+                let second_start = len - p;
+                if (0..p).all(|i| {
+                    self.recent_response_sigs[first_start + i]
+                        == self.recent_response_sigs[second_start + i]
+                }) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Record a model response signature and report whether the agent is stuck
+    /// in a repeating response/tool cycle.
     pub fn note_response_and_check_stuck(
         &mut self,
         content: &str,
         tool_calls: &[Value],
     ) -> bool {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        content.hash(&mut h);
-        for tc in tool_calls {
-            let n = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
-            let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("");
-            n.hash(&mut h);
-            a.hash(&mut h);
-        }
-        let sig = h.finish();
-        const STUCK_REPEAT: usize = 3;
-        self.recent_response_sigs.push_back(sig);
-        while self.recent_response_sigs.len() > STUCK_REPEAT {
-            self.recent_response_sigs.pop_front();
-        }
-        self.recent_response_sigs.len() == STUCK_REPEAT
-            && self.recent_response_sigs.iter().all(|s| *s == sig)
+        self.note_response_and_detect_cycle(content, tool_calls).is_some()
     }
 
     /// Check tool call names for validity. Returns `GuardAction::Inject` when
@@ -299,13 +368,15 @@ impl TurnState {
             guard.readonly_turn_count += 1;
             let count = guard.readonly_turn_count;
             let total_mutations = guard.total_mutating_calls;
-            let threshold = if total_mutations == 0 { 3 } else { 6 };
+            // Allow normal multi-step exploration (6 consecutive read-only
+            // batches) before nudging, now that stderr-redirected inspection
+            // commands (`2>&1`, `2>/dev/null`) are accurately classified as read-only.
+            let threshold = 6;
             if count >= threshold {
                 guard.readonly_turn_count = 0;
                 drop(guard);
-                session.mutable.lock().history.push(json!({
-                    "role": "user",
-                    "content": format!(
+                let content = if total_mutations == 0 {
+                    format!(
                         "[SYSTEM] You have spent {} consecutive rounds reading files \
                          without making any changes. You already have enough information. \
                          STOP reading — make a concrete edit RIGHT NOW. Call read_and_patch or \
@@ -314,10 +385,25 @@ impl TurnState {
                          at least one actual change.",
                         count
                     )
+                } else {
+                    format!(
+                        "[SYSTEM] You have spent {} consecutive rounds on read-only checks \
+                         after already making changes. If your work is verified and the task \
+                         is complete, stop calling tools and give your concise final answer \
+                         now. Otherwise, make the specific remaining change directly.",
+                        count
+                    )
+                };
+                session.mutable.lock().history.push(json!({
+                    "role": "user",
+                    "content": content,
                 }));
-                return Some(GuardAction::Inject {
-                    message: format!("no-progress nudge: {count} read-only batches — pushing model to act"),
-                });
+                let msg = if total_mutations == 0 {
+                    format!("no-progress nudge: {count} read-only batches — pushing model to act")
+                } else {
+                    format!("no-progress nudge: {count} read-only checks after edits — prompting wrap-up")
+                };
+                return Some(GuardAction::Inject { message: msg });
             }
         } else {
             session.mutable.lock().readonly_turn_count = 0;
@@ -355,7 +441,8 @@ impl TurnState {
     }
 
     /// Check for identical-tool call loops. Returns `GuardAction::Inject` when
-    /// the same tool with the same arguments has been called more than 3 times.
+    /// the same tool with the same arguments has been called more than 2 times
+    /// with no file edits in between.
     pub fn check_loop_detection(
         &mut self,
         name: &str,
@@ -367,14 +454,8 @@ impl TurnState {
         let tool_repeat_counts = &mut session.tool_repeat_counts;
         let mutated_paths = &mut session.mutated_paths;
         let bash_loop_keys = &mut session.bash_loop_keys;
-        use sha2::{Digest, Sha256};
-        let args_str = serde_json::to_string(args).unwrap_or_default();
-        let key = format!("{}{}", name, args_str);
-        let mut h = Sha256::new();
-        h.update(key.as_bytes());
-        let hash = format!("{:x}", h.finalize());
-        let repeat_key = format!("__tool_repeat_{}", &hash[..16]);
-        let max_repeats: u32 = 3;
+        let repeat_key = tool_repeat_key(name, args);
+        let max_repeats: u32 = 2;
 
         // If this is a read_file call to a path that was mutated since last read,
         // the file content has genuinely changed — reset the loop counter.
@@ -386,7 +467,7 @@ impl TurnState {
             }
         }
 
-        // Track bash loop keys so they can be cleared after mutations.
+        // Track bash loop keys so they can be cleared after file-edit mutations.
         if name == "bash" {
             bash_loop_keys.insert(repeat_key.clone());
         }
@@ -401,9 +482,9 @@ impl TurnState {
 
         let msg = format!(
             "[LOOP DETECTED] You have called `{}` with these exact \
-             arguments {} time(s). The result will not change. \
-             Stop repeating — try a completely different approach \
-             or call a different tool.",
+             arguments {} time(s) without editing any files in between. \
+             The result will not change. Do NOT repeat this call — inspect \
+             the actual error or source file, or make a concrete code change.",
             name, *n
         );
         history.push(json!({
@@ -411,19 +492,6 @@ impl TurnState {
             "tool_call_id": id,
             "content": serde_json::to_string(&json!({"result": msg})).unwrap_or_default(),
         }));
-
-        if *n == max_repeats + 3 {
-            history.push(json!({
-                "role": "user",
-                "content": format!(
-                    "[SYSTEM] You are stuck in a loop calling `{}`. \
-                     That tool is now DISABLED for this session — further \
-                     calls will be silently dropped. \
-                     Pick a different tool and make progress.",
-                    name
-                ),
-            }));
-        }
 
         Some(GuardAction::Inject {
             message: format!("loop: {name} called {n} times with same arguments"),
@@ -495,6 +563,30 @@ mod tests {
         m.reset_bash_loop_after_mutation();
         assert!(m.bash_loop_keys.is_empty());
         assert!(m.tool_repeat_counts.is_empty());
+    }
+
+    #[test]
+    fn reset_other_bash_loop_keys_preserves_self_and_clears_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = fresh_mutable(tmp.path());
+        let build_key = tool_repeat_key("bash", &json!({"command": "python3 -m build"}));
+        let write_key = tool_repeat_key("bash", &json!({"command": "cat > setup.py"}));
+
+        m.tool_repeat_counts.insert(build_key.clone(), 2);
+        m.tool_repeat_counts.insert(write_key.clone(), 2);
+        m.bash_loop_keys.insert(build_key.clone());
+        m.bash_loop_keys.insert(write_key.clone());
+
+        m.reset_other_bash_loop_keys(&write_key);
+
+        assert!(!m.tool_repeat_counts.contains_key(&build_key), "prior build counter must reset");
+        assert!(!m.bash_loop_keys.contains(&build_key));
+        assert_eq!(
+            m.tool_repeat_counts.get(&write_key).copied(),
+            Some(2),
+            "mutating command must never clear its own repeat counter"
+        );
+        assert!(m.bash_loop_keys.contains(&write_key));
     }
 
     // ── TurnState::check_quality_monitor ───────────────────────────────────
@@ -704,5 +796,52 @@ mod tests {
         assert!(!s.note_response_and_check_stuck("X", &tc2));
         assert!(!s.note_response_and_check_stuck("X", &tc1),
             "alternating tool args is NOT stuck");
+    }
+
+    #[test]
+    fn note_response_detects_period_2_3_4_tool_cycles() {
+        let mk = |cmd: &str| vec![json!({"function":{"name":"bash","arguments":format!("{{\"command\":\"{cmd}\"}}")}})];
+
+        // Period 2: A, B, A, B -> Some(2), even with varied prose chatter.
+        let mut s2 = TurnState::new("hi".into(), "coding", None, 50);
+        assert_eq!(s2.note_response_and_detect_cycle("try 1", &mk("start")), None);
+        assert_eq!(s2.note_response_and_detect_cycle("check 1", &mk("curl")), None);
+        assert_eq!(s2.note_response_and_detect_cycle("try 2", &mk("start")), None);
+        assert_eq!(s2.note_response_and_detect_cycle("check 2", &mk("curl")), Some(2));
+
+        // Period 3: A, B, C, A, B, C -> Some(3) (e.g. kill -> start -> curl).
+        let mut s3 = TurnState::new("hi".into(), "coding", None, 50);
+        for (i, cmd) in ["kill", "start", "curl", "kill", "start"].iter().enumerate() {
+            assert_eq!(s3.note_response_and_detect_cycle(&format!("step {i}"), &mk(cmd)), None);
+        }
+        assert_eq!(s3.note_response_and_detect_cycle("step 5", &mk("curl")), Some(3));
+
+        // Period 4: A, B, C, D, A, B, C, D -> Some(4).
+        let mut s4 = TurnState::new("hi".into(), "coding", None, 50);
+        for cmd in ["a", "b", "c", "d", "a", "b", "c"] {
+            assert_eq!(s4.note_response_and_detect_cycle("", &mk(cmd)), None);
+        }
+        assert_eq!(s4.note_response_and_detect_cycle("", &mk("d")), Some(4));
+    }
+
+    #[test]
+    fn check_loop_detection_blocks_on_third_identical_call_without_mid_batch_user_msg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = fresh_mutable(tmp.path());
+        let mut s = fresh_state();
+        let args = json!({"command": "curl localhost:8080"});
+
+        assert!(s.check_loop_detection("bash", &args, "c1", &mut m).is_none());
+        assert!(s.check_loop_detection("bash", &args, "c2", &mut m).is_none());
+        // 3rd identical call is blocked immediately.
+        assert!(matches!(
+            s.check_loop_detection("bash", &args, "c3", &mut m),
+            Some(GuardAction::Inject { .. })
+        ));
+        // Repeated blocks only ever push `role: "tool"` replies (never mid-batch `role: "user"`).
+        for i in 4..=7 {
+            let _ = s.check_loop_detection("bash", &args, &format!("c{i}"), &mut m);
+        }
+        assert!(m.history.iter().all(|msg| msg["role"] == "tool"));
     }
 }

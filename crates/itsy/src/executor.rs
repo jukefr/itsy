@@ -360,6 +360,73 @@ async fn exec_append_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCt
     json!({"result": format!("Appended {added} lines to {path} (now {total} lines total)"), "action": "Appended", "path": path})
 }
 
+/// Return `true` if `content` contains a genuine interactive-stdin prompt call
+/// (such as Python's built-in `input(...)`, Node's `readline.question(...)` /
+/// `process.stdin.on(...)`, or Ruby's `STDIN.gets`), without false-positiving
+/// on user-defined functions or methods like `def read_input():`, `parse_input()`,
+/// `obj.input()`, or `fh.read()`.
+fn has_interactive_stdin_call(content: &str) -> bool {
+    use std::sync::OnceLock;
+    static RE_PY_INPUT: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_OTHER: OnceLock<regex::Regex> = OnceLock::new();
+
+    let py_re = RE_PY_INPUT.get_or_init(|| {
+        regex::Regex::new(r#"(?:^|[^a-zA-Z0-9_.])input\s*\("#).expect("valid regex")
+    });
+    let other_re = RE_OTHER.get_or_init(|| {
+        regex::Regex::new(
+            r#"\b(?:readline\.question\s*\(|process\.stdin\.on\s*\(|STDIN\.gets\b|sys\.stdin\.read(?:line)?\s*\(|Scanner\s*\(\s*System\.in\s*\))"#,
+        )
+        .expect("valid regex")
+    });
+
+    if other_re.is_match(content) {
+        return true;
+    }
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#')
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("def ")
+            || trimmed.starts_with("async def ")
+            || trimmed.starts_with("function ")
+            || trimmed.starts_with("class ")
+        {
+            continue;
+        }
+        if py_re.is_match(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` if the shell clause invoking a script supplies stdin via a
+/// preceding pipe (`echo ... | python3 ...`) or input redirection (`<`, `<<<`).
+fn command_supplies_stdin(command: &str, script_match_start: usize) -> bool {
+    let before = &command[..script_match_start.min(command.len())];
+    let clause_start = before
+        .rfind("&&")
+        .map(|i| i + 2)
+        .into_iter()
+        .chain(before.rfind("||").map(|i| i + 2))
+        .chain(before.rfind(';').map(|i| i + 1))
+        .max()
+        .unwrap_or(0);
+    if before[clause_start..].contains('|') {
+        return true;
+    }
+    let rest = &command[script_match_start..];
+    let clause_end = rest
+        .find("&&")
+        .into_iter()
+        .chain(rest.find("||"))
+        .chain(rest.find(';'))
+        .min()
+        .unwrap_or(rest.len());
+    rest[..clause_end].contains('<')
+}
+
 async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "bash: command missing"});
@@ -380,13 +447,19 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
         });
     }
     // Interactive-stdin guard
-    let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"']+)"#).expect("valid regex literal");
+    let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#).expect("valid regex literal");
     if let Some(caps) = script_re.captures(&command) {
+        let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
         let target_rel = caps[2].to_string();
         let target = cwd.join(&target_rel);
-        if target.exists() && !command.contains("--check") && !command.contains("-c") && !command.contains("-m") {
+        if target.exists()
+            && !command.contains("--check")
+            && !command.contains("-c")
+            && !command.contains("-m")
+            && !command_supplies_stdin(&command, match_start)
+        {
             if let Ok(fc) = fs::read_to_string(&target) {
-                if fc.contains("input(") || fc.contains("readline.question") || fc.contains("process.stdin.on") {
+                if has_interactive_stdin_call(&fc) {
                     return json!({
                         "result": format!("Refused: \"{command}\" — file contains interactive input() calls that block in non-interactive mode. File created successfully. Verify syntax: python -m py_compile {target_rel}"),
                         "error": "Interactive script detected",
@@ -412,7 +485,11 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
         let trimmed = trim_output(&result.stdout, max_output);
         if result.timed_out {
             if let Some(ref m) = marker { let _ = fs::remove_file(m); }
-            return json!({"result": if trimmed.is_empty() { "(no output before timeout)".to_string() } else { trimmed.clone() }, "error": format!("Timed out (killed after {bash_timeout_secs}s)"), "command": command});
+            return json!({
+                "result": format_bash_timeout_output(&trimmed),
+                "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
+                "command": command,
+            });
         }
         if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
         if let Some(err) = result.error {
@@ -452,7 +529,11 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
                 return json!({"result": "(no matches found)", "command": command});
             }
             if code == 124 {
-                return json!({"result": if trimmed.is_empty() { "(no output before timeout)".to_string() } else { trimmed }, "error": format!("Timed out (killed after {bash_timeout_secs}s)"), "command": command});
+                return json!({
+                    "result": format_bash_timeout_output(&trimmed),
+                    "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
+                    "command": command,
+                });
             }
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
@@ -464,6 +545,14 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
             .await;
             json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
+    }
+}
+
+fn format_bash_timeout_output(trimmed: &str) -> String {
+    if trimmed.is_empty() {
+        "(no output before timeout — note: pipes like `| tail` buffer output until EOF, and foreground servers or prompts block until timeout; background daemons with `>/tmp/out.log 2>&1 </dev/null &` or drop buffering pipes to inspect progress)".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -737,6 +826,97 @@ async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
     exec_read_and_patch_with_ctx(args, cwd, None).await
 }
 
+/// If every non-empty line in `s` carries `itsy`'s `read_file` line-number
+/// gutter (`   12│ text`), strip the gutter so small models that accidentally
+/// copy numbered lines into `old_str` still patch cleanly.
+fn strip_read_file_gutter(s: &str) -> Option<String> {
+    let mut matched = 0usize;
+    let mut out_lines: Vec<&str> = Vec::new();
+    for line in s.split('\n') {
+        if line.is_empty() {
+            out_lines.push("");
+            continue;
+        }
+        let trimmed_start = line.trim_start_matches(' ');
+        let digit_len = trimmed_start
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            return None;
+        }
+        let after_digits = &trimmed_start[digit_len..];
+        if let Some(rest) = after_digits.strip_prefix("│ ") {
+            out_lines.push(rest);
+            matched += 1;
+        } else {
+            let rest = after_digits.strip_prefix('│')?;
+            out_lines.push(rest);
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        None
+    } else {
+        Some(out_lines.join("\n"))
+    }
+}
+
+/// Build an actionable mismatch diagnostic when `old_str` isn't found in `content`,
+/// showing the closest matching window and exact first diverging line.
+fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str) -> String {
+    let file_lines: Vec<&str> = content.split('\n').collect();
+    let old_lines: Vec<&str> = old_str.split('\n').collect();
+    let mut msg = format!("old_str not found in {path}.");
+
+    if !old_lines.is_empty() && !file_lines.is_empty() && file_lines.len() <= 2000 {
+        let win_len = old_lines.len().min(file_lines.len());
+        let mut best_start = 0usize;
+        let mut best_score = 0usize;
+        for start in 0..=file_lines.len().saturating_sub(win_len) {
+            let mut score = 0usize;
+            for j in 0..win_len {
+                let fl = file_lines[start + j];
+                let ol = old_lines[j];
+                if fl == ol {
+                    score += 4;
+                } else if fl.trim() == ol.trim() && !ol.trim().is_empty() {
+                    score += 3;
+                } else if !ol.trim().is_empty()
+                    && (fl.contains(ol.trim()) || ol.contains(fl.trim()))
+                {
+                    score += 1;
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_start = start;
+            }
+        }
+        if best_score > 0 {
+            if let Some(j) = (0..win_len).find(|&j| file_lines[best_start + j] != old_lines[j]) {
+                let line_no = best_start + j + 1;
+                let f_show = crate::security::truncate_utf8(file_lines[best_start + j], 140);
+                let o_show = crate::security::truncate_utf8(old_lines[j], 140);
+                msg.push_str(&format!(
+                    "\nClosest match starts at line {}; first mismatch at line {line_no}:\n  file:    {:?}\n  old_str: {:?}",
+                    best_start + 1,
+                    f_show,
+                    o_show
+                ));
+            }
+        }
+    }
+
+    if file_lines.len() <= 40 {
+        msg.push_str(&format!(
+            "\nTip: {path} is only {} lines — you can also overwrite it directly with write_file.",
+            file_lines.len()
+        ));
+    }
+    msg
+}
+
 async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return json!({"error": "read_and_patch rejected: path missing"});
@@ -752,14 +932,47 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         Ok(c) => c,
         Err(e) => return json!({"error": e.to_string()}),
     };
-    let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
-    let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
-    if old_str.is_empty() {
+    let raw_old = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_new = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
+    if raw_old.is_empty() {
         return json!({"error": "read_and_patch rejected: old_str must be non-empty"});
     }
-    let count = content.matches(old_str).count();
+
+    let mut eff_old = raw_old.to_string();
+    let mut eff_new = raw_new.to_string();
+    let mut count = content.matches(&eff_old).count();
+
+    // Small models often copy `read_file`'s line-number gutter (`   1│ ...`)
+    // directly into `old_str`. Strip the gutter and retry if it yields a unique match.
     if count == 0 {
-        return json!({"error": format!("old_str not found in {path}")});
+        if let Some(stripped_old) = strip_read_file_gutter(raw_old) {
+            let sc = content.matches(&stripped_old).count();
+            if sc == 1 {
+                eff_old = stripped_old;
+                if let Some(stripped_new) = strip_read_file_gutter(raw_new) {
+                    eff_new = stripped_new;
+                }
+                count = sc;
+            }
+        }
+    }
+
+    // Handle CRLF files when the model sends LF line endings in `old_str`.
+    if count == 0 && content.contains("\r\n") && !eff_old.contains("\r\n") {
+        let crlf_old = eff_old.replace('\n', "\r\n");
+        let cc = content.matches(&crlf_old).count();
+        if cc == 1 {
+            eff_old = crlf_old;
+            if !eff_new.contains("\r\n") {
+                eff_new = eff_new.replace('\n', "\r\n");
+            }
+            count = cc;
+        }
+    }
+
+    if count == 0 {
+        let diag_old = strip_read_file_gutter(raw_old).unwrap_or_else(|| raw_old.to_string());
+        return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old)});
     }
     if count > 1 {
         return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
@@ -768,7 +981,7 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
     }
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(content.clone()));
-    let new_content = content.replacen(old_str, new_str, 1);
+    let new_content = content.replacen(&eff_old, &eff_new, 1);
     if let Err(e) = fs::write(&safe.full_path, &new_content) {
         return json!({"error": e.to_string()});
     }
@@ -778,10 +991,10 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     }
     get_file_state_tracker().record_write_with_original(&safe.full_path, Some(&content), &new_content);
     get_read_tracker().record_write(&safe.full_path, cwd);
-    let prefix = new_content.split(new_str).next().unwrap_or("");
+    let prefix = new_content.split(&eff_new).next().unwrap_or("");
     let line_num = prefix.split('\n').count();
     if let Some(fs_tui) = ctx.and_then(|c| c.fullscreen.as_ref()) {
-        fs_tui.add_diff(path, old_str, new_str, line_num as u32);
+        fs_tui.add_diff(path, &eff_old, &eff_new, line_num as u32);
     }
     json!({"result": format!("Read and patched {path} at line {line_num}"), "action": "Edited", "path": path, "line": line_num})
 }
@@ -825,13 +1038,7 @@ async fn exec_create_and_run_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     let mut output = format!("Created {path} ({lines} lines)");
     let mut cmd_error = false;
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-        let interactive = content.contains("input(")
-            || content.contains("readline")
-            || content.contains("process.stdin")
-            || content.contains("Scanner(")
-            || content.contains("gets")
-            || content.contains("read()");
-        if interactive {
+        if has_interactive_stdin_call(content) && !command_supplies_stdin(cmd, 0) {
             output.push_str("\n⚠ File contains interactive input calls. Skipping execution.");
             return json!({"result": output, "action": "Created", "path": path, "lines": lines});
         }
@@ -917,12 +1124,13 @@ async fn exec_run(args: &Value, cwd: &Path) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "run: command missing"});
     };
-    let script_re = regex::Regex::new(r#"^(python3?|node|ruby)\s+["']?([^\s"']+)"#).expect("valid regex literal");
+    let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#).expect("valid regex literal");
     if let Some(caps) = script_re.captures(command) {
+        let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
         let target = cwd.join(&caps[2]);
-        if target.exists() {
+        if target.exists() && !command_supplies_stdin(command, match_start) {
             if let Ok(content) = fs::read_to_string(&target) {
-                if content.contains("input(") || content.contains("readline") || content.contains("process.stdin") {
+                if has_interactive_stdin_call(&content) {
                     return json!({"result": format!("Refused: \"{command}\" — interactive input detected."), "error": "Interactive script", "command": command});
                 }
             }
@@ -1664,6 +1872,29 @@ mod tests {
             "must refuse interactive scripts; got {:?}", r);
     }
 
+    #[test]
+    fn interactive_stdin_detector_avoids_word_boundary_false_positives() {
+        // Real interactive calls are caught.
+        assert!(has_interactive_stdin_call("x = input('prompt: ')\n"));
+        assert!(has_interactive_stdin_call("input()\n"));
+        assert!(has_interactive_stdin_call("data = sys.stdin.read()\n"));
+        assert!(has_interactive_stdin_call("rl.readline.question('?', cb)\n"));
+        assert!(has_interactive_stdin_call("process.stdin.on('data', fn)\n"));
+        // Helper functions and file reads must NOT be flagged.
+        assert!(!has_interactive_stdin_call("def read_input():\n    return open('x').read()\n"));
+        assert!(!has_interactive_stdin_call("val = parse_input(raw)\n"));
+        assert!(!has_interactive_stdin_call("obj.input('value')\n"));
+        assert!(!has_interactive_stdin_call("# input() in a comment\nprint('ok')\n"));
+
+        // Stdin-supplied commands are allowed; downstream pipes are still caught.
+        let cmd1 = "echo hello | python3 ask.py";
+        assert!(command_supplies_stdin(cmd1, cmd1.find("python3").unwrap()));
+        let cmd2 = "cd /app && python3 ask.py < input.txt";
+        assert!(command_supplies_stdin(cmd2, cmd2.find("python3").unwrap()));
+        let cmd3 = "python3 ask.py | head -5";
+        assert!(!command_supplies_stdin(cmd3, cmd3.find("python3").unwrap()));
+    }
+
     // ── exec_find_and_read ─────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1775,5 +2006,44 @@ mod tests {
         let out = r["result"].as_str().unwrap();
         assert!(out.contains("l2") && out.contains("l3"));
         assert!(!out.contains("l1") && !out.contains("l4"));
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_auto_strips_read_file_gutter_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("about.md");
+        std::fs::write(&file, "line one\nline two\nline three\n").unwrap();
+        let r = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "   1│ line one\n   2│ line two",
+                "new_str": "line ONE\nline TWO"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(r.get("error").is_none(), "expected gutter strip patch to succeed: {r}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "line ONE\nline TWO\nline three\n");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_mismatch_reports_exact_diverging_line_and_short_file_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("conflict.md");
+        std::fs::write(&file, "<<<<<<< HEAD\nalpha\n=======\nbeta\n>>>>>>> branch\n").unwrap();
+        let r = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "<<<<<<< HEAD\nalpha\n======\nbeta\n>>>>>>> branch",
+                "new_str": "beta"
+            }),
+            dir.path(),
+        )
+        .await;
+        let err = r["error"].as_str().expect("must error");
+        assert!(err.contains("first mismatch at line 3"), "got: {err}");
+        assert!(err.contains("\"=======\""), "must show file line: {err}");
+        assert!(err.contains("\"======\""), "must show old_str line: {err}");
+        assert!(err.contains("write_file"), "must include short-file tip: {err}");
     }
 }

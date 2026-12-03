@@ -55,6 +55,11 @@ static REASONING_MODEL_RE: Lazy<Regex> = Lazy::new(|| {
     .expect("reasoning model regex compiles")
 });
 
+/// Returns true if `model_name` is a known reasoning / thinking model family.
+pub fn is_reasoning_model(model_name: &str) -> bool {
+    REASONING_MODEL_RE.is_match(&model_name.to_ascii_lowercase())
+}
+
 /// Mutate the request body to add provider-gated reasoning fields.
 ///
 /// Provider gating (preserved from the JS):
@@ -138,8 +143,9 @@ pub fn apply_thinking_budget_for_provider(
 
     // OpenAI-style `reasoning_effort`. Never send to Anthropic (rejects with 400)
     // or non-OpenAI clouds. Keep on OpenAI cloud / OpenRouter and local
-    // llama.cpp reasoning models. On Ollama `/v1`, `reasoning_effort: "none"`
-    // cleanly disables thinking during recovery retries.
+    // llama.cpp reasoning models. On Ollama `/v1`, leave the model's native
+    // thinking untouched (enforced client-side via SSE budget guard) and send
+    // `reasoning_effort: "none"` only when explicitly disabling thinking.
     if is_reasoning_model && !disable && (is_openai_cloud || is_local_llama_cpp) {
         let effort = if tokens <= 500 {
             "low"

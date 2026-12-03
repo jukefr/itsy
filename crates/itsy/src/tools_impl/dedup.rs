@@ -21,12 +21,22 @@ pub fn idempotent_write_key(name: &str, args: &Value) -> String {
 }
 
 /// Returns true when a bash command has no observable side effects.
-/// Used by the contract gate to distinguish read-only from mutating bash.
+/// Used by the contract gate and loop detector to distinguish read-only
+/// inspection commands from mutating shell commands.
 pub fn bash_is_read_only(args: &Value) -> bool {
     let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
         return false;
     };
-    if cmd.contains('>') {
+    // Strip harmless stderr/fd redirections before checking for file-writing `>`
+    // so commands like `grep foo . 2>/dev/null` or `git log 2>&1 | head -20`
+    // are accurately classified as read-only rather than mutating.
+    let cleaned = cmd
+        .replace("2>&1", " ")
+        .replace("1>&2", " ")
+        .replace(">&2", " ")
+        .replace("2>/dev/null", " ")
+        .replace("2> /dev/null", " ");
+    if cleaned.contains('>') {
         return false;
     }
     const READ_ONLY: &[&str] = &[
@@ -42,7 +52,7 @@ pub fn bash_is_read_only(args: &Value) -> bool {
         "cd", "export", "unset", "source", ".", "exec", "eval",
         "tee", "shred",
     ];
-    for segment in cmd.split(['|', ';', '&']) {
+    for segment in cleaned.split(['|', ';', '&']) {
         let trimmed = segment.trim();
         if trimmed.is_empty() {
             continue;
@@ -206,5 +216,14 @@ mod tests {
     fn awk_sed_without_inplace_are_pure() {
         assert!(bash_is_read_only(&b("sed 's/x/y/' file.txt")));
         assert!(bash_is_read_only(&b("awk '{print $1}' file.txt")));
+    }
+
+    /// Harmless stderr/devnull redirects stay read-only while file redirects stay impure.
+    #[test]
+    fn stderr_and_devnull_redirections_remain_read_only() {
+        assert!(bash_is_read_only(&b("cd /app && grep -rn foo . 2>/dev/null")));
+        assert!(bash_is_read_only(&b("git log --all --oneline 2>&1 | head -20")));
+        assert!(!bash_is_read_only(&b("git log 2> err.log")));
+        assert!(!bash_is_read_only(&b("printf 'x' > /app/out.txt")));
     }
 }

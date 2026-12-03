@@ -103,14 +103,23 @@ impl FileStateTracker {
         let mut g = self.known.lock();
 
         if self.disabled {
-            // Even with diff mode off, we still need to surface
-            // "unchanged" — otherwise the agent loop can't tell a reread
-            // of identical content apart from a fresh read, and the
-            // no-progress nudge stays silent on reread loops.
-            let prior_hash = g.get(path).map(|e| e.hash.clone());
+            // Even with diff mode off, we still need to surface "unchanged"
+            // on immediate repeat reads so the no-progress guard catches reread
+            // loops. Never suppress content if the file has never actually been
+            // returned by `read_file` yet (`prior_read_count == 0`, e.g. only
+            // seeded by `write_file`/`read_and_patch`) or if the last read was
+            // >60s ago when the model genuinely needs to re-inspect the file.
+            let (prior_hash, prior_read_count, recent) = match g.get(path) {
+                Some(e) => (
+                    Some(e.hash.clone()),
+                    e.read_count,
+                    e.recorded_at.elapsed() <= Duration::from_secs(60),
+                ),
+                None => (None, 0, false),
+            };
             self.originals.lock().entry(path.to_path_buf()).or_insert_with(|| content.to_string());
-            let unchanged = prior_hash.as_deref() == Some(hash.as_str());
-            let prior_read_count = g.get(path).map(|e| e.read_count).unwrap_or(0);
+            let unchanged =
+                prior_read_count > 0 && recent && prior_hash.as_deref() == Some(hash.as_str());
             g.insert(
                 path.to_path_buf(),
                 Entry {
@@ -722,6 +731,28 @@ mod tests {
         assert!(matches!(t.record(&p, "different\n"), RecordResult::Full));
         // Re-read of the new content is again Unchanged.
         assert!(matches!(t.record(&p, "different\n"), RecordResult::Unchanged));
+    }
+
+    #[test]
+    fn record_returns_full_after_write_when_never_read_and_diff_disabled() {
+        let t = FileStateTracker {
+            known: Mutex::new(HashMap::new()),
+            originals: Mutex::new(HashMap::new()),
+            disabled: true,
+            context_lines: 3,
+            max_ratio: 0.5,
+            ttl: Duration::from_secs(60),
+        };
+        let p = PathBuf::from("/x/new_server.py");
+        // Model creates file via write_file (read_count stays 0).
+        t.record_write_with_original(&p, Some(""), "print('hi')\n");
+        // First explicit read_file must return Full so the model can inspect it.
+        assert!(
+            matches!(t.record(&p, "print('hi')\n"), RecordResult::Full),
+            "first read_file after write_file must not be suppressed as Unchanged"
+        );
+        // Immediate back-to-back second read_file IS Unchanged.
+        assert!(matches!(t.record(&p, "print('hi')\n"), RecordResult::Unchanged));
     }
 
     #[test]
