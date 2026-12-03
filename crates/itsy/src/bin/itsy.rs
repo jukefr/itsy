@@ -1391,10 +1391,12 @@ fn record_usage(data: &Value, session: &AgentSession, is_tool_call: bool) {
         );
         session.mutable.lock().trace.record_tokens(pt, ct);
 
-        // Mirror cumulative cost into the fullscreen status line.
+        // Mirror live context occupancy (latest turn's prompt + completion)
+        // and cumulative session cost into the fullscreen TUI footer.
         let cost = session.shared.read().tokens.cost_usd;
         let fs_handle = session.mutable.lock().fullscreen.clone();
         if let Some(fs) = fs_handle {
+            fs.set_token_count(pt as u32, ct as u32);
             fs.set_cost_usd(cost);
         }
     }
@@ -1902,6 +1904,11 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         if let Ok(m) = Arc::try_unwrap(trace_arc) {
             locked.trace = m.into_inner();
         }
+        if locked.history.is_empty() {
+            if let Some(fs) = locked.fullscreen.clone() {
+                fs.set_token_count(0, 0);
+            }
+        }
     }
 
     res
@@ -2065,8 +2072,6 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>, open_setup: bool) -> Re
             if win > 0 {
                 fs.set_context_window(win);
             }
-            let totals = session.shared.read().tokens.stats();
-            fs.set_token_count(totals.prompt as u32, totals.completion as u32);
         }
         let event = match recv {
             Ok(Some(ev)) => ev,

@@ -347,6 +347,12 @@ pub async fn chat_completion_streaming(
         "messages": messages,
         "stream": true,
     });
+    // Request token usage in the final SSE chunk so OpenAI-compatible servers
+    // (Ollama, OpenAI, vLLM, LM Studio, llama.cpp) report live context size.
+    let url_lower = ctx.base_url.to_ascii_lowercase();
+    if !url_lower.contains("anthropic.com") && !url_lower.contains("claude") {
+        body["stream_options"] = json!({"include_usage": true});
+    }
     apply_token_and_temp_fields(&mut body, ctx.base_url, ctx.model_name, max_tokens, temperature);
     if !ctx.tools.is_empty() {
         body["tools"] = json!(ctx.tools);
@@ -486,6 +492,14 @@ pub async fn chat_completion_streaming(
         })
     }).collect();
 
+    let est_completion_chars = content.len()
+        + reasoning.len()
+        + tool_calls
+            .iter()
+            .filter_map(|tc| tc.pointer("/function/arguments").and_then(|v| v.as_str()))
+            .map(|s| s.len())
+            .sum::<usize>();
+
     let mut message = json!({"role": "assistant"});
     if !content.is_empty() {
         message["content"] = Value::String(content);
@@ -507,6 +521,24 @@ pub async fn chat_completion_streaming(
     });
     if let Some(u) = usage {
         value["usage"] = u;
+    } else {
+        // Fallback token estimate when a streaming server omits `usage` even
+        // with `stream_options.include_usage = true`.
+        let prompt_bytes = serde_json::to_string(&body["messages"])
+            .map(|s| s.len())
+            .unwrap_or(0)
+            + body
+                .get("tools")
+                .and_then(|t| serde_json::to_string(t).ok())
+                .map(|s| s.len())
+                .unwrap_or(0);
+        let pt = (prompt_bytes / 4).max(1) as u64;
+        let ct = (est_completion_chars / 4).max(1) as u64;
+        value["usage"] = json!({
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": pt + ct,
+        });
     }
 
     // Same normalisation chat_completion does — handle Qwen3 XML tool calls
@@ -1922,6 +1954,35 @@ mod tests {
         // Non-assistant messages pass through untouched.
         let user_msg = json!({"role": "user", "content": "hi", "reasoning": "keep"});
         assert_eq!(sanitize_outgoing_message(&user_msg), user_msg);
+    }
+
+    #[tokio::test]
+    async fn streaming_requests_and_parses_ollama_final_usage_chunk() {
+        let server = MockServer::start().await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\
+                   data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\
+                   data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4210,\"completion_tokens\":38,\"total_tokens\":4248}}\n\
+                   data: [DONE]\n";
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"hello"})];
+        let v = chat_completion_streaming(&chat_ctx(&server.uri(), vec![], &convo), |_| {})
+            .await
+            .expect("streaming response");
+        assert_eq!(v["usage"]["prompt_tokens"], 4210);
+        assert_eq!(v["usage"]["completion_tokens"], 38);
+
+        let reqs = server.received_requests().await.unwrap();
+        let req_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(req_body["stream_options"]["include_usage"], true);
     }
 }
 
