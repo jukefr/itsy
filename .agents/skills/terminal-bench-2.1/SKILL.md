@@ -42,8 +42,8 @@ Every task spans a distinct difficulty tier AND overlaps with `smallcode`'s publ
    podman run --rm \
      -v "$PWD:/src:Z" -w /src \
      -v "$HOME/.cargo/registry:/usr/local/cargo/registry:Z" \
-     rust:1.85-alpine \
-     sh -c 'apk add --no-cache musl-dev gcc && cargo build --release --target x86_64-unknown-linux-musl'
+     docker.io/library/rust:alpine \
+     sh -c 'apk add --no-cache musl-dev gcc && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-musl'
    ```
    Output: `target/x86_64-unknown-linux-musl/release/itsy` (fully static ELF).
 

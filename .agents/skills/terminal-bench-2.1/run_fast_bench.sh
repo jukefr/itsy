@@ -35,7 +35,7 @@ TASKS=(
 if [ ! -x "$BINARY" ]; then
     echo "error: static itsy binary not found at $BINARY" >&2
     echo "Build it first with:" >&2
-    echo "  podman run --rm -v \"\$PWD:/src:Z\" -w /src rust:1.85-alpine sh -c 'apk add --no-cache musl-dev gcc && cargo build --release --target x86_64-unknown-linux-musl'" >&2
+    echo "  podman run --rm -v \"\$PWD:/src:Z\" -w /src -v \"\$HOME/.cargo/registry:/usr/local/cargo/registry:Z\" docker.io/library/rust:alpine sh -c 'apk add --no-cache musl-dev gcc && RUSTFLAGS=\"-C target-feature=+crt-static\" cargo build --release --target x86_64-unknown-linux-musl'" >&2
     exit 1
 fi
 

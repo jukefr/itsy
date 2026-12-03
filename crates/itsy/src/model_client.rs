@@ -212,6 +212,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 .unwrap_or(0);
             let thinking_chars = value
                 .pointer("/choices/0/message/reasoning_content")
+                .or_else(|| value.pointer("/choices/0/message/reasoning"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.len())
                 .unwrap_or(0);
@@ -396,8 +397,13 @@ pub async fn chat_completion_streaming(
                         on_event(StreamEvent::Thinking(think));
                     }
                 }
-                // delta.reasoning_content → emit as thinking directly.
-                if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                // delta.reasoning_content (llama.cpp/DeepSeek) or delta.reasoning (Ollama)
+                // → emit as thinking directly.
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                {
                     if !r.is_empty() {
                         reasoning.push_str(r);
                         on_event(StreamEvent::Thinking(r.to_string()));
@@ -948,6 +954,7 @@ pub fn recover_reasoning_answer(msg: &mut Value) -> bool {
     }
     let reasoning = msg
         .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
