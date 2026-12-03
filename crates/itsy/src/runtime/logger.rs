@@ -87,6 +87,10 @@ impl Logger {
             }
         }
         let line = serde_json::to_string(&payload).unwrap_or_default();
+        if crate::fullscreen::is_active() {
+            crate::session_log::log(&line);
+            return;
+        }
         match target.as_str() {
             "stderr" => eprintln!("{line}"),
             _ => {
@@ -149,7 +153,7 @@ pub fn info(event: &str, area: &str, error: Option<&str>) {
 pub fn warn(event: &str, area: &str, error: Option<&str>) {
     let fields = build_fields(area, error);
     logger().warn(event, Some(&fields));
-    if env::var("ITSY_DEBUG").is_ok() {
+    if env::var("ITSY_DEBUG").is_ok() && !crate::fullscreen::is_active() {
         eprintln!("[{area}] warn: {}", error.unwrap_or(""));
     }
 }
@@ -175,7 +179,7 @@ fn build_fields(area: &str, error: Option<&str>) -> Value {
 // ---------------------------------------------------------------------------
 
 pub fn debug(area: &str, msg: &str) {
-    if env::var("ITSY_DEBUG").is_ok() {
+    if env::var("ITSY_DEBUG").is_ok() && !crate::fullscreen::is_active() {
         eprintln!("[{area}] {msg}");
     }
 }

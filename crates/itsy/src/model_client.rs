@@ -29,6 +29,15 @@ pub struct ChatContext<'a> {
     pub force_disable_thinking: bool,
 }
 
+/// Emit diagnostic/error text to stderr only when the fullscreen Ratatui TUI
+/// does NOT own the terminal (otherwise raw stderr bytes bleed over the UI).
+fn emit_client_stderr(msg: &str) {
+    crate::session_log::log(msg);
+    if !crate::fullscreen::is_active() {
+        eprintln!("{msg}");
+    }
+}
+
 /// Strip internal UI metadata and prior-turn reasoning fields before sending
 /// conversation history back to an OpenAI-compatible API.
 ///
@@ -178,7 +187,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
-                eprintln!("  \x1b[31m✗ {e}\x1b[0m");
+                emit_client_stderr(&format!("  \x1b[31m✗ {e}\x1b[0m"));
                 return None;
             }
         };
@@ -199,10 +208,10 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 continue;
             }
             let redacted = crate::security::redact_string(&text);
-            eprintln!(
+            emit_client_stderr(&format!(
                 "  \x1b[31m✗ API error {status}: {}\x1b[0m",
                 crate::security::truncate_utf8(&redacted, 200)
-            );
+            ));
             return None;
         }
 
@@ -221,9 +230,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             .unwrap_or("");
         if finish_reason == "length" && tokens > 0 && !length_retried {
             length_retried = true;
-            eprintln!(
+            emit_client_stderr(
                 "  \x1b[33m⚠ finish_reason=length with thinking enabled — \
-                 retrying with thinking disabled\x1b[0m"
+                 retrying with thinking disabled\x1b[0m",
             );
             crate::model::thinking_budget::apply_thinking_budget(
                 &mut body,
@@ -249,9 +258,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 .unwrap_or(0);
             if thinking_chars > 0 {
                 let thinking_est = thinking_chars / 4; // rough chars-to-tokens estimate
-                eprintln!(
+                emit_client_stderr(&format!(
                     "  \x1b[90m[tokens] completion={completion} thinking~{thinking_est} ({thinking_chars}chars)\x1b[0m"
-                );
+                ));
             }
         }
 
@@ -384,10 +393,10 @@ pub async fn chat_completion_streaming(
         }
         let text = res.text().await.unwrap_or_default();
         let redacted = crate::security::redact_string(&text);
-        eprintln!(
+        emit_client_stderr(&format!(
             "  \x1b[31m✗ API error {status}: {}\x1b[0m",
             crate::security::truncate_utf8(&redacted, 200)
-        );
+        ));
         return None;
     }
 

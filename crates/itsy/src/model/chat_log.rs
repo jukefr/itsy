@@ -32,7 +32,7 @@ pub fn record(request: &Value, response: &Value, attempt: u32) {
         Ok(line) => crate::session_log::log(&format!("[chat] {line}")),
         Err(e) => {
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            if WARNED.set(()).is_ok() {
+            if WARNED.set(()).is_ok() && !crate::fullscreen::is_active() {
                 eprintln!("[chat-log] failed to serialise call #{n}: {e}");
             }
         }

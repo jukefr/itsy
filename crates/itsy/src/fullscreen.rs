@@ -224,6 +224,16 @@ const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 pub static SPINNER_TICK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+static FULLSCREEN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` while the fullscreen Ratatui alternate-screen event loop owns
+/// the terminal. Background modules must never write raw `println!`/`eprintln!`
+/// bytes to stdout/stderr while this is true, or they will bleed over the TUI.
+pub fn is_active() -> bool {
+    FULLSCREEN_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static MODAL_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// Interactive update prompt state machine (matching `paneo`'s confirmation popup).
@@ -1198,90 +1208,140 @@ fn truncate_mid(s: &str, max_chars: usize) -> String {
 
 fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'static> {
     let p = &st.omp_theme;
+    let total_w = width as usize;
 
-    let mut left: Vec<Span<'static>> = vec![Span::raw("  ")];
-    if st.busy || st.active().streaming {
-        let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
-        let label = if !st.status.is_empty() {
-            st.status.clone()
-        } else {
-            "working…".to_string()
-        };
-        left.push(Span::styled(format!("{spinner} "), Style::default().fg(p.accent)));
-        left.push(Span::styled(label, Style::default().fg(p.text)));
-        left.push(Span::styled("  ·  Ctrl+C stop", Style::default().fg(p.dim)));
-    } else {
+    let spans_width = |ss: &[Span<'static>]| -> usize {
+        ss.iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum()
+    };
+
+    // Build progressive left-side candidates (most complete -> most compact)
+    // so narrow terminals (~80 cols) never drop the live context counter.
+    let build_left = |detail: u8| -> Vec<Span<'static>> {
+        let mut left: Vec<Span<'static>> = vec![Span::raw("  ")];
+        if st.busy || st.active().streaming {
+            let spinner = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+            let label = if !st.status.is_empty() {
+                st.status.clone()
+            } else {
+                "working…".to_string()
+            };
+            left.push(Span::styled(format!("{spinner} "), Style::default().fg(p.accent)));
+            left.push(Span::styled(label, Style::default().fg(p.text)));
+            if detail >= 2 {
+                left.push(Span::styled("  ·  Ctrl+C stop", Style::default().fg(p.dim)));
+            }
+            return left;
+        }
         left.push(Span::styled(st.model.clone(), Style::default().fg(p.muted)));
-        if !st.provider.is_empty() {
+        if detail >= 1 && !st.provider.is_empty() {
             left.push(Span::styled(
                 format!(" · {}", st.provider),
                 Style::default().fg(p.dim),
             ));
         }
-        let dir = short_cwd_label(&st.cwd);
-        let dir_label = match &st.git_branch {
-            Some(b) => format!(" · {dir} ({b})"),
-            None => format!(" · {dir}"),
-        };
-        left.push(Span::styled(dir_label, Style::default().fg(p.dim)));
-        if st.sessions.len() > 1 {
-            left.push(Span::styled(" · ", Style::default().fg(p.dim)));
-            for (i, tab) in st.sessions.iter().enumerate() {
-                let style = if i == st.active_session {
-                    Style::default().fg(p.text).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(p.dim)
-                };
-                left.push(Span::styled(format!("{} ", tab.title), style));
+        if detail >= 2 {
+            let dir = short_cwd_label(&st.cwd);
+            let dir_label = match &st.git_branch {
+                Some(b) => format!(" · {dir} ({b})"),
+                None => format!(" · {dir}"),
+            };
+            left.push(Span::styled(dir_label, Style::default().fg(p.dim)));
+            if st.sessions.len() > 1 {
+                left.push(Span::styled(" · ", Style::default().fg(p.dim)));
+                for (i, tab) in st.sessions.iter().enumerate() {
+                    let style = if i == st.active_session {
+                        Style::default().fg(p.text).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(p.dim)
+                    };
+                    left.push(Span::styled(format!("{} ", tab.title), style));
+                }
             }
+        }
+        left
+    };
+
+    // Build progressive right-side candidates (full hints -> compact -> ctx only).
+    let build_right = |detail: u8| -> Vec<Span<'static>> {
+        let mut right: Vec<Span<'static>> = Vec::new();
+        if let Some(upd) = &st.available_update {
+            let tag_str = if detail >= 1 {
+                format!("↑ v{} (Ctrl+U)  ·  ", upd.latest_version)
+            } else {
+                format!("↑ v{} · ", upd.latest_version)
+            };
+            right.push(Span::styled(tag_str, Style::default().fg(p.warning)));
+        }
+
+        if st.context_window > 0 {
+            let used = st.token_prompt.saturating_add(st.token_completion);
+            let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
+            let ctx_color = if pct >= 85.0 {
+                p.error
+            } else if pct >= 70.0 {
+                p.warning
+            } else {
+                p.muted
+            };
+            let pct_int = pct.round() as u32;
+            let ctx_str = if detail >= 1 {
+                format!("{} / {} ({pct_int}%)", format_k(used), format_k(st.context_window))
+            } else {
+                format!("{}/{}", format_k(used), format_k(st.context_window))
+            };
+            right.push(Span::styled(ctx_str, Style::default().fg(ctx_color)));
+        }
+
+        let hint = match detail {
+            3 => {
+                if st.palette_open {
+                    Some("↑↓ select · Tab complete · Enter run")
+                } else if st.show_thinking {
+                    Some("thinking on · Ctrl+, config · / help")
+                } else {
+                    Some("Ctrl+, config · / help")
+                }
+            }
+            2 => Some("Ctrl+, config"),
+            _ => None,
+        };
+        if let Some(h) = hint {
+            if !right.is_empty() {
+                right.push(Span::styled("  ·  ", Style::default().fg(p.dim)));
+            }
+            right.push(Span::styled(h, Style::default().fg(p.dim)));
+        }
+        right.push(Span::raw("  "));
+        right
+    };
+
+    // Pick the richest (left_detail, right_detail) combination that fits cleanly
+    // with at least 2 spaces of breathing room between left and right.
+    let tiers: [(u8, u8); 7] = [
+        (2, 3),
+        (2, 2),
+        (2, 1),
+        (1, 2),
+        (1, 1),
+        (0, 1),
+        (0, 0),
+    ];
+    for (ld, rd) in tiers {
+        let left = build_left(ld);
+        let right = build_right(rd);
+        let lw = spans_width(&left);
+        let rw = spans_width(&right);
+        if total_w >= lw + rw + 2 {
+            let mut spans = left;
+            spans.push(Span::raw(" ".repeat(total_w - lw - rw)));
+            spans.extend(right);
+            return Line::from(spans);
         }
     }
 
-    let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(upd) = &st.available_update {
-        right.push(Span::styled(
-            format!("↑ v{} (Ctrl+U)  ·  ", upd.latest_version),
-            Style::default().fg(p.warning),
-        ));
-    }
-
-    if st.context_window > 0 {
-        let used = st.token_prompt.saturating_add(st.token_completion);
-        let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
-        let ctx_color = if pct >= 85.0 {
-            p.error
-        } else if pct >= 70.0 {
-            p.warning
-        } else {
-            p.muted
-        };
-        let pct_int = pct.round() as u32;
-        right.push(Span::styled(
-            format!("{} / {} ({pct_int}%)", format_k(used), format_k(st.context_window)),
-            Style::default().fg(ctx_color),
-        ));
-        right.push(Span::styled("  ·  ", Style::default().fg(p.dim)));
-    }
-
-    let hint = if st.palette_open {
-        "↑↓ select · Tab complete · Enter run  "
-    } else if st.show_thinking {
-        "thinking on · Ctrl+, config · / help  "
-    } else {
-        "Ctrl+, config · / help  "
-    };
-    right.push(Span::styled(hint, Style::default().fg(p.dim)));
-
-    let left_w: usize = left.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let right_w: usize = right.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let total_w = width as usize;
-
-    let mut spans = left;
-    if total_w > left_w + right_w {
-        spans.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
-        spans.extend(right);
-    }
-    Line::from(spans)
+    Line::from(build_left(0))
 }
 
 fn render_input<'a>(st: &'a FullscreenState, width: u16) -> Paragraph<'a> {
@@ -1822,6 +1882,7 @@ struct FullscreenTerminalGuard;
 
 impl FullscreenTerminalGuard {
     fn restore() {
+        FULLSCREEN_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
@@ -1865,6 +1926,7 @@ where
     F: FnMut(UiEvent),
 {
     install_terminal_panic_hook();
+    FULLSCREEN_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     enable_raw_mode()?;
     let _term_guard = FullscreenTerminalGuard;
     let mut stdout = io::stdout();
@@ -2758,5 +2820,19 @@ mod tests {
         assert!(txt3.contains("network timeout"));
         assert!(txt3.contains("Retry"));
         assert!(txt3.contains("Close"));
+    }
+
+    #[test]
+    fn footer_keeps_context_visible_at_80_columns() {
+        let fs = Fullscreen::with_theme_name("adaptive");
+        fs.set_provider("ollama");
+        fs.set_model("mimo-v2.6:latest");
+        fs.set_context_window(32_768);
+        fs.set_token_count(7_840, 620);
+        fs.set_git_branch(Some("main".into()));
+        let line = render_footer_bar(&fs.state.lock(), 80, 0);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("mimo-v2.6:latest"), "model missing: {text}");
+        assert!(text.contains("8.5k / 32k (26%)"), "context missing at 80 cols: {text}");
     }
 }
