@@ -62,7 +62,7 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
     let cols = buf.area.width as usize;
     let rows = buf.area.height as usize;
 
-    let cell_w = 8.4f64;
+    let cell_w = 8.1f64;
     let cell_h = 18.0f64;
     let pad_x = 18.0f64;
     let pad_top = 42.0f64;
@@ -117,7 +117,94 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
         }
     }
 
-    // 2. Text runs grouped by matching foreground + modifiers
+    // 2. Crisp SVG vector strokes for box-drawing & progress-bar cells
+    let is_vector_sym = |sym: &str| {
+        matches!(
+            sym,
+            "─" | "│" | "╭" | "╮" | "╰" | "╯" | "┌" | "┐" | "└" | "┘" | "█" | "░" | "▒" | "▓" | "┃"
+        )
+    };
+    s.push_str("    <g stroke-linecap=\"square\" stroke-width=\"1.2\" fill=\"none\">\n");
+    for y in 0..rows {
+        let y0 = pad_top + y as f64 * cell_h;
+        let ym = y0 + cell_h * 0.5;
+        let y1 = y0 + cell_h;
+        for x in 0..cols {
+            let cell = &buf[(x as u16, y as u16)];
+            let sym = cell.symbol();
+            if !is_vector_sym(sym) {
+                continue;
+            }
+            let fg = color_to_hex(cell.fg, fg_hex);
+            let x0 = pad_x + x as f64 * cell_w;
+            let xm = x0 + cell_w * 0.5;
+            let x1 = x0 + cell_w;
+            match sym {
+                "─" => s.push_str(&format!(
+                    r##"      <line x1="{x0:.2}" y1="{ym:.2}" x2="{x1:.2}" y2="{ym:.2}" stroke="{fg}"/>
+"##
+                )),
+                "│" => s.push_str(&format!(
+                    r##"      <line x1="{xm:.2}" y1="{y0:.2}" x2="{xm:.2}" y2="{y1:.2}" stroke="{fg}"/>
+"##
+                )),
+                "┃" => s.push_str(&format!(
+                    r##"      <line x1="{xm:.2}" y1="{y0:.2}" x2="{xm:.2}" y2="{y1:.2}" stroke="{fg}" stroke-width="2.2"/>
+"##
+                )),
+                "╭" => s.push_str(&format!(
+                    r##"      <path d="M {x1:.2} {ym:.2} Q {xm:.2} {ym:.2} {xm:.2} {y1:.2}" stroke="{fg}"/>
+"##
+                )),
+                "╮" => s.push_str(&format!(
+                    r##"      <path d="M {x0:.2} {ym:.2} Q {xm:.2} {ym:.2} {xm:.2} {y1:.2}" stroke="{fg}"/>
+"##
+                )),
+                "╰" => s.push_str(&format!(
+                    r##"      <path d="M {xm:.2} {y0:.2} Q {xm:.2} {ym:.2} {x1:.2} {ym:.2}" stroke="{fg}"/>
+"##
+                )),
+                "╯" => s.push_str(&format!(
+                    r##"      <path d="M {xm:.2} {y0:.2} Q {xm:.2} {ym:.2} {x0:.2} {ym:.2}" stroke="{fg}"/>
+"##
+                )),
+                "┌" => s.push_str(&format!(
+                    r##"      <path d="M {x1:.2} {ym:.2} L {xm:.2} {ym:.2} L {xm:.2} {y1:.2}" stroke="{fg}"/>
+"##
+                )),
+                "┐" => s.push_str(&format!(
+                    r##"      <path d="M {x0:.2} {ym:.2} L {xm:.2} {ym:.2} L {xm:.2} {y1:.2}" stroke="{fg}"/>
+"##
+                )),
+                "└" => s.push_str(&format!(
+                    r##"      <path d="M {xm:.2} {y0:.2} L {xm:.2} {ym:.2} L {x1:.2} {ym:.2}" stroke="{fg}"/>
+"##
+                )),
+                "┘" => s.push_str(&format!(
+                    r##"      <path d="M {xm:.2} {y0:.2} L {xm:.2} {ym:.2} L {x0:.2} {ym:.2}" stroke="{fg}"/>
+"##
+                )),
+                "█" => s.push_str(&format!(
+                    r##"      <rect x="{x0:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{fg}" stroke="none"/>
+"##,
+                    y0 + 3.0,
+                    cell_w + 0.3,
+                    cell_h - 6.0
+                )),
+                "░" | "▒" | "▓" => s.push_str(&format!(
+                    r##"      <rect x="{x0:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{fg}" fill-opacity="0.25" stroke="none"/>
+"##,
+                    y0 + 3.0,
+                    cell_w + 0.3,
+                    cell_h - 6.0
+                )),
+                _ => {}
+            }
+        }
+    }
+    s.push_str("    </g>\n");
+
+    // 3. Text runs grouped by matching foreground + modifiers
     s.push_str(r##"    <g font-family="'JetBrains Mono','Fira Code','DejaVu Sans Mono','Liberation Mono',monospace" font-size="13.5" xml:space="preserve">
 "##);
     for y in 0..rows {
@@ -126,7 +213,7 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
         while x < cols {
             let cell = &buf[(x as u16, y as u16)];
             let sym = cell.symbol();
-            if sym.trim().is_empty() {
+            if sym.trim().is_empty() || is_vector_sym(sym) {
                 x += 1;
                 continue;
             }
@@ -144,7 +231,8 @@ fn buffer_to_svg(buf: &Buffer, bg_hex: &str, fg_hex: &str, title: &str) -> Strin
                     run_cols += 1;
                     continue;
                 }
-                if color_to_hex(next.fg, fg_hex) == fg
+                if !is_vector_sym(nsym)
+                    && color_to_hex(next.fg, fg_hex) == fg
                     && next.modifier.contains(Modifier::BOLD) == bold
                     && next.modifier.contains(Modifier::ITALIC) == italic
                     && !nsym.chars().all(|c| c == ' ')
@@ -241,7 +329,7 @@ fn main() {
         ChatRole::Assistant,
         "## Transient 5xx retries enabled\n\n- Updated `chat_completion` to retry on both `429` and `5xx` with exponential backoff.\n- Verified with `cargo test model_client` (**18/18 passed**).\n```rust\nif status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {\n    sleep_backoff(attempt).await;\n}\n```",
     );
-    let svg1 = render_svg(&fs_chat, w, h, "itsy — ollama · mimo-v2.6:latest (32k)");
+    let svg1 = render_svg(&fs_chat, w, h, "itsy · ollama · mimo-v2.6:latest (32k)");
     fs::write(out_dir.join("01-chat.svg"), svg1).unwrap();
 
     // Frame 2: Inline `/` slash-command palette in the input box
@@ -252,7 +340,7 @@ fn main() {
         st.palette_open = true;
         st.palette_selection = 0;
     }
-    let svg2 = render_svg(&fs_chat, w, h, "itsy — inline / command palette");
+    let svg2 = render_svg(&fs_chat, w, h, "itsy · inline / command palette");
     fs::write(out_dir.join("02-palette.svg"), svg2).unwrap();
 
     // Frame 3: Interactive Config Panel (`Ctrl+,`) with provider presets + 32k context
@@ -266,17 +354,17 @@ fn main() {
         base_values("tokyo-night"),
         vec!["mimo-v2.6:latest".into(), "qwen3-coder:30b".into()],
     );
-    let svg3 = render_svg(&fs_chat, w, h, "itsy — settings panel (Ctrl+,)");
+    let svg3 = render_svg(&fs_chat, w, h, "itsy · settings panel (Ctrl+,)");
     fs::write(out_dir.join("03-config.svg"), svg3).unwrap();
 
-    // Frame 4: First-run Quick Setup popup with auto-detected local Ollama
-    let fs_setup = Fullscreen::with_theme_name("catppuccin-mocha");
+    // Frame 4: First-run Quick Setup popup with auto-detected local Ollama (gruvbox-dark theme)
+    let fs_setup = Fullscreen::with_theme_name("gruvbox-dark");
     fs_setup.set_provider("ollama");
     fs_setup.set_model("mimo-v2.6:latest");
     fs_setup.set_context_window(32_768);
     fs_setup.set_git_branch(Some("main".into()));
     fs_setup.state.lock().cwd = PathBuf::from("/home/dev/projects/itsy");
-    fs_setup.open_setup_panel(base_values("catppuccin-mocha"), Vec::new());
+    fs_setup.open_setup_panel(base_values("gruvbox-dark"), Vec::new());
     fs_setup.apply_detected_servers_to_panel(&[DetectedServer {
         preset_id: "ollama",
         label: "Ollama",
@@ -284,7 +372,7 @@ fn main() {
         models: vec!["mimo-v2.6:latest".into(), "qwen3:8b".into()],
         active_context_window: Some(32_768),
     }]);
-    let svg4 = render_svg(&fs_setup, w, h, "itsy — quick setup · catppuccin-mocha");
+    let svg4 = render_svg(&fs_setup, w, h, "itsy · quick setup · gruvbox-dark");
     fs::write(out_dir.join("04-setup.svg"), svg4).unwrap();
 
     println!("Wrote 4 SVG preview frames to {}", out_dir.display());
