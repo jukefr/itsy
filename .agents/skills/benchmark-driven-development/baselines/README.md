@@ -1,36 +1,33 @@
 # baselines/
 
-Snapshot one harbor job dir per pinned bench run, named `<branch-or-sha>/`.
+Compact Harbor result snapshots for Terminal-Bench 2.1 regression comparisons.
 
-The skill expects:
+Store only `result.json`, each trial's `result.json`, and each trial's `verifier/reward.txt` (never multi-MB agent chat logs):
 
-```
+```text
 baselines/
-  main-7c6c26c/             ← pre-feature baseline (full job dir)
-  contract-feature/         ← feature branch
-  contract-feature-v2/      ← later iteration
-  …
+  tb21-fast-v0.2.0/         # <= 5 min fast regression baseline (3 tasks x 1 attempt)
+  tb21-release-v0.2.0/      # release baseline (5 difficulty-tiered tasks x 2 attempts)
 ```
 
-Each subdir is a full copy of `jobs/<job-name>/`, including `result.json`
-and every `<task>__<id>/` trial subdir with its `verifier/reward.txt`.
-Snapshotting the whole thing lets `../diff.py` compute per-task pass
-deltas, not just the headline mean.
-
-Take a snapshot with:
+## Snapshot a run
 
 ```bash
-cp -r /workspace/itsy/jobs/<job-name> ./<short-name>/
+JOB=tb21-fast-my-branch
+mkdir -p ".agents/skills/benchmark-driven-development/baselines/$JOB"
+cp "jobs/$JOB/result.json" ".agents/skills/benchmark-driven-development/baselines/$JOB/"
+for d in "jobs/$JOB"/*/; do
+  name=$(basename "$d")
+  mkdir -p ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/verifier"
+  cp "$d/result.json" ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/"
+  [ -f "$d/verifier/reward.txt" ] && cp "$d/verifier/reward.txt" ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/verifier/"
+done
 ```
 
-Compare two snapshots:
+## Compare two runs
 
 ```bash
-../diff.py ./main-<sha> ./contract-feature
-```
-
-Or compare a stored baseline to a fresh, still-in-place job:
-
-```bash
-../diff.py ./main-<sha> /workspace/itsy/jobs/contract-feature-v2
+python3 .agents/skills/benchmark-driven-development/diff.py \
+  .agents/skills/benchmark-driven-development/baselines/tb21-fast-v0.2.0 \
+  jobs/<new-job-name>
 ```
