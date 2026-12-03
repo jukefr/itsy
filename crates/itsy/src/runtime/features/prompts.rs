@@ -15,8 +15,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const VERIFY_AND_FIX: &str = include_str!("../../assets/prompts/verify_and_fix.txt");
-pub const MULTI_FILE_EDIT: &str = include_str!("../../assets/prompts/multi_file_edit.txt");
-pub const SEMANTIC_MERGE: &str = include_str!("../../assets/prompts/semantic_merge.txt");
 pub const ERROR_DIAGNOSIS: &str = include_str!("../../assets/prompts/error_diagnosis.txt");
 
 // ─── Config helpers (reads global Settings, falls back to env for tests) ────
@@ -150,14 +148,6 @@ fn render(name: &str, input: &Value) -> Result<String> {
                 "A coding task has failed after multiple attempts. Suggest a decomposition strategy.\n\nTask: {task}\nErrors: {errs}\nFile context: {ctx}\n\nReturn JSON: {{\"strategy\":\"split_file|one_error_at_a_time|rewrite_section|extract_function\",\"reason\":\"<why>\",\"instruction\":\"<2-3 sentence instruction for the model>\"}}"
             )
         }
-        "semantic_merge" => {
-            let intended: String = s("intended_change").chars().take(500).collect();
-            let current: String = s("current_content").chars().take(3000).collect();
-            format!(
-                "A patch failed because the target text changed. Merge the intended change into the current file.\n\nFile: {}\nIntended change description: {intended}\nCurrent content:\n{current}\n\nReturn ONLY the complete corrected file content, no explanation.",
-                s("file")
-            )
-        }
         other => return Err(anyhow!("Unknown prompt: {other}")),
     })
 }
@@ -169,7 +159,6 @@ fn ttl_for(name: &str) -> Duration {
         "commit_message" => Duration::from_secs(3600),
         "error_diagnosis" => Duration::from_secs(300),
         "decompose_task" => Duration::from_secs(300),
-        "semantic_merge" => Duration::from_secs(60),
         _ => Duration::from_secs(600),
     }
 }
@@ -274,7 +263,6 @@ pub fn known_prompts() -> &'static [&'static str] {
         "commit_message",
         "error_diagnosis",
         "decompose_task",
-        "semantic_merge",
     ]
 }
 
@@ -404,19 +392,6 @@ mod tests {
         assert!(r.contains("extract_function"));
     }
 
-    /// `semantic_merge` truncates large current_content to 3000 chars.
-    #[test]
-    fn semantic_merge_truncates_current_content() {
-        let huge = "Z".repeat(10_000);
-        let r = render("semantic_merge", &json!({
-            "file": "x.rs",
-            "intended_change": "rename foo",
-            "current_content": huge
-        })).unwrap();
-        let zs = r.matches('Z').count();
-        assert!(zs <= 3000, "current_content must be capped at 3000; got {zs}");
-    }
-
     // ── TTLs ────────────────────────────────────────────────────────────────
 
     /// `ttl_for` returns longer TTLs for stable prompts, shorter for volatile ones.
@@ -427,8 +402,6 @@ mod tests {
         assert!(ttl_for("commit_message") >= Duration::from_secs(1800));
         // Error diagnosis and decompose are volatile — short TTL.
         assert!(ttl_for("error_diagnosis") < Duration::from_secs(1800));
-        // semantic_merge has shortest TTL (60s).
-        assert!(ttl_for("semantic_merge") <= Duration::from_secs(60));
         // Unknown gets a sensible default (600s).
         assert_eq!(ttl_for("anything_else"), Duration::from_secs(600));
     }

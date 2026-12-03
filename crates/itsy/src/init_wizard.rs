@@ -452,10 +452,6 @@ pub fn run() -> Result<ConfigFile> {
     // since they fail more often; off by default otherwise to keep
     // latency tight on bigger models.
     let llm_recover_default = safeguards_default;
-    let semantic_merge = ask_bool(
-        "Recover from failed patches with an LLM merge call?",
-        llm_recover_default,
-    );
     let error_diagnosis = ask_bool(
         "Diagnose bash failures with an LLM hint?",
         llm_recover_default,
@@ -478,15 +474,12 @@ pub fn run() -> Result<ConfigFile> {
         write_guard: safeguards_all,
         bootstrap: safeguards_all,
         bootstrap_max_chars: 4000,
-        trust_decay: safeguards_all,
         temp_adapt: safeguards_all,
         thinking_budget,
         clarifier,
-        semantic_merge,
         error_diagnosis,
         validate_edits,
         context_retrieval,
-        contract: true,
     };
 
     let web_browse = ask_bool("Enable web_search / web_fetch tools?", true);
@@ -540,7 +533,6 @@ pub fn run() -> Result<ConfigFile> {
         tests: Some(crate::config::TestsConfig::default()),
         traces: Some(crate::config::TracesConfig::default()),
         dedup: Some(crate::config::DedupConfig::default()),
-        evidence: Some(crate::config::EvidenceConfig::default()),
         plugins: Some(crate::config::PluginsConfig::default()),
         diag: Some(crate::config::DiagConfig::default()),
         second_opinion: None,
@@ -600,7 +592,6 @@ pub fn write_default() -> Result<ConfigFile> {
         tests: Some(crate::config::TestsConfig::default()),
         traces: Some(crate::config::TracesConfig::default()),
         dedup: Some(crate::config::DedupConfig::default()),
-        evidence: Some(crate::config::EvidenceConfig::default()),
         plugins: Some(crate::config::PluginsConfig::default()),
         diag: Some(crate::config::DiagConfig::default()),
         second_opinion: None,

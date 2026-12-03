@@ -123,19 +123,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "bench-tui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "crossterm",
- "ratatui",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,16 +1047,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
- "bytes",
  "chrono",
  "clap",
  "crossterm",
  "dirs",
  "futures",
  "ignore",
- "indexmap",
  "libc",
- "log",
  "nix",
  "once_cell",
  "parking_lot",
@@ -1082,9 +1066,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
- "tokio-util",
  "toml",
  "tree-sitter",
  "tree-sitter-go",

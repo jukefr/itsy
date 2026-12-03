@@ -112,54 +112,14 @@ pub fn get_test_runner_context(cwd: &Path) -> String {
     test_runner::format_for_prompt(cwd)
 }
 
-/// Verification guidance block — injected into contract prompts.
-fn contract_verification_guidance(cwd: &Path) -> String {
+/// Fast zero-LLM verification guidance block discovered from project files
+/// (Cargo.toml, pytest, package.json, Makefile, go.mod, etc.). Replaces the
+/// old heavyweight multi-turn contract/mission loop.
+fn project_verification_guidance(cwd: &Path) -> String {
     crate::verification::discover(cwd)
         .prompt_block()
-        .map(|s| format!("\n{s}\n"))
+        .map(|s| format!("\n\n{s}"))
         .unwrap_or_default()
-}
-
-/// Contract-mode prompt for turn 1 (no contract yet). Short, focused,
-/// laser-targeted: the model's only job is to call `propose_contract`.
-pub fn build_contract_proposal_prompt(cwd_path: &Path, cwd: &str) -> String {
-    let model_name = crate::settings::get().model_name.clone();
-    let model_line = if model_name.is_empty() {
-        String::new()
-    } else {
-        format!("\nModel: {model_name}")
-    };
-    let verification = contract_verification_guidance(cwd_path);
-    format!(
-        include_str!("../assets/prompts/contract_proposal.txt"),
-        cwd = cwd,
-        model_line = model_line,
-        verification = verification,
-    )
-}
-
-/// Contract-mode prompt for turn 2+ (contract is active). The
-/// assertions and their current states ARE the prompt.
-pub fn build_contract_active_prompt(
-    c: &crate::session::contract::Contract,
-    cwd_path: &Path,
-    cwd: &str,
-) -> String {
-    let model_name = crate::settings::get().model_name.clone();
-    let model_line = if model_name.is_empty() {
-        String::new()
-    } else {
-        format!("\nModel: {model_name}")
-    };
-    let body = crate::session::contract::render_for_prompt(c);
-    let verification = contract_verification_guidance(cwd_path);
-    format!(
-        include_str!("../assets/prompts/contract_active.txt"),
-        cwd = cwd,
-        model_line = model_line,
-        body = body,
-        verification = verification,
-    )
 }
 
 /// Result of splitting the system prompt into a KV-cache-stable static prefix
@@ -173,9 +133,10 @@ pub struct SplitPrompt {
 }
 
 /// Build a KV-cache-friendly split prompt: static base instructions + plugin
-/// prompts stay in `system` (`messages[0]`) so local servers like `llama.cpp`
-/// reuse their KV-cache checkpoints across turns instead of re-prefilling the
-/// entire conversation whenever query-dependent memory/skills/knowledge change.
+/// prompts + discovered project verification command stay in `system`
+/// (`messages[0]`) so local servers like Ollama / llama.cpp reuse their KV
+/// cache across turns instead of re-prefilling whenever memory/skills/knowledge
+/// change.
 pub fn build_split_system_prompt(
     config: &Config,
     task_type: &str,
@@ -185,22 +146,19 @@ pub fn build_split_system_prompt(
     plugins: &PluginLoader,
     cwd: &Path,
 ) -> SplitPrompt {
-    if crate::settings::get().contract
-        && !matches!(task_type, "explanation" | "respond")
-    {
-        let active = crate::session::contract::current();
-        let cwd_path = std::env::current_dir().unwrap_or_else(|_| cwd.to_path_buf());
-        let cwd_str = cwd_path.to_string_lossy().into_owned();
-        let system = if let Some(c) = active {
-            build_contract_active_prompt(&c, &cwd_path, &cwd_str)
-        } else {
-            build_contract_proposal_prompt(&cwd_path, &cwd_str)
-        };
-        return SplitPrompt { system, dynamic_context: String::new() };
-    }
-
     let plugin_ctx = get_plugin_prompts(plugins, Some(task_type));
-    let system = build_system_prompt(config, "", "", &plugin_ctx, Some(task_type));
+    let mut system = build_system_prompt(config, "", "", &plugin_ctx, Some(task_type));
+    if !matches!(task_type, "explanation" | "respond") {
+        let verify = project_verification_guidance(cwd);
+        if !verify.is_empty() {
+            system.push_str(&verify);
+        } else {
+            let tr = get_test_runner_context(cwd);
+            if !tr.is_empty() {
+                system.push_str(&tr);
+            }
+        }
+    }
 
     let mut dyn_parts: Vec<String> = Vec::new();
     let mem_ctx = get_memory_context(messages, memory);
@@ -294,21 +252,6 @@ pub fn build_full_system_prompt(
     plugins: &PluginLoader,
     cwd: &Path,
 ) -> String {
-    // Contract-mode short-circuit: return a focused contract prompt instead
-    // of the generic kitchen-sink one when the feature is on and the task
-    // is actionable.
-    if crate::settings::get().contract
-        && !matches!(task_type, "explanation" | "respond")
-    {
-        let active = crate::session::contract::current();
-        let cwd_path = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let cwd = cwd_path.to_string_lossy().into_owned();
-        if let Some(c) = active {
-            return build_contract_active_prompt(&c, &cwd_path, &cwd);
-        }
-        return build_contract_proposal_prompt(&cwd_path, &cwd);
-    }
-
     let mem_ctx = get_memory_context(messages, memory);
 
     let skill_ctx = get_skill_context(messages, skills);
@@ -448,50 +391,6 @@ mod tests {
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
         let out = get_test_runner_context(dir.path());
         assert!(out.contains("cargo"), "got: {out:?}");
-    }
-
-    // ── build_contract_proposal_prompt ─────────────────────────────────────
-
-    /// Contract proposal prompt includes the cwd path and instructs `propose_contract`.
-    #[test]
-    fn proposal_prompt_includes_cwd_and_instructions() {
-        let dir = tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().to_string();
-        let p = build_contract_proposal_prompt(dir.path(), &cwd);
-        assert!(p.contains(&cwd), "cwd must appear in prompt");
-        assert!(p.contains("propose_contract") || p.contains("contract"),
-            "prompt must instruct contract proposal; got: {p}");
-    }
-
-    // ── build_contract_active_prompt ────────────────────────────────────────
-
-    /// Active contract prompt renders the contract body.
-    #[test]
-    fn active_prompt_renders_contract_body() {
-        use crate::session::contract::{Contract, ContractStatus, Assertion, AssertionState};
-        let c = Contract {
-            id: "test-id".into(),
-            title: "Wire login".into(),
-            brief: "Add login endpoint.".into(),
-            created_at: "2024".into(),
-            status: ContractStatus::Active,
-            assertions: vec![
-                Assertion {
-                    id: "A.001".into(),
-                    text: "/login returns 200".into(),
-                    state: AssertionState::Pending,
-                    evidence: None,
-                    last_check: None,
-                },
-            ],
-            features: vec![],
-        };
-        let dir = tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().to_string();
-        let p = build_contract_active_prompt(&c, dir.path(), &cwd);
-        assert!(p.contains("Wire login") || p.contains("A.001"),
-            "active prompt must reference contract content; got: {p}");
-        assert!(p.contains(&cwd));
     }
 
     #[test]

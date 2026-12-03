@@ -14,4 +14,3 @@ pub mod output_block;
 pub mod status_line;
 pub mod todo;
 pub mod slash_overlay;
-pub mod code_cell;

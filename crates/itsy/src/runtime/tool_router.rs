@@ -224,25 +224,21 @@ pub fn get_tools_for_category(category: &str) -> Vec<&'static str> {
         "code_intel" => vec!["graph_search", "explain_symbol", "read_file", "read_original", "find_files", "search"],
         "read" => vec!["read_file", "read_original", "list_projects", "graph_search", "find_files", "find_and_read"],
         "write" => vec![
-            "read_file", "read_original", "write_file", "patch", "bash", "read_and_patch", "create_and_run",
-            "propose_contract", "mark_assertion", "mark_feature", "contract_status", "close_contract",
+            "read_file", "read_original", "write_file", "append_file", "patch", "bash", "read_and_patch", "create_and_run",
         ],
         "search" => vec!["search", "find_files", "graph_search", "read_file", "read_original", "explain_symbol", "search_and_read"],
         "run" => vec![
             "bash", "run", "read_file", "read_original",
-            "propose_contract", "mark_assertion", "mark_feature", "contract_status", "close_contract",
         ],
         "plan" => vec![
-            "read_file", "read_original", "write_file", "patch", "bash", "search", "find_files",
+            "read_file", "read_original", "write_file", "append_file", "patch", "bash", "search", "find_files",
             "graph_search", "memory_load", "memory_remember",
             "read_and_patch", "create_and_run", "find_and_read", "search_and_read",
-            "propose_contract", "mark_assertion", "mark_feature", "contract_status", "close_contract",
         ],
         "web" => vec!["web_search", "web_fetch", "read_file", "read_original"],
         "respond" => vec![],
         _ => vec![
-            "read_file", "read_original", "write_file", "patch", "bash", "search",
-            "propose_contract", "mark_assertion", "mark_feature", "contract_status", "close_contract",
+            "read_file", "read_original", "write_file", "append_file", "patch", "bash", "search", "read_and_patch",
         ],
     }
 }

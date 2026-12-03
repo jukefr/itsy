@@ -120,9 +120,6 @@ pub struct FeaturesConfig {
     /// Cap on the size of the bootstrap injection in characters.
     #[serde(default = "default_bootstrap_max")]
     pub bootstrap_max_chars: usize,
-    /// Penalise tools that fail and re-promote tools that succeed.
-    #[serde(default = "default_true")]
-    pub trust_decay: bool,
     /// Adapt sampling temperature based on recent repair history.
     #[serde(default = "default_true")]
     pub temp_adapt: bool,
@@ -134,10 +131,6 @@ pub struct FeaturesConfig {
     /// model to clarify before acting.
     #[serde(default = "default_true")]
     pub clarifier: bool,
-    /// Recover from `patch` failures (`old_str` not found) by asking the
-    /// model to merge the intended change into the current file content.
-    #[serde(default = "default_true")]
-    pub semantic_merge: bool,
     /// Diagnose `bash` failures via an LLM-derived hint prepended to the
     /// tool result.
     #[serde(default = "default_true")]
@@ -150,13 +143,6 @@ pub struct FeaturesConfig {
     /// user messages.
     #[serde(default = "default_true")]
     pub context_retrieval: bool,
-    /// Enable the on-disk contract feature: model commits to a list of
-    /// testable assertions up front, marks each passed/failed with
-    /// command evidence, and can't close the contract as `completed`
-    /// while any assertion is still pending. Defends against the
-    /// "I'm done" fabrication failure mode.
-    #[serde(default = "default_true")]
-    pub contract: bool,
 }
 
 fn default_bootstrap_max() -> usize {
@@ -171,15 +157,12 @@ impl Default for FeaturesConfig {
             write_guard: true,
             bootstrap: true,
             bootstrap_max_chars: 4000,
-            trust_decay: true,
             temp_adapt: true,
             thinking_budget: 0,
             clarifier: true,
-            semantic_merge: true,
             error_diagnosis: true,
             validate_edits: false,
             context_retrieval: true,
-            contract: true,
         }
     }
 }
@@ -392,13 +375,6 @@ fn default_dedup_window() -> usize { 5 }
 fn default_dedup_ttl() -> u64 { 30 }
 fn default_dedup_sim() -> f64 { 0.92 }
 
-/// Evidence-memory store.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EvidenceConfig {
-    #[serde(default)]
-    pub disable: bool,
-}
-
 /// External plugin loader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginsConfig {
@@ -496,8 +472,6 @@ pub struct Config {
     #[serde(default)]
     pub dedup: DedupConfig,
     #[serde(default)]
-    pub evidence: EvidenceConfig,
-    #[serde(default)]
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub diag: DiagConfig,
@@ -548,8 +522,6 @@ pub struct ConfigFile {
     pub traces: Option<TracesConfig>,
     #[serde(default)]
     pub dedup: Option<DedupConfig>,
-    #[serde(default)]
-    pub evidence: Option<EvidenceConfig>,
     #[serde(default)]
     pub plugins: Option<PluginsConfig>,
     #[serde(default)]
@@ -742,9 +714,6 @@ impl ConfigFile {
         if let Some(v) = self.dedup.clone() {
             config.dedup = v;
         }
-        if let Some(v) = self.evidence.clone() {
-            config.evidence = v;
-        }
         if let Some(v) = self.plugins.clone() {
             config.plugins = v;
         }
@@ -777,7 +746,6 @@ impl From<&Config> for ConfigFile {
             tests: Some(c.tests.clone()),
             traces: Some(c.traces.clone()),
             dedup: Some(c.dedup.clone()),
-            evidence: Some(c.evidence.clone()),
             plugins: Some(c.plugins.clone()),
             diag: Some(c.diag.clone()),
             second_opinion: if c.second_opinion.model.is_some() || c.second_opinion.endpoint.is_some() {
@@ -850,7 +818,6 @@ pub fn load_config(flags: &Flags) -> Config {
         tests: TestsConfig::default(),
         traces: TracesConfig::default(),
         dedup: DedupConfig::default(),
-        evidence: EvidenceConfig::default(),
         plugins: PluginsConfig::default(),
         diag: DiagConfig::default(),
         second_opinion: SecondOpinionConfig::default(),
@@ -1361,7 +1328,7 @@ temp_adapt = true
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         };

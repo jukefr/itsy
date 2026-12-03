@@ -88,14 +88,11 @@ pub struct Settings {
     pub write_guard: bool,
     pub bootstrap: bool,
     pub bootstrap_max_chars: usize,
-    pub trust_decay: bool,
     pub temp_adapt: bool,
     pub clarifier: bool,
-    pub semantic_merge: bool,
     pub error_diagnosis: bool,
     pub validate_edits: bool,
     pub context_retrieval: bool,
-    pub contract: bool,
 
     // ── tui ──────────────────────────────────────────────────────
     pub auto_approve: bool,
@@ -151,9 +148,6 @@ pub struct Settings {
     pub dedup_similarity: f64,
     pub dedup_noisy_extra: Vec<String>,
 
-    // ── evidence store (was ITSY_EVIDENCE_DISABLE) ──────────────
-    pub evidence_disable: bool,
-
     // ── plugins (was ITSY_PLUGINS, ITSY_PLUGIN_TIMEOUT_SECS) ────
     pub plugins_spec: Option<String>,
     pub plugin_timeout_secs: u64,
@@ -197,14 +191,11 @@ impl Settings {
             write_guard: true,
             bootstrap: true,
             bootstrap_max_chars: 4000,
-            trust_decay: true,
             temp_adapt: true,
             clarifier: true,
-            semantic_merge: true,
             error_diagnosis: true,
             validate_edits: false,
             context_retrieval: true,
-            contract: true,
 
             auto_approve: false,
             tui_classic: false,
@@ -242,8 +233,6 @@ impl Settings {
             dedup_similarity: 0.92,
             dedup_noisy_extra: Vec::new(),
 
-            evidence_disable: false,
-
             plugins_spec: None,
             plugin_timeout_secs: 30,
             plugins_allow_project: false,
@@ -272,15 +261,12 @@ impl Settings {
         s.snapshot_auto_rollback = cfg.features.snapshot_auto_rollback;
         s.write_guard = cfg.features.write_guard;
         s.bootstrap = cfg.features.bootstrap;
-        s.trust_decay = cfg.features.trust_decay;
         s.temp_adapt = cfg.features.temp_adapt;
         s.thinking_budget = cfg.features.thinking_budget;
         s.clarifier = cfg.features.clarifier;
-        s.semantic_merge = cfg.features.semantic_merge;
         s.error_diagnosis = cfg.features.error_diagnosis;
         s.validate_edits = cfg.features.validate_edits;
         s.context_retrieval = cfg.features.context_retrieval;
-        s.contract = cfg.features.contract;
         s
     }
 }
@@ -344,14 +330,11 @@ impl Settings {
             "features.write_guard" => self.write_guard = parse_bool(value)?,
             "features.bootstrap" | "bootstrap" => self.bootstrap = parse_bool(value)?,
             "features.bootstrap_max_chars" => self.bootstrap_max_chars = parse_usize(value)?,
-            "features.trust_decay" => self.trust_decay = parse_bool(value)?,
             "features.temp_adapt" => self.temp_adapt = parse_bool(value)?,
             "features.clarifier" => self.clarifier = parse_bool(value)?,
-            "features.semantic_merge" => self.semantic_merge = parse_bool(value)?,
             "features.error_diagnosis" => self.error_diagnosis = parse_bool(value)?,
             "features.validate_edits" => self.validate_edits = parse_bool(value)?,
             "features.context_retrieval" => self.context_retrieval = parse_bool(value)?,
-            "features.contract" | "contract" => self.contract = parse_bool(value)?,
 
             // tui
             "tui.auto_approve" | "auto_approve" => self.auto_approve = parse_bool(value)?,
@@ -410,9 +393,6 @@ impl Settings {
                     .filter(|s| !s.is_empty())
                     .collect();
             }
-
-            // evidence
-            "evidence.disable" => self.evidence_disable = parse_bool(value)?,
 
             // plugins
             "plugins.spec" => self.plugins_spec = Some(value.to_string()),
@@ -515,8 +495,6 @@ pub fn from_full_config(cfg: &Config) -> Settings {
     s.dedup_soft = cfg.dedup.soft;
     s.dedup_similarity = cfg.dedup.similarity;
     s.dedup_noisy_extra = cfg.dedup.noisy_extra.clone();
-    // evidence
-    s.evidence_disable = cfg.evidence.disable;
     // plugins
     s.plugins_spec = cfg.plugins.spec.clone();
     s.plugin_timeout_secs = cfg.plugins.timeout_secs;
@@ -637,15 +615,6 @@ mod tests {
         b.apply_set_override("allow_outside_paths", "true").unwrap();
         assert_eq!(a.allow_outside_paths, b.allow_outside_paths);
         assert!(a.allow_outside_paths);
-    }
-
-    #[test]
-    fn override_contract_alias_works() {
-        let mut a = Settings::defaults();
-        let mut b = Settings::defaults();
-        a.apply_set_override("features.contract", "true").unwrap();
-        b.apply_set_override("contract", "true").unwrap();
-        assert_eq!(a.contract, b.contract);
     }
 
     // ── apply_set_override: string fields ───────────────────────────────────

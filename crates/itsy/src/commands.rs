@@ -15,18 +15,15 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::eval_runner::{format_results, known_suite, EvalRunner};
-use crate::lsp::LspClient;
 use crate::memory::MemoryStore;
 use crate::model::profiles::get_profile;
 use crate::plugins::loader::PluginLoader;
 use crate::plugins::skills::{SkillManager, Trigger};
 use crate::session::git_context::get_git_diff_context_full;
-use crate::session::multi::MultiSession;
 use crate::session::persistence::SessionStore;
 use crate::session::share::{export, export_to_file, export_to_gist, ShareFormat};
 use crate::session::snapshot::SnapshotManager;
 use crate::session::tokens::TokenTracker;
-use crate::session::undo::UndoStack;
 use crate::token_monitor::TokenMonitor;
 use crate::trace_recorder::TraceRecorder;
 
@@ -41,13 +38,10 @@ pub struct CommandCtx {
     pub cwd: Option<PathBuf>,
     pub token_monitor: Option<Arc<Mutex<TokenMonitor>>>,
     pub sessions: Option<Arc<Mutex<SessionStore>>>,
-    pub multi: Option<Arc<MultiSession>>,
-    pub undo: Option<Arc<Mutex<UndoStack>>>,
     pub snapshots: Option<Arc<SnapshotManager>>,
     pub trace: Option<Arc<Mutex<TraceRecorder>>>,
     pub skills: Option<Arc<Mutex<SkillManager>>>,
     pub plugins: Option<Arc<Mutex<PluginLoader>>>,
-    pub lsp: Option<Arc<LspClient>>,
 }
 
 impl CommandCtx {
@@ -95,11 +89,8 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
         "/share" => Ok(CommandResult::Print(cmd_share(ctx, &rest))),
         "/sessions" => Ok(CommandResult::Print(cmd_sessions(ctx, &rest))),
-        "/session" => Ok(CommandResult::Print(cmd_session(ctx, &rest))),
-        "/multi" => Ok(CommandResult::Print(cmd_session(ctx, &rest))),
         "/skill" | "/skills" => Ok(CommandResult::Print(cmd_skill(ctx, &rest))),
         "/plugin" | "/plugins" => Ok(CommandResult::Print(cmd_plugin(ctx, &rest))),
-        "/lsp" => Ok(CommandResult::Print(cmd_lsp(ctx, &rest).await)),
         "/web" => Ok(CommandResult::Print(cmd_web(&rest))),
         "/auto-approve" => Ok(CommandResult::Print(cmd_auto_approve(&rest))),
         "/checkpoint" => Ok(CommandResult::Print(cmd_checkpoint(ctx, &rest))),
@@ -595,64 +586,16 @@ fn cmd_files(ctx: &CommandCtx) -> String {
 }
 
 fn cmd_undo(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let stack = match &ctx.undo {
-        Some(u) => u.clone(),
-        None => return "  Undo stack not available in this session.\n\n".into(),
-    };
     let sub = rest.first().copied().unwrap_or("");
-    match sub {
-        "list" => {
-            let entries = stack.lock().list(10);
-            if entries.is_empty() {
-                "  No edits to undo.\n\n".into()
-            } else {
-                let mut out = String::from("  Recent edits:\n");
-                for e in entries {
-                    out.push_str(&format!(
-                        "    #{} {} ({:?}, {}s ago)\n",
-                        e.id, e.path, e.kind, e.age_secs
-                    ));
-                }
-                out.push_str("\n  /undo       Revert last edit\n");
-                out.push_str("  /undo <id>  Revert specific edit\n");
-                out.push_str("  /undo all   Git revert all changes\n\n");
-                out
-            }
-        }
-        "all" => {
-            let cwd = ctx.cwd();
-            match Command::new("git").args(["checkout", "--", "."]).current_dir(&cwd).output() {
-                Ok(o) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
-                Ok(_) => "  Not a git repo (or git checkout failed).\n\n".into(),
-                Err(e) => format!("  ✗ {e}\n\n"),
-            }
-        }
-        s if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) => {
-            let id: u64 = s.parse().unwrap_or(0);
-            match stack.lock().undo_by_id(id) {
-                Some(r) if r.error.is_none() => {
-                    let target = r.reverted.as_deref().unwrap_or("");
-                    format!("  ✓ Reverted {}: {}\n\n", target, r.action)
-                }
-                Some(r) => format!(
-                    "  {}\n\n",
-                    r.error.unwrap_or_else(|| "Edit not found.".into())
-                ),
-                None => "  Edit not found.\n\n".into(),
-            }
-        }
-        _ => match stack.lock().undo_last() {
-            Some(r) if r.error.is_none() => {
-                let target = r.reverted.as_deref().unwrap_or("");
-                format!("  ✓ Reverted {}: {}\n\n", target, r.action)
-            }
-            Some(r) => format!(
-                "  {}\n\n",
-                r.error.unwrap_or_else(|| "Edit not found.".into())
-            ),
-            None => "  No edits to undo. Use /undo all for git revert.\n\n".into(),
-        },
+    if sub == "all" {
+        let cwd = ctx.cwd();
+        return match Command::new("git").args(["checkout", "--", "."]).current_dir(&cwd).output() {
+            Ok(o) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
+            Ok(_) => "  Not a git repo (or git checkout failed).\n\n".into(),
+            Err(e) => format!("  ✗ {e}\n\n"),
+        };
     }
+    cmd_rollback(ctx, rest)
 }
 
 fn cmd_share(ctx: &CommandCtx, rest: &[&str]) -> String {
@@ -790,70 +733,6 @@ fn cmd_sessions(ctx: &CommandCtx, rest: &[&str]) -> String {
                 out
             }
         }
-    }
-}
-
-fn cmd_session(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let multi = match &ctx.multi {
-        Some(m) => m.clone(),
-        None => return "  Multi-session not wired up.\n\n".into(),
-    };
-    let sub = rest.first().copied().unwrap_or("list");
-    match sub {
-        "list" | "" => {
-            let sessions = multi.list();
-            if sessions.is_empty() {
-                "  No parallel sessions. Use /session new <task>\n\n".into()
-            } else {
-                let mut out = format!("  Parallel sessions ({}):\n", sessions.len());
-                for s in &sessions {
-                    let marker = if s.active { " ●" } else { "  " };
-                    out.push_str(&format!(
-                        "  {marker} {} {} ({} msgs, {}s)\n",
-                        s.id, s.title, s.messages, s.age_secs
-                    ));
-                }
-                out.push('\n');
-                out
-            }
-        }
-        "new" => {
-            let title = if rest.len() > 1 {
-                Some(rest[1..].join(" "))
-            } else {
-                None
-            };
-            let s = multi.create(title.as_deref());
-            ctx.history.lock().clear();
-            format!("  ✓ New session {}: {}\n\n", s.id, s.title)
-        }
-        "switch" => {
-            let id = match rest.get(1) {
-                Some(i) => *i,
-                None => return "  Usage: /session switch <id>\n\n".into(),
-            };
-            match multi.switch(id) {
-                Some(s) => {
-                    let mut hist = ctx.history.lock();
-                    hist.clear();
-                    hist.extend(s.messages.clone());
-                    format!("  ✓ Switched to {}: {}\n\n", s.id, s.title)
-                }
-                None => format!("  Session {id} not found.\n\n"),
-            }
-        }
-        "kill" => {
-            let id = match rest.get(1) {
-                Some(i) => *i,
-                None => return "  Usage: /session kill <id>\n\n".into(),
-            };
-            if multi.kill(id) {
-                format!("  ✓ Killed {id}\n\n")
-            } else {
-                format!("  Not found: {id}\n\n")
-            }
-        }
-        _ => "  /session list          Show parallel sessions\n  /session new <task>    Start new session\n  /session switch <id>   Switch focus\n  /session kill <id>     Terminate session\n\n".into(),
     }
 }
 
@@ -997,35 +876,6 @@ fn cmd_plugin(ctx: &CommandCtx, rest: &[&str]) -> String {
     }
 }
 
-async fn cmd_lsp(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let lsp = match &ctx.lsp {
-        Some(l) => l.clone(),
-        None => return "  LSP client not wired up.\n\n".into(),
-    };
-    let sub = rest.first().copied().unwrap_or("status");
-    match sub {
-        "start" | "" => {
-            if lsp.start_auto(&ctx.cwd()).await {
-                "  ✓ LSP started.\n\n".into()
-            } else {
-                "  No supported language server detected for this workspace.\n\n".into()
-            }
-        }
-        "stop" => {
-            lsp.stop().await;
-            "  ✓ LSP stopped.\n\n".into()
-        }
-        "status" => {
-            if lsp.is_initialized() {
-                "  LSP: running.\n\n".into()
-            } else {
-                "  LSP: not initialized. Use /lsp start.\n\n".into()
-            }
-        }
-        _ => "  /lsp start | /lsp stop | /lsp status\n\n".into(),
-    }
-}
-
 fn cmd_web(rest: &[&str]) -> String {
     match rest.first().copied() {
         Some("on") | Some("enable") => {
@@ -1121,12 +971,10 @@ fn help_text() -> String {
   /undo [id|list|all]  Per-edit undo stack
   /share [gist|json|html|md|<path>]
   /sessions [list|resume <id>|new]
-  /session [list|new <task>|switch <id>|kill <id>]
   /skill / /skills [list|enable <name>|disable <name>|add <name>|remove <name>]
   /plugin / /plugins [list]
-  /lsp [start|stop|status]
-  /web [on|off]        Toggle ITSY_WEB_BROWSE
-  /auto-approve [on|off]   Toggle ITSY_AUTO_APPROVE
+  /web [on|off]        Toggle web browsing
+  /auto-approve [on|off]   Toggle auto-approve
   /checkpoint [label]  Manual snapshot
   /rollback [reason]   Restore last snapshot
   /clear               Reset entire session
@@ -1156,7 +1004,7 @@ mod tests {
             diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         }
@@ -1172,13 +1020,10 @@ mod tests {
             cwd: Some(dir.path().to_path_buf()),
             token_monitor: None,
             sessions: None,
-            multi: None,
-            undo: None,
             snapshots: None,
             trace: None,
             skills: None,
             plugins: None,
-            lsp: None,
         };
         (ctx, dir)
     }
@@ -1478,34 +1323,6 @@ mod tests {
         let (ctx, _d) = min_ctx();
         // ctx.sessions is None.
         let r = handle_command("/sessions list", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    // ── /session ───────────────────────────────────────────────────────────
-
-    /// `/session list` works without a MultiSession (ctx.multi = None).
-    #[tokio::test]
-    async fn session_list_without_multi_responds() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/session list", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    /// `/multi` is an alias for `/session`.
-    #[tokio::test]
-    async fn multi_alias_works() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/multi list", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    // ── /lsp ───────────────────────────────────────────────────────────────
-
-    /// `/lsp status` works without an LSP client (ctx.lsp = None).
-    #[tokio::test]
-    async fn lsp_status_without_client_responds() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/lsp status", &ctx).await.unwrap();
         assert!(matches!(r, CommandResult::Print(_)));
     }
 

@@ -258,48 +258,8 @@ impl TurnState {
         })
     }
 
-    /// Check if a mutating tool call should be blocked by the contract gate.
-    /// When the contract feature is on and no active contract exists, refuse
-    /// mutating calls until the model calls `propose_contract`.
-    pub fn check_contract_gate(
-        &mut self,
-        name: &str,
-        is_mutating: bool,
-        id: &str,
-        history: &mut Vec<Value>,
-    ) -> Option<GuardAction> {
-        const MAX_REFUSALS: u32 = 3;
-        if !crate::settings::get().contract
-            || crate::session::contract::current().is_some()
-            || !is_mutating
-        {
-            return None;
-        }
-        let refused = self.per_turn_repeats
-            .entry("__contract_gate".into())
-            .and_modify(|n| *n += 1)
-            .or_insert(1);
-        if *refused <= MAX_REFUSALS {
-            history.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": "[BLOCKED] No contract yet. Before any mutating action, call `propose_contract` \
-                     with: (1) a short title, (2) a 2-3 sentence brief, (3) 2-6 assertions you'll verify \
-                     (each one-line, testable, ≤120 chars; e.g. \"Exit code is 0 when running pytest\", \
-                     \"about.md byte-for-byte matches the lost commit's version\"). Read-only tools \
-                     (read_file, search, find_files, git status/log/show, …) are still allowed.",
-            }));
-            Some(GuardAction::Inject {
-                message: format!("blocked `{name}` — define what 'done' means first ({refused}/{MAX_REFUSALS})"),
-            })
-        } else {
-            // Budget exhausted — let the call through.
-            None
-        }
-    }
-
-    /// Skip duplicate idempotent-write tool calls (memory_remember, memory_forget,
-    /// mark_assertion) when called with identical arguments within the same turn.
+    /// Skip duplicate idempotent-write tool calls (`memory_remember`,
+    /// `memory_forget`) when called with identical arguments within the same turn.
     pub fn check_idempotent_write(
         &mut self,
         name: &str,
@@ -307,7 +267,7 @@ impl TurnState {
         id: &str,
         history: &mut Vec<Value>,
     ) -> Option<GuardAction> {
-        const TOOLS: &[&str] = &["memory_remember", "memory_forget", "mark_assertion"];
+        const TOOLS: &[&str] = &["memory_remember", "memory_forget"];
         if !TOOLS.contains(&name) {
             return None;
         }
@@ -316,16 +276,7 @@ impl TurnState {
             return None; // First time — allow.
         }
         // Duplicate — skip.
-        let skip_msg = if name == "mark_assertion" {
-            let id_str = args.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-            let state_str = args.get("state").and_then(|v| v.as_str()).unwrap_or("?");
-            format!(
-                "[DUPLICATE] mark_assertion for `{id_str}` as `{state_str}` was already called this turn. \
-                 Move on to the next pending assertion — do not repeat the same mark."
-            )
-        } else {
-            "[already stored this turn — identical call skipped]".to_string()
-        };
+        let skip_msg = "[already stored this turn — identical call skipped]".to_string();
         history.push(json!({
             "role": "tool",
             "tool_call_id": id,
@@ -339,12 +290,11 @@ impl TurnState {
     pub fn check_no_progress(
         &mut self,
         batch_had_mutating: bool,
-        batch_had_contract_progress: bool,
         batch_had_active_bash: bool,
         batch_had_fresh_read: bool,
         session: &crate::runtime::agent_loop::AgentSession,
     ) -> Option<GuardAction> {
-        if !batch_had_mutating && !batch_had_contract_progress && !batch_had_active_bash && !batch_had_fresh_read {
+        if !batch_had_mutating && !batch_had_active_bash && !batch_had_fresh_read {
             let mut guard = session.mutable.lock();
             guard.readonly_turn_count += 1;
             let count = guard.readonly_turn_count;
@@ -358,7 +308,7 @@ impl TurnState {
                     "content": format!(
                         "[SYSTEM] You have spent {} consecutive rounds reading files \
                          without making any changes. You already have enough information. \
-                         STOP reading — make a concrete edit RIGHT NOW. Call patch or \
+                         STOP reading — make a concrete edit RIGHT NOW. Call read_and_patch or \
                          write_file to modify a file. Do not call read_file, bash, \
                          graph_search, or any other read-only tool until you have made \
                          at least one actual change.",
@@ -396,129 +346,11 @@ impl TurnState {
         if let Some(content) = content_opt {
             history.push(json!({"role": "assistant", "content": content}));
         }
-        let has_contract = crate::settings::get().contract
-            && crate::session::contract::current()
-                .map(|c| {
-                    let cnt = c.counts();
-                    cnt.pending > 0 || cnt.failed > 0
-                })
-                .unwrap_or(false);
-        let msg = if has_contract {
-            "[SYSTEM] You have responded with text only multiple times without using tools. \
-             The contract has unverified assertions. Stop writing explanations — call a tool right now. \
-             Run a verification command with `bash`, then call `mark_assertion` with the result. \
-             Do NOT respond with text. Use a tool."
-        } else {
-            "[SYSTEM] You have responded with text only multiple times without using tools. \
-             Use a tool to make progress instead of describing what you plan to do."
-        };
+        let msg = "[SYSTEM] You have responded with text only multiple times without using tools. \
+             Use a tool to make progress instead of describing what you plan to do.";
         history.push(json!({"role": "user", "content": msg}));
         Some(GuardAction::Inject {
             message: format!("text-only streak: {n} consecutive responses without tools — forcing tool use ({n})"),
-        })
-    }
-
-    /// Check if the contract still has pending/failed assertions when the model
-    /// tries to end the turn. Injects a nudge to finish the contract.
-    pub fn check_contract_close_loop(
-        &mut self,
-        content_opt: Option<&str>,
-        history: &mut Vec<Value>,
-    ) -> Option<GuardAction> {
-        if !crate::settings::get().contract {
-            return None;
-        }
-        let c = crate::session::contract::current()?;
-        let counts = c.counts();
-        let all_passed = counts.pending == 0 && counts.failed == 0 && counts.passed == counts.total;
-        let contract_still_open = c.status == crate::session::contract::ContractStatus::Active;
-        if !(counts.pending > 0 || counts.failed > 0 || (all_passed && contract_still_open)) {
-            return None;
-        }
-
-        const MAX_LOOP: u32 = 12;
-        let n = *self.per_turn_repeats
-            .entry("__contract_loop".into())
-            .and_modify(|n| *n += 1)
-            .or_insert(1);
-        if n > MAX_LOOP {
-            crate::session::contract::set_evaluator_result(
-                crate::session::contract::EvaluatorResult {
-                    passed: false,
-                    findings: vec![format!("model gave up; {} pending + {} failed at end of turn", counts.pending, counts.failed)],
-                },
-            );
-            return None;
-        }
-
-        if let Some(content) = content_opt {
-            history.push(json!({"role": "assistant", "content": content}));
-        }
-
-        let mut msg = String::from("[SYSTEM] The turn cannot end yet — the contract is not closed.\n\n");
-        if all_passed && contract_still_open {
-            msg.push_str(
-                "Every assertion is `passed`. \
-                 Call `close_contract` `completed` RIGHT NOW to finish the task. \
-                 Do not run any more commands or write any more text — \
-                 just call `close_contract` `completed`."
-            );
-        } else {
-            let failed_ids: Vec<&str> = c.assertions.iter()
-                .filter(|a| a.state == crate::session::contract::AssertionState::Failed)
-                .map(|a| a.id.as_str())
-                .collect();
-            let pending_ids: Vec<&str> = c.assertions.iter()
-                .filter(|a| a.state == crate::session::contract::AssertionState::Pending)
-                .map(|a| a.id.as_str())
-                .collect();
-            if !failed_ids.is_empty() {
-                let blocks: Vec<String> = c.assertions.iter()
-                    .filter(|a| a.state == crate::session::contract::AssertionState::Failed)
-                    .map(|a| {
-                        let mut block = format!("  `{}` — {}", a.id, a.text);
-                        if let Some(ev) = &a.evidence {
-                            block.push_str(&format!("\n    last evidence: {ev}"));
-                        }
-                        if let Some(chk) = &a.last_check {
-                            block.push_str(&format!(
-                                "\n    last command:  {}\n    exit_code:     {}\n    observation:   {}",
-                                chk.command, chk.exit_code, chk.observation
-                            ));
-                        }
-                        block
-                    })
-                    .collect();
-                msg.push_str(&format!(
-                    "FAILED assertion(s) — diagnose each failure below and fix it \
-                     before the contract can close:\n\n{}\n\n\
-                     For each: re-examine what you produced, understand exactly why \
-                     the check failed (look at the observation above), make the \
-                     necessary edits or re-runs, then call `mark_assertion` again \
-                     with state=passed. Do NOT call `close_contract` until every \
-                     assertion is `passed`.\n\n",
-                    blocks.join("\n\n")
-                ));
-            } else if !pending_ids.is_empty() {
-                msg.push_str(&format!(
-                    "You have {} pending assertion(s). Verify ONE now — start with \
-                     `{}`. Run a check command, call `mark_assertion` with the id, \
-                     state (passed/failed), the command you ran, exit_code, and \
-                     actual observation. If it PASSES: stop, the next turn handles \
-                     the rest. If it FAILS: keep working right now — fix the issue \
-                     and re-mark before stopping.\n\n",
-                    pending_ids.len(),
-                    pending_ids[0]
-                ));
-                msg.push_str(
-                    "Once every assertion is `passed`, call `close_contract` `completed`. \
-                     Keep working until they all pass."
-                );
-            }
-        }
-        history.push(json!({"role": "user", "content": msg}));
-        Some(GuardAction::Inject {
-            message: format!("contract not closed: {} pending, {} failed — re-asking model to finish ({n}/{MAX_LOOP})", counts.pending, counts.failed),
         })
     }
 
@@ -581,19 +413,12 @@ impl TurnState {
         }));
 
         if *n == max_repeats + 3 {
-            let contract_hint = if crate::settings::get().contract {
-                " You are under a contract — call `contract_status` \
-                  to see pending assertions, then `mark_assertion` \
-                  for each one, then `close_contract`."
-            } else {
-                ""
-            };
             history.push(json!({
                 "role": "user",
                 "content": format!(
                     "[SYSTEM] You are stuck in a loop calling `{}`. \
                      That tool is now DISABLED for this session — further \
-                     calls will be silently dropped.{contract_hint} \
+                     calls will be silently dropped. \
                      Pick a different tool and make progress.",
                     name
                 ),
@@ -798,21 +623,6 @@ mod tests {
         assert!(s.check_idempotent_write("memory_remember", &args_a, "1", &mut history).is_none());
         assert!(s.check_idempotent_write("memory_remember", &args_b, "2", &mut history).is_none(),
             "different args must NOT collapse to the same idempotent key");
-    }
-
-    /// mark_assertion duplicate has a more detailed skip message naming the
-    /// assertion id and state.
-    #[test]
-    fn idempotent_check_mark_assertion_message_includes_id() {
-        let mut s = fresh_state();
-        let mut history = Vec::new();
-        let args = json!({"id":"A.001","state":"passed","evidence":"ran ok"});
-        let _ = s.check_idempotent_write("mark_assertion", &args, "1", &mut history);
-        let r = s.check_idempotent_write("mark_assertion", &args, "2", &mut history);
-        assert!(matches!(r, Some(GuardAction::Skip)));
-        let payload = history[0]["content"].as_str().unwrap();
-        assert!(payload.contains("A.001"), "must name the assertion id; got {payload}");
-        assert!(payload.contains("passed"), "must name the state; got {payload}");
     }
 
     // ── TurnState::should_stop ────────────────────────────────────────────

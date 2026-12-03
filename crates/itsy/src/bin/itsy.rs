@@ -1,9 +1,8 @@
 //! Entry point for the `itsy` binary.
 //!
-//! This is the 1:1 Rust port of `bin/smallcode.js` — the full agent loop with
-//! clarifier, plan tracker, two-stage routing, verification governor,
-//! decompose strategies, escalation, dedup, token monitoring and trace
-//! recording. Environment variables use the `ITSY_*` prefix.
+//! Runs the coding agent loop (clarifier, two-stage tool routing, verification
+//! governor, decompose strategies, dedup, token monitoring, trace recording)
+//! in fullscreen TUI, classic REPL, non-interactive, eval, or MCP server mode.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +19,6 @@ use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use itsy::runtime::agent_loop::{AgentSession, AgentSessionReadOnly, AgentSessionShared, AgentSessionMutable, GuardAction};
 use itsy::commands::{handle_command, CommandCtx, CommandResult};
 use itsy::config::{check_endpoint, load_config, load_dotenv, Config, Flags};
-use itsy::runtime::cognition::router::classify_task_compiled;
 use itsy::eval_runner::{format_results, known_suite, EvalRunner};
 use itsy::executor::{execute_tool, ExecCtx};
 use itsy::governor::{
@@ -52,9 +50,6 @@ fn max_tool_calls_per_turn() -> u32 {
 }
 
 use itsy::runtime::agent_helpers::recency_tool_hint;
-use itsy::runtime::evaluator::{
-    evaluator_diff_from_original, evaluator_read_file, evaluator_read_original, evaluator_run_bash,
-};
 use itsy::runtime::mcp_server::{
     apply_unique_patch, build_error_response, build_initialize_response,
     build_tool_text_result, build_tools_list_response, is_destructive_command,
@@ -331,42 +326,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         }
     }
 
-    // Contract-proposal reframe. When the contract feature is on and
-    // there's no active contract yet, wrap the user's prompt with a
-    // "define done for the following" preamble. Probe data (see
-    // benchmark-driven-development/baselines/) showed this is the only
-    // shape that gets the model to emit propose_contract reliably while
-    // keeping thinking ON — system-prompt directives alone don't work
-    // because the model's reasoning layer locks onto the user task
-    // before it consults the system message. The wrap moves the
-    // priority into the user role where the model actually weighs it.
-    //
-    // Skip for conversational messages (`respond` category): "hello",
-    // "thanks", etc. should never be wrapped — the model ends up printing
-    // a fake propose_contract() call in its text even with no tools
-    // available, because the preamble is in the user role and outweighs
-    // the system-prompt gate. The classifier is cheap (deterministic
-    // regex) so running it early costs nothing.
-    if itsy::settings::get().contract && itsy::session::contract::current().is_none() {
-        let early_cls = itsy::runtime::tool_router::classify_tool_category(&user_msg);
-        if early_cls.category != "respond" {
-            augmented = format!(
-                "Define what 'done' means for the following task by calling \
-                 propose_contract. Do not start the task yet — just enumerate \
-                 the checks that would prove it's done.\n\n\
-                 TASK:\n{augmented}"
-            );
-        }
-    }
-
     session.mutable.lock().history
         .push(json!({"role": "user", "content": augmented.clone()}));
 
-    // 3) Task classification (regex now; compiled LLM-based when available).
+    // 3) Task classification (instant regex classifier).
     //    `classify_task` defaults to "coding" for anything it doesn't match,
     //    which is wrong for conversational messages. We override below if
     //    the tool router also routes the message to `respond`.
-    let task_type_initial = classify_task_compiled(&user_msg, classify_task).await;
+    let task_type_initial = classify_task(&user_msg);
 
     // 5) Tool routing: classify intent → filter (or strip) tools. The
     //    `respond` category strips tools entirely so the model can't be
@@ -478,36 +445,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     full_known.push(alias.to_string());
                 }
             }
-            let mut tools = get_all_tools(&cfg, state.current_category.as_deref(), &deps);
-            // Contract-first: when the feature is on, the task is
-            // action-y, and there's no active contract yet, strip the
-            // mutating tools from what the model sees. Reasoning-layer
-            // dissociation (model thinks "propose contract" but emits
-            // `write_file` anyway) is impossible if `write_file` isn't
-            // in the toolset. Once a contract is active, the full
-            // toolkit returns.
-            if itsy::settings::get().contract
-                && itsy::session::contract::current().is_none()
-                && !matches!(task_type, "explanation" | "respond")
-            {
-                let mutating: &[&str] = &[
-                    "write_file",
-                    "append_file",
-                    "patch",
-                    "read_and_patch",
-                    "create_and_run",
-                    "run",
-                    "memory_remember",
-                    "memory_forget",
-                ];
-                tools.retain(|t| {
-                    let name = t
-                        .pointer("/function/name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    !mutating.contains(&name)
-                });
-            }
+            let tools = get_all_tools(&cfg, state.current_category.as_deref(), &deps);
             (cfg, hist, tools, full_known)
         };
 
@@ -646,10 +584,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         if !tool_calls.is_empty() {
             state.force_disable_thinking = false;
             let mut batch_had_mutating = false;
-            // Contract-lifecycle calls (mark_assertion, close_contract, etc.)
-            // count as meaningful forward progress — don't accumulate toward
-            // the readonly-turn nudge threshold.
-            let mut batch_had_contract_progress = false;
             // Non-read-only bash (compile, test, run) counts as active work —
             // the model is executing, not just passively reading files.
             let mut batch_had_active_bash = false;
@@ -726,14 +660,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     }
                 };
 
-                // Track contract tools + mutating state for batch progress tracking.
-                let is_contract_tool = matches!(
-                    name.as_str(),
-                    "propose_contract" | "mark_assertion" | "mark_feature"
-                        | "contract_status" | "close_contract"
-                );
-                if is_contract_tool { batch_had_contract_progress = true; }
-
                 let is_mutating = match name.as_str() {
                     "write_file" | "append_file" | "patch" | "read_and_patch"
                     | "create_and_run" | "run" | "memory_remember" | "memory_forget" => true,
@@ -741,15 +667,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     _ => false,
                 };
                 if name == "bash" && is_mutating { batch_had_active_bash = true; }
-
-                // Contract gate: block mutating calls before contract exists.
-                if let Some(GuardAction::Inject { ref message }) = state.check_contract_gate(
-                    &name, is_mutating, &id, &mut session.mutable.lock().history,
-                ) {
-                    replied_ids.insert(id.clone());
-                    emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
-                    continue;
-                }
 
                 // Loop detection: block identical tool calls after 3 repeats.
                 if let Some(_action) = state.check_loop_detection(
@@ -841,15 +758,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     elapsed_ms,
                 );
 
-                // Fullscreen counters + assertion mirror.
+                // Fullscreen tool-call counter.
                 let fs_handle = session.mutable.lock().fullscreen.clone();
                 if let Some(fs) = &fs_handle {
                     fs.record_tool_call();
-                }
-                if matches!(name.as_str(),
-                    "propose_contract" | "mark_assertion" | "mark_feature" | "close_contract")
-                {
-                    sync_contract_to_todo(session);
                 }
 
                 // Track edited files and reset readonly-turn counter on any mutating call.
@@ -1281,10 +1193,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             // Reset the text-only streak counter whenever a tool-call batch fires.
             state.per_turn_repeats.insert("__text_only_streak".into(), 0);
 
-            // No-progress nudge within a single handle_turn: fires when the
             // No-progress nudge: if N consecutive read-only batches, push model to act.
             if let Some(GuardAction::Inject { ref message }) = state.check_no_progress(
-                batch_had_mutating, batch_had_contract_progress,
+                batch_had_mutating,
                 batch_had_active_bash, batch_had_fresh_read,
                 session,
             ) {
@@ -1372,13 +1283,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             continue;
         }
 
-        // Contract close-the-loop guard: refuse to end turn with unclosed assertions.
-        if let Some(GuardAction::Inject { ref message }) = state.check_contract_close_loop(
-            content_opt.as_deref(), &mut session.mutable.lock().history,
-        ) {
-            emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
-            continue;
-        }
         // Stream/print the final response.
         if let Some(content) = &content_opt {
             session.mutable.lock().history
@@ -1436,14 +1340,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         break;
     }
 
-    // Show the contract's current state once at end of turn so the user
-    // sees the model's own scoreboard alongside its text reply.
-    if itsy::settings::get().contract {
-        if let Some(c) = itsy::session::contract::current() {
-            emit_line(session, &tui::render_contract(&c));
-        }
-    }
-
     // Update readonly-turn counter. Resets when any mutating call succeeded;
     // increments otherwise so the next turn's nudge threshold check is current.
     {
@@ -1493,32 +1389,6 @@ fn record_usage(data: &Value, session: &AgentSession, is_tool_call: bool) {
             fs.set_cost_usd(cost);
         }
     }
-}
-
-/// Mirror the current contract's assertions into the fullscreen todo widget,
-/// translating `AssertionState` → `TodoState`. No-op when fullscreen isn't
-/// attached or no contract is loaded.
-fn sync_contract_to_todo(session: &AgentSession) {
-    use itsy::fullscreen_widgets::todo::{TodoItem, TodoState};
-    use itsy::session::contract::AssertionState;
-
-    let fs = match session.mutable.lock().fullscreen.clone() {
-        Some(fs) => fs,
-        None => return,
-    };
-    let Some(contract) = itsy::session::contract::current() else {
-        return;
-    };
-    let items: Vec<TodoItem> = contract.assertions.iter().map(|a| {
-        let state = match a.state {
-            AssertionState::Pending => TodoState::Pending,
-            AssertionState::Passed => TodoState::Complete,
-            AssertionState::Failed => TodoState::Blocked,
-            AssertionState::Skipped => TodoState::Cancelled,
-        };
-        TodoItem { label: a.text.clone(), state, meta: Some(a.id.clone()) }
-    }).collect();
-    fs.set_todo(items);
 }
 
 /// Build a short one-line summary of a tool result, plus its status
@@ -1623,628 +1493,6 @@ async fn run_non_interactive(session: &AgentSession, prompt: Option<String>) {
         std::process::exit(1);
     }
     handle_turn(&prompt, session).await;
-
-    // Adversarial evaluator — runs after the generator finishes if the
-    // contract feature is on and the generator closed the contract as
-    // completed. The evaluator gets a fresh context window (no generator
-    // history) and tries to break the solution by running checks itself.
-    //
-    // On failure, fold the findings back into a synthetic user prompt and
-    // re-run handle_turn so the generator can fix the issues. Caps at 2
-    // retries to bound runtime when the evaluator is wrong or the model
-    // can't actually fix what's flagged.
-    const MAX_EVALUATOR_RETRIES: u32 = 2;
-    if itsy::settings::get().contract {
-        for retry in 0..=MAX_EVALUATOR_RETRIES {
-            let Some(completed) = itsy::session::contract::take_completed() else {
-                break;
-            };
-            // Discard any stale verdict from a prior turn before this call.
-            let _ = itsy::session::contract::take_evaluator_result();
-            let round_result = run_evaluator_consensus(&prompt, session, &completed).await;
-            evaluator_emit_result(round_result.passed, &round_result.findings, session);
-            let verdict = itsy::session::contract::take_evaluator_result();
-            match verdict {
-                Some(r) if !r.passed && retry < MAX_EVALUATOR_RETRIES => {
-                    // Inline findings rather than relying on the history
-                    // push in evaluator_emit_result — context compaction
-                    // can drop earlier turns, and the generator needs the
-                    // concrete repair list right where it's reading.
-                    let findings_block = if r.findings.is_empty() {
-                        "(no specific findings — evaluator failed without details)"
-                            .to_string()
-                    } else {
-                        r.findings.iter()
-                            .map(|f| format!("  - {f}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
-                    let synthetic_prompt = format!(
-                        "[EVALUATOR retry {}/{}] Independent verification rejected the \
-                         contract close. Fix these findings:\n{}\n\nAfter fixing, re-open \
-                         or amend the contract (propose_contract / mark_assertion / \
-                         close_contract). Do not just re-assert without changing the \
-                         underlying behaviour.",
-                        retry + 1,
-                        MAX_EVALUATOR_RETRIES,
-                        findings_block,
-                    );
-                    handle_turn(&synthetic_prompt, session).await;
-                }
-                _ => break,
-            }
-        }
-    }
-}
-
-// ── Adversarial evaluator ────────────────────────────────────────────────
-
-/// One evaluator's verdict on the closed contract.
-/// Two of these get negotiated in `run_evaluator_consensus`.
-#[derive(Debug, Clone)]
-struct EvaluatorRoundResult {
-    passed: bool,
-    findings: Vec<String>,
-    /// Display label for the source of this verdict (e.g. "main",
-    /// "second_opinion", "revised", "consensus"). Stored for logs and
-    /// potential UI breadcrumbs even when not currently read at every call
-    /// site — removing it would lose context if any negotiation step fails.
-    #[allow(dead_code)]
-    label: String,
-}
-
-/// Run the evaluator phase with consensus between TWO models. Mirrors the
-/// shape of `negotiate_assertions`:
-///
-/// 1. Each model runs an independent full evaluation round (with tools).
-/// 2. Findings are merged (union) and the verdict is the AND of both.
-/// 3. Each model REVIEWS the merged synthesis one-shot, can accept or revise.
-/// 4. If both accept → done. Otherwise update with revisions and loop.
-/// 5. Up to 3 review rounds, then use the most recent synthesis.
-///
-/// Falls back to single-model evaluation when no distinct second-opinion
-/// model is configured — preserves prior behaviour on default setups.
-async fn run_evaluator_consensus(
-    task: &str,
-    session: &AgentSession,
-    contract: &itsy::session::contract::Contract,
-) -> EvaluatorRoundResult {
-    let config = session.shared.read().config.clone();
-    let main_model = config.model.name.clone();
-    let main_url = config.model.base_url.clone();
-    let main_key = config.model.api_key.clone();
-
-    let second_model = config.second_opinion.resolved_model(&config).to_string();
-    let second_url = config.second_opinion.resolved_endpoint(&config).to_string();
-
-    // No distinct second opinion configured → single model, preserve old behaviour.
-    if config.second_opinion.model.is_none() && config.second_opinion.endpoint.is_none() {
-        return run_evaluator_round(
-            task, session, contract, &main_model, &main_url, main_key.as_deref(), "main",
-        ).await;
-    }
-
-    // Round 1: independent full evaluations.
-    let r_main = run_evaluator_round(
-        task, session, contract, &main_model, &main_url, main_key.as_deref(), "main",
-    ).await;
-    let r_second = run_evaluator_round(
-        task, session, contract, &second_model, &second_url, main_key.as_deref(), "second_opinion",
-    ).await;
-
-    let mut current = EvaluatorRoundResult {
-        passed: r_main.passed && r_second.passed,
-        findings: merge_findings(&r_main.findings, &r_second.findings),
-        label: "consensus".into(),
-    };
-
-    emit_line(
-        session,
-        &format!(
-            "  \x1b[36m◆ evaluator round 1: main={} ({} finding(s)), second_opinion={} ({} finding(s)) → synth passed={}\x1b[0m",
-            if r_main.passed { "pass" } else { "fail" }, r_main.findings.len(),
-            if r_second.passed { "pass" } else { "fail" }, r_second.findings.len(),
-            current.passed,
-        ),
-    );
-
-    // Rounds 2-3: one-shot reviews of the merged synthesis.
-    for round in 2..=3 {
-        let main_rev = review_verdict(task, contract, &current, &main_model, &main_url).await;
-        let second_rev = review_verdict(task, contract, &current, &second_model, &second_url).await;
-
-        let main_revised = match main_rev { Some(ReviewResponse::Revise(r)) => Some(r), _ => None };
-        let second_revised = match second_rev { Some(ReviewResponse::Revise(r)) => Some(r), _ => None };
-
-        match (main_revised, second_revised) {
-            (None, None) => {
-                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: both accept — consensus reached\x1b[0m"));
-                break;
-            }
-            (Some(r), None) => {
-                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: main revised, second_opinion accepted\x1b[0m"));
-                current = r;
-            }
-            (None, Some(r)) => {
-                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: second_opinion revised, main accepted\x1b[0m"));
-                current = r;
-            }
-            (Some(a), Some(b)) => {
-                emit_line(session, &format!("  \x1b[36m◆ evaluator round {round}: both revised — merging\x1b[0m"));
-                current = EvaluatorRoundResult {
-                    passed: a.passed && b.passed,
-                    findings: merge_findings(&a.findings, &b.findings),
-                    label: "consensus".into(),
-                };
-            }
-        }
-    }
-
-    current
-}
-
-fn merge_findings(a: &[String], b: &[String]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    for f in a.iter().chain(b.iter()) {
-        let trimmed = f.trim();
-        if trimmed.is_empty() { continue; }
-        if seen.insert(trimmed.to_string()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-enum ReviewResponse {
-    Accept,
-    Revise(EvaluatorRoundResult),
-}
-
-/// One-shot review of the merged synthesis. The model returns either
-/// `{"accept": true}` (agrees with current verdict + findings) or
-/// `{"accept": false, "passed": <bool>, "findings": [...]}` (revises).
-/// Falls back to `Accept` on any parse/network failure — better to converge
-/// than to flap on transport errors.
-async fn review_verdict(
-    task: &str,
-    contract: &itsy::session::contract::Contract,
-    current: &EvaluatorRoundResult,
-    model: &str,
-    base_url: &str,
-) -> Option<ReviewResponse> {
-    let findings_json = serde_json::to_string(&current.findings).unwrap_or_default();
-    let assertions_summary = contract.assertions.iter()
-        .map(|a| format!("  - {} ({}): {}", a.id, a.state.as_str(), a.text))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let prompt = format!(
-        "Two evaluators independently checked whether a code generator completed this task.\n\
-Their combined verdict and findings are below. Decide if you agree.\n\n\
-TASK:\n{task}\n\n\
-Contract assertions (self-reported by generator):\n{assertions_summary}\n\n\
-Current synthesized verdict: passed={}\n\
-Current findings: {findings_json}\n\n\
-Output ONE of:\n\
-  {{\"accept\": true}}     — you agree with the current verdict and findings\n\
-  {{\"accept\": false, \"passed\": <bool>, \"findings\": [<string>, ...]}}\n\
-    — you disagree; provide your revised verdict and findings\n\n\
-Return ONLY the JSON. No prose.",
-        current.passed,
-    );
-
-    let raw = match itsy::runtime::providers::openai_compat::chat_oneshot(base_url, model, &prompt, None, 120).await {
-        Ok(s) => s,
-        Err(_) => return Some(ReviewResponse::Accept),
-    };
-    let cleaned = strip_json_fences(&raw);
-    let parsed: Value = match serde_json::from_str(&cleaned) {
-        Ok(v) => v,
-        Err(_) => return Some(ReviewResponse::Accept),
-    };
-    let accept = parsed.get("accept").and_then(|v| v.as_bool()).unwrap_or(true);
-    if accept {
-        return Some(ReviewResponse::Accept);
-    }
-    let passed = parsed.get("passed").and_then(|v| v.as_bool()).unwrap_or(current.passed);
-    let findings: Vec<String> = parsed.get("findings")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    Some(ReviewResponse::Revise(EvaluatorRoundResult {
-        passed,
-        findings,
-        label: "revised".into(),
-    }))
-}
-
-fn strip_json_fences(s: &str) -> String {
-    let t = s.trim();
-    // Remove ```json … ``` or ``` … ``` fences if present.
-    let t = t.strip_prefix("```json").unwrap_or(t).trim();
-    let t = t.strip_prefix("```").unwrap_or(t).trim();
-    let t = t.strip_suffix("```").unwrap_or(t).trim();
-    t.to_string()
-}
-
-fn evaluator_tools() -> Vec<Value> {
-    fn tool(name: &str, desc: &str, params: Value) -> Value {
-        json!({"type":"function","function":{"name":name,"description":desc,"parameters":params}})
-    }
-    vec![
-        tool("bash", "Run a shell command and return stdout+stderr. Use for verification only.",
-            json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]})),
-        tool("read_file", "Read a file. Returns content.",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})),
-        tool("read_original", "Read the original (pre-edit) content of a file as it was before any edits this session. Returns the content as first read by read_file. Use to diff against current content and verify which specific changes were made.",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})),
-        tool("diff_from_original", "Return a unified diff between the original (pre-edit) content of a file and its current on-disk content. Use this INSTEAD of mentally diffing read_original vs read_file — the diff is mechanical and exact. Required before evaluator_verdict when the task constrains the content of edits.",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})),
-        tool("evaluator_verdict",
-            "Report your evaluation verdict. Call this ONCE when you have checked all assertions.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "passed": {"type":"boolean","description":"true if every assertion verified; false if any failed"},
-                    "findings": {"type":"string","description":"Describe each failure on its own line. Empty if passed=true."}
-                },
-                "required": ["passed","findings"]
-            })),
-    ]
-}
-
-// `evaluator_run_bash`, `run_bash_with_timeout`, `BashOutput`, and
-// `evaluator_read_file` live in `itsy::runtime::evaluator` now — imported
-// at the top of this file so they're unit-testable from the library crate.
-
-/// Adversarial evaluation phase. Runs after the generator closes the
-/// contract. Gets a clean history, tool-restricted to read+bash only,
-/// and a system prompt that instructs it to treat self-reported passes
-/// as unconfirmed.
-async fn run_evaluator_round(
-    task: &str,
-    session: &AgentSession,
-    contract: &itsy::session::contract::Contract,
-    model_name: &str,
-    base_url: &str,
-    api_key: Option<&str>,
-    label: &str,
-) -> EvaluatorRoundResult {
-    const MAX_TURNS: u32 = 50;
-
-    let cwd = session.ro.cwd.to_string_lossy().to_string();
-    let config = session.shared.read().config.clone();
-
-    // #7: machine-known list of files the generator actually changed this
-    // run. Computed from FileStateTracker (paths with an original that
-    // differs from current known content). Passed to the evaluator so it
-    // doesn't have to infer "what might have been edited" from the task.
-    let edited_paths: Vec<String> = session.shared.read().file_state
-        .edited_paths()
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
-    let edited_section = if edited_paths.is_empty() {
-        "Files edited this run: (none recorded — generator may have made no \
-         file changes, or changes happened outside the tracked tools)".to_string()
-    } else {
-        format!(
-            "Files edited this run (compare each against its original):\n{}",
-            edited_paths.iter().map(|p| format!("  - {p}")).collect::<Vec<_>>().join("\n")
-        )
-    };
-
-    let system_prompt = format!(
-        "You are an adversarial evaluator. A code generator claimed to have completed the \
-         following task — your job is to independently verify whether it actually did.\n\n\
-         TASK:\n{task}\n\n\
-         Working directory: {cwd}\n\n\
-         {edited_section}\n\n\
-         You have no knowledge of what the generator did or claimed. Devise your own \
-         verification strategy from the task description alone. Use `bash` to run commands \
-         and observe real output. Use `read_file` to inspect files.\n\n\
-         When the task constrains *what* a file may become — not just that it exists or \
-         that it compiles — you must check the modification directly. Call \
-         `diff_from_original` on every file listed above (and any other file the task \
-         mentions as input/source). Verify that every change shown in the diff satisfies \
-         the constraints stated in the task. A proxy check (file exists, file compiles, \
-         related files unchanged) does not prove the edits themselves were legal.\n\n\
-         REQUIRED: before calling evaluator_verdict with passed=true, you MUST have \
-         called diff_from_original (or read_original) on every file listed above. A \
-         passed verdict without that comparison will be overridden to failed.\n\n\
-         When you have enough evidence, call `evaluator_verdict` with:\n\
-         - passed=true if the task is genuinely complete AND every constraint holds\n\
-         - passed=false + findings describing what is wrong, missing, or violates a \
-           task constraint\n\n\
-         Be terse and direct. If the first check reveals a clear failure, call \
-         evaluator_verdict immediately."
-    );
-
-    let tools = evaluator_tools();
-    let mut history: Vec<Value> = vec![json!({
-        "role": "user",
-        "content": "Begin evaluation."
-    })];
-
-    // #1: track which paths the evaluator actually compared. A passed=true
-    // verdict gets overridden to failed when this set doesn't cover the
-    // machine-known edited_paths.
-    let mut compared_paths: std::collections::HashSet<String> = Default::default();
-
-    // Bash-repetition detector. The evaluator's failure mode in the
-    // kv-store-grpc timeouts was the same `python server.py &` (or
-    // equivalent check) running over and over until the wallclock killed
-    // it. After 3 identical (command, output) pairs in a row we short-
-    // circuit to "inconclusive fail" rather than burning the budget.
-    const MAX_BASH_REPETITION: usize = 3;
-    let mut recent_bash: std::collections::VecDeque<(String, String)> = Default::default();
-
-    emit_line(
-        session,
-        &format!(
-            "\n  \x1b[36m◆ evaluator round [{label}] starting ({} assertions, model={})\x1b[0m",
-            contract.assertions.len(), model_name,
-        ),
-    );
-
-    for turn in 0..MAX_TURNS {
-        let ctx = itsy::model_client::ChatContext {
-            model_name,
-            base_url,
-            api_key: api_key.map(String::from),
-            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
-            temp_adapt: config.features.temp_adapt,
-            conversation: &history,
-            tools: tools.clone(),
-            current_task_type: Some("evaluation"),
-            system_prompt: system_prompt.clone(),
-            force_disable_thinking: false,
-        };
-
-        let Some(response) = itsy::model_client::chat_completion(&ctx).await else {
-            // #4: API failure is a verdict, not a silent return. The safety
-            // net would otherwise be bypassed on evaluator outages.
-            emit_line(session, &format!("  \x1b[31m✗ evaluator [{label}] API call failed — treating as fail\x1b[0m"));
-            return EvaluatorRoundResult {
-                passed: false,
-                findings: vec![format!("evaluator [{label}] API call failed; verdict unrecorded")],
-                label: label.into(),
-            };
-        };
-
-        let msg = response
-            .pointer("/choices/0/message")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        // Push assistant message with reasoning_content stripped — evaluator
-        // history should stay compact.
-        let mut clean_msg = msg.clone();
-        if let Some(obj) = clean_msg.as_object_mut() {
-            obj.remove("reasoning_content");
-        }
-        history.push(clean_msg);
-
-        if tool_calls.is_empty() {
-            // Text-only response — nudge toward a verdict if not at limit yet.
-            if turn < MAX_TURNS - 1 {
-                history.push(json!({
-                    "role": "user",
-                    "content": "[SYSTEM] Call evaluator_verdict to record your conclusion."
-                }));
-                continue;
-            }
-            // #4: out of turns with no verdict is also a verdict.
-            emit_line(session, &format!("  \x1b[33m⚠ evaluator [{label}] reached turn limit without verdict\x1b[0m"));
-            return EvaluatorRoundResult {
-                passed: false,
-                findings: vec!["evaluation inconclusive: turn limit reached without verdict".into()],
-                label: label.into(),
-            };
-        }
-
-        let mut tool_results = Vec::new();
-        let mut verdict: Option<(bool, Vec<String>)> = None;
-
-        for tc in &tool_calls {
-            let name = tc
-                .pointer("/function/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args_str = tc
-                .pointer("/function/arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}");
-            let args: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
-            let tc_id = tc
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            let result = match name.as_str() {
-                "bash" => {
-                    let cmd = args
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    emit_line(session, &format!("  \x1b[36m  eval$ {}\x1b[0m", cmd));
-                    let out = evaluator_run_bash(cmd, &cwd);
-                    recent_bash.push_back((cmd.to_string(), out.clone()));
-                    while recent_bash.len() > MAX_BASH_REPETITION {
-                        recent_bash.pop_front();
-                    }
-                    out
-                }
-                "read_file" => {
-                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    evaluator_read_file(path, &cwd)
-                }
-                "read_original" => {
-                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    emit_line(session, &format!("  \x1b[36m  eval$ read_original {}\x1b[0m", path));
-                    compared_paths.insert(canonical_compare_key(path, &cwd));
-                    evaluator_read_original(path, &cwd)
-                }
-                "diff_from_original" => {
-                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    emit_line(session, &format!("  \x1b[36m  eval$ diff_from_original {}\x1b[0m", path));
-                    compared_paths.insert(canonical_compare_key(path, &cwd));
-                    evaluator_diff_from_original(path, &cwd)
-                }
-                "evaluator_verdict" => {
-                    let passed = args
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let findings_raw = args
-                        .get("findings")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let findings: Vec<String> = findings_raw
-                        .lines()
-                        .map(|l| l.trim_start_matches('-').trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    verdict = Some((passed, findings.clone()));
-                    format!("verdict recorded: passed={passed}")
-                }
-                other => format!("tool `{other}` not available in evaluator"),
-            };
-
-            tool_results.push(json!({
-                "role": "tool",
-                "tool_call_id": tc_id,
-                "content": result,
-            }));
-        }
-
-        // Countdown nudge: with 2 turns left, append a warning to the last
-        // tool result so the model sees it before its next response.
-        let turns_left = MAX_TURNS - 1 - turn;
-        if turns_left <= 2 && verdict.is_none() {
-            let last = tool_results.last_mut().expect("at least one tool result");
-            let existing = last["content"].as_str().unwrap_or("").to_string();
-            last["content"] = json!(format!(
-                "{existing}\n\n[SYSTEM] {turns_left} turn(s) remaining. \
-                 Call evaluator_verdict NOW — do not run any more bash commands."
-            ));
-        }
-
-        history.extend(tool_results);
-
-        // Bash-repetition short-circuit. If the model has run the same
-        // bash command MAX_BASH_REPETITION times in a row with identical
-        // output, it's stuck — stop spending budget waiting for a verdict.
-        if recent_bash.len() == MAX_BASH_REPETITION
-            && recent_bash.iter().all(|p| p == &recent_bash[0])
-        {
-            let (cmd, _) = &recent_bash[0];
-            emit_line(
-                session,
-                &format!(
-                    "  \x1b[33m⚠ evaluator [{label}] stuck repeating `{}` — short-circuiting\x1b[0m",
-                    cmd.chars().take(80).collect::<String>(),
-                ),
-            );
-            return EvaluatorRoundResult {
-                passed: false,
-                findings: vec![format!(
-                    "evaluation inconclusive: evaluator repeated the same bash command \
-                     ({} times) with identical output — likely stuck in a verification loop",
-                    MAX_BASH_REPETITION,
-                )],
-                label: label.into(),
-            };
-        }
-
-        if let Some((passed, mut findings)) = verdict {
-            // #1: enforce that a passed verdict actually compared every
-            // edited file against its original. Override on miss.
-            if passed {
-                let missing: Vec<String> = edited_paths.iter()
-                    .filter(|p| !compared_paths.contains(&canonical_compare_key(p, &cwd)))
-                    .cloned()
-                    .collect();
-                if !missing.is_empty() {
-                    let list = missing.iter()
-                        .map(|p| format!("    · {p}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    emit_line(
-                        session,
-                        &format!(
-                            "  \x1b[33m⚠ [{label}] overriding passed verdict — evaluator did not \
-                             compare originals on {} edited file(s):\n{}\x1b[0m",
-                            missing.len(), list,
-                        ),
-                    );
-                    findings.insert(0, format!(
-                        "evaluation invalid: passed verdict without diff_from_original \
-                         or read_original on edited files: {}",
-                        missing.join(", "),
-                    ));
-                    return EvaluatorRoundResult { passed: false, findings, label: label.into() };
-                }
-            }
-            return EvaluatorRoundResult { passed, findings, label: label.into() };
-        }
-    }
-
-    // Turn budget exhausted without a verdict — treat as inconclusive fail.
-    emit_line(session, &format!("  \x1b[33m⚠ evaluator [{label}] exhausted turns without reaching verdict\x1b[0m"));
-    EvaluatorRoundResult {
-        passed: false,
-        findings: vec!["evaluation inconclusive: turn limit reached".into()],
-        label: label.into(),
-    }
-}
-
-/// Normalise a path argument into a canonical key for comparing against the
-/// machine-known edited-files list. The list contains absolute paths from
-/// the FileStateTracker; evaluator tool calls may pass relative paths.
-fn canonical_compare_key(path: &str, cwd: &str) -> String {
-    let p = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        std::path::Path::new(cwd).join(path)
-    };
-    // Resolve `..`/symlinks where possible; fall back to lexical join.
-    std::fs::canonicalize(&p)
-        .unwrap_or(p)
-        .to_string_lossy()
-        .to_string()
-}
-
-fn evaluator_emit_result(passed: bool, findings: &[String], session: &AgentSession) {
-    if passed {
-        emit_line(session, "  \x1b[32m✓ evaluator passed — all assertions confirmed\x1b[0m");
-    } else {
-        emit_line(session, &format!("  \x1b[31m✗ evaluator failed — {} finding(s)\x1b[0m", findings.len()));
-        for f in findings {
-            emit_line(session, &format!("    · {f}"));
-        }
-        let findings_text = findings.join("\n  · ");
-        session.mutable.lock().history.push(json!({
-            "role": "user",
-            "content": format!(
-                "[EVALUATOR] Independent verification found issues:\n  · {findings_text}\n\n\
-                 These assertions were self-reported as passed but failed when checked \
-                 by the evaluator."
-            )
-        }));
-    }
-    itsy::session::contract::set_evaluator_result(
-        itsy::session::contract::EvaluatorResult { passed, findings: findings.to_vec() },
-    );
 }
 
 // std::io::Read import for read_to_string above.
@@ -2613,13 +1861,10 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         cwd: Some(cwd),
         token_monitor: Some(tm_arc.clone()),
         sessions: Some(sessions_arc.clone()),
-        multi: None,
-        undo: None,
         snapshots: snaps_arc,
         trace: Some(trace_arc.clone()),
         skills: Some(skills_arc.clone()),
         plugins: Some(plugins_arc.clone()),
-        lsp: None,
     };
 
     let res = handle_command(cmd, &ctx).await;
@@ -2761,8 +2006,6 @@ async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
     }
 
     session.mutable.lock().fullscreen = Some(fs.clone());
-    // Mirror any pre-existing contract assertions on attach.
-    sync_contract_to_todo(&session);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -3092,10 +2335,6 @@ async fn main() -> Result<()> {
     itsy::settings::update(|s| {
         s.detected_window = config.context.detected_window;
     });
-
-    // Restore the active contract (if any) into the in-memory cache so
-    // tool calls in this session see the same state as the last one.
-    itsy::session::contract::rehydrate(&cwd);
 
     // Native code graph indexes regardless of whether the npm MCP bridge is
     // installed. The MCP bridge is attempted as a bonus; its failure is

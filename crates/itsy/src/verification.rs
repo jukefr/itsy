@@ -50,7 +50,7 @@ impl VerificationTargets {
             ));
         }
         Some(format!(
-            "Project-native verification detected — {}. Prefer these over ad-hoc spot checks before marking `passed` or closing the contract.",
+            "Project-native verification detected — {}. Prefer these over ad-hoc spot checks before declaring the task complete.",
             parts.join("; ")
         ))
     }

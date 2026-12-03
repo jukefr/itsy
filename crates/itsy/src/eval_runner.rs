@@ -338,7 +338,7 @@ mod tests {
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         };
@@ -368,7 +368,7 @@ mod tests {
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         };
@@ -405,7 +405,7 @@ mod tests {
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         };
@@ -436,7 +436,7 @@ mod tests {
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
-            dedup: Default::default(), evidence: Default::default(),
+            dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             second_opinion: Default::default(),
         };

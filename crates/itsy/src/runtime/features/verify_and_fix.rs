@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::governor::{verify_code, VerifyResult};
-use crate::runtime::cognition::loops::{run_with_retry, RetryConfig};
 use super::prompts::{call_prompt, call_prompt_with_endpoint, truncate};
 
 // ─── Validate-edit prompts (compiled self-critique) ─────────────────────────
@@ -113,32 +112,29 @@ where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Option<ValidationOutcome>>,
 {
-    let cfg = RetryConfig {
-        max_attempts: max_iterations.max(1),
-        backoff_ms: 0,
-        jitter_ms: 1,
-    };
+    let limit = max_iterations.max(1);
     let mut attempts: u32 = 0;
     let mut last_errors: Vec<String> = Vec::new();
-    let res: Result<(), Vec<String>> = run_with_retry(cfg, |_| {
-        let path = file_path.to_string();
+    let mut passed = false;
+    while attempts < limit {
         attempts += 1;
-        let fut = validate_fn(path);
-        async move {
-            match fut.await {
-                None => Ok(()),
-                Some(o) if o.passed => Ok(()),
-                Some(o) => Err(o.errors),
+        match validate_fn(file_path.to_string()).await {
+            None => {
+                passed = true;
+                break;
+            }
+            Some(o) if o.passed => {
+                passed = true;
+                break;
+            }
+            Some(o) => {
+                last_errors = o.errors;
             }
         }
-    })
-    .await;
-    if let Err(ref errs) = res {
-        last_errors = errs.clone();
     }
-    let exhausted = attempts >= max_iterations && res.is_err();
+    let exhausted = attempts >= max_iterations && !passed;
     BoundedValidationResult {
-        passed: res.is_ok(),
+        passed,
         attempts,
         last_errors,
         exhausted,

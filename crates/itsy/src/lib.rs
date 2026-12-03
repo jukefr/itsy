@@ -22,7 +22,6 @@
 //! * [`api`]          — programmatic embedding API
 //! * [`paths`]        — canonical ~/.config/itsy/ layout
 
-pub mod adapters;
 pub mod api;
 pub mod code_graph;
 pub mod commands;
@@ -35,7 +34,6 @@ pub mod governor;
 pub mod init_wizard;
 pub mod interrupt;
 pub mod knowledge;
-pub mod lsp;
 pub mod mcp_bridge;
 pub mod memory;
 pub mod model;

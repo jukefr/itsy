@@ -81,95 +81,6 @@ pub static TOOLS: Lazy<Vec<Value>> = Lazy::new(|| vec![
     func_tool("memory_forget",
         "Delete a memory object by ID.",
         json!({"type":"object","properties":{"id":{"type":"string","description":"Memory object ID to delete"}},"required":["id"]})),
-
-    // ── contract: the agent's definition-of-done for the current task ──
-    func_tool("propose_contract",
-        "MUST be your first tool call on any action task. Records the definition-of-done as a list of \
-        testable assertions, each ≤120 chars. After this returns, `write_file` / `read_and_patch` / mutating \
-        `bash` become available.\n\n\
-        EXAMPLE — for the prompt \"write /app/foo.py that prints 42\":\n\
-        {\n\
-          \"title\": \"foo.py prints 42\",\n\
-          \"brief\": \"Create /app/foo.py so that `python3 /app/foo.py` writes `42` to stdout.\",\n\
-          \"assertions\": [\n\
-            {\"id\": \"A.001\", \"text\": \"/app/foo.py exists\"},\n\
-            {\"id\": \"A.002\", \"text\": \"running /app/foo.py prints exactly '42'\"}\n\
-          ]\n\
-        }\n\n\
-        Rules: 2-6 assertions, each a single concrete check (file exists / a command exits 0 / output \
-        contains X). NO vague ones like \"works correctly\". Skip wrapping prose.",
-        json!({
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "description": "Short human title (≤60 chars)"},
-                "brief": {"type": "string", "description": "1-3 paragraph plan: what you'll do, the constraints, the shape of done."},
-                "assertions": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string", "description": "Stable ID, e.g. \"A.001\""},
-                            "text": {"type": "string", "description": "Single testable statement, ≤120 chars"}
-                        },
-                        "required": ["id", "text"]
-                    }
-                },
-                "features": {
-                    "type": "array",
-                    "description": "Optional sub-tasks. Each can fulfill one or more assertion IDs.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "description": {"type": "string"},
-                            "fulfills": {"type": "array", "items": {"type": "string"}}
-                        },
-                        "required": ["id", "description"]
-                    }
-                }
-            },
-            "required": ["title", "brief", "assertions"]
-        })),
-    func_tool("mark_assertion",
-        "Mark a contract assertion `passed` or `failed` with evidence. \
-        `passed` requires evidence + a concrete verification command. If a project-native verifier exists \
-        (e.g. `python3 /app/test_outputs.py`), run it before the final `close_contract` — do not rely only on ad-hoc spot checks. \
-        Lazy observations like \"OK\" or \"tests passed\" are rejected — write what you actually saw.",
-        json!({
-            "type": "object",
-            "properties": {
-                "id": {"type": "string", "description": "Assertion ID, e.g. \"A.001\""},
-                "state": {"type": "string", "enum": ["passed", "failed"]},
-                "evidence": {"type": "string", "description": "Plain-text explanation of how you verified (≥10 chars)"},
-                "command": {"type": "string", "description": "Command you ran (optional but encouraged for `passed`)"},
-                "exit_code": {"type": "integer", "description": "Exit code of the command"},
-                "observation": {"type": "string", "description": "Specific output you saw — NOT \"passed\""}
-            },
-            "required": ["id", "state", "evidence"]
-        })),
-    func_tool("mark_feature",
-        "Mark a contract feature `in_progress` / `done` / `cancelled`. Optional bookkeeping; not required.",
-        json!({
-            "type": "object",
-            "properties": {
-                "id": {"type": "string"},
-                "state": {"type": "string", "enum": ["in_progress", "done", "cancelled"]}
-            },
-            "required": ["id", "state"]
-        })),
-    func_tool("contract_status",
-        "Read the current contract state — which assertions are passed / failed / pending.",
-        json!({"type": "object", "properties": {}})),
-    func_tool("close_contract",
-        "Finalize the active contract as `completed`. Refused unless every assertion is `passed`.",
-        json!({
-            "type": "object",
-            "properties": {
-                "status": {"type": "string", "enum": ["completed"]}
-            },
-            "required": ["status"]
-        })),
 ]);
 
 pub static COMPOUND_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| vec![
@@ -253,30 +164,10 @@ pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &Tool
     }
     if mode == RoutingMode::TwoStage {
         if let Some(cat) = stage2_category {
-            let mut tools = two_stage_for_category(cat, &all_tools);
-            inject_contract_tools(&mut tools, &all_tools);
-            return tools;
+            return two_stage_for_category(cat, &all_tools);
         }
     }
     all_tools
-}
-
-/// When the contract feature requires `propose_contract` as the first call,
-/// ensure it survives category filtering so the agent can always open a
-/// contract regardless of which two-stage category was selected.
-fn inject_contract_tools(tools: &mut Vec<Value>, all_tools: &[Value]) {
-    if crate::session::contract::current().is_some() {
-        return; // contract already open — full toolkit handles it
-    }
-    let contract_names: &[&str] = &["propose_contract"];
-    for name in contract_names {
-        if tools.iter().any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(name)) {
-            continue;
-        }
-        if let Some(tool) = all_tools.iter().find(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(*name)) {
-            tools.push(tool.clone());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -306,51 +197,6 @@ mod tests {
         names.append(&mut compound);
         let deduped: std::collections::HashSet<&&str> = names.iter().collect();
         assert_eq!(names.len(), deduped.len(), "duplicate tool names found");
-    }
-
-    fn has_tool(tools: &[Value], name: &str) -> bool {
-        tools.iter().any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
-    }
-
-    /// Regression for the "GPU at 0%" stall: in two-stage routing, category
-    /// filtering can yield a tool set that is missing `propose_contract`.
-    /// The agent's contract-mode system prompt then demands a first call
-    /// that's not in its tool list — it sits silent, model never fires.
-    /// `inject_contract_tools` MUST add propose_contract back into the set
-    /// while no contract is open, regardless of which category we filtered to.
-    #[test]
-    fn inject_contract_tools_adds_propose_contract_when_missing() {
-        let all = TOOLS.clone();
-        let mut filtered: Vec<Value> = all
-            .iter()
-            .filter(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some("memory_load"))
-            .cloned()
-            .collect();
-        assert!(!has_tool(&filtered, "propose_contract"),
-            "test setup: filtered set should start without propose_contract");
-
-        // No active contract — `current()` returns None — propose_contract should appear.
-        if crate::session::contract::current().is_none() {
-            inject_contract_tools(&mut filtered, &all);
-            assert!(has_tool(&filtered, "propose_contract"),
-                "propose_contract must be injected when no contract is active");
-        }
-    }
-
-    /// If propose_contract is already in the filtered set, no duplicate
-    /// gets appended (idempotent).
-    #[test]
-    fn inject_contract_tools_is_idempotent() {
-        let all = TOOLS.clone();
-        let mut filtered: Vec<Value> = all
-            .iter()
-            .filter(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some("propose_contract"))
-            .cloned()
-            .collect();
-        let before = filtered.len();
-        inject_contract_tools(&mut filtered, &all);
-        assert_eq!(filtered.len(), before,
-            "propose_contract was duplicated by inject");
     }
 
     fn test_config() -> crate::Config {
@@ -392,7 +238,6 @@ mod tests {
             tests: crate::config::TestsConfig::default(),
             traces: crate::config::TracesConfig::default(),
             dedup: crate::config::DedupConfig::default(),
-            evidence: crate::config::EvidenceConfig::default(),
             plugins: crate::config::PluginsConfig::default(),
             diag: crate::config::DiagConfig::default(),
             second_opinion: crate::config::SecondOpinionConfig::default(),
@@ -416,29 +261,5 @@ mod tests {
         let tools = get_all_tools(&cfg, Some("respond"), &ToolDeps::default());
         assert!(tools.is_empty(),
             "respond category must strip tools, got {} tools", tools.len());
-    }
-
-    /// When two-stage routing returns a per-category filtered set, the agent
-    /// loop tops it up via `inject_contract_tools` so `propose_contract`
-    /// survives the filter. Test the combined behavior directly — this is
-    /// the GPU-idle stall regression pinned.
-    #[test]
-    fn two_stage_filtered_set_keeps_propose_contract_after_injection() {
-        use crate::runtime::two_stage_router::get_tools_for_category;
-        let mut all = TOOLS.clone();
-        all.extend(COMPOUND_TOOLS.iter().cloned());
-
-        for cat in ["coding", "plan", "debug", "explore", "read"] {
-            let mut tools = get_tools_for_category(cat, &all);
-            inject_contract_tools(&mut tools, &all);
-
-            // No active contract in test process → propose_contract must be present.
-            if crate::session::contract::current().is_none() {
-                assert!(has_tool(&tools, "propose_contract"),
-                    "category {:?} must include propose_contract after injection; got names: {:?}",
-                    cat,
-                    tools.iter().filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str())).collect::<Vec<_>>());
-            }
-        }
     }
 }

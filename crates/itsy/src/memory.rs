@@ -11,8 +11,6 @@
 //! callers see one struct with one set of methods regardless of which backend
 //! is in use.
 
-pub mod evidence;
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
