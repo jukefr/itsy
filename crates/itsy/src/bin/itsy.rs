@@ -2040,18 +2040,79 @@ async fn run_fullscreen_repl(
         });
     }
 
-    // Non-blocking background update check on startup: if a newer release is
-    // published on GitHub, pop open the confirmation modal automatically
-    // (like `paneo`) unless setup or another overlay is active.
+    // Non-blocking background update check on startup + periodic re-check every
+    // 6 hours (matching `paneo`): pops open the confirmation modal automatically
+    // when idle, or surfaces a subtle footer indicator if busy/in setup.
     if itsy::settings::get().check_updates {
         let fs_upd = fs.clone();
         tokio::spawn(async move {
-            if let Ok(Some(info)) =
-                itsy::updater::check_github_releases(env!("CARGO_PKG_VERSION")).await
-            {
-                fs_upd.notify_available_update(info);
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if fs_upd.state.lock().quit {
+                    break;
+                }
+                if let Ok(Some(info)) =
+                    itsy::updater::check_github_releases(env!("CARGO_PKG_VERSION")).await
+                {
+                    let already_notified = fs_upd
+                        .state
+                        .lock()
+                        .available_update
+                        .as_ref()
+                        .is_some_and(|u| u.tag == info.tag);
+                    if !already_notified {
+                        fs_upd.notify_available_update(info);
+                    }
+                }
             }
         });
+    }
+
+    // Watch our own binary on disk (inode + mtime): if the user upgrades `itsy`
+    // externally via `install.sh` or `itsy --update` in another terminal while
+    // this TUI is idle, hot-reload seamlessly into the new binary (just like `paneo`).
+    if let Ok(exe_path) = std::env::current_exe() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta0) = std::fs::metadata(&exe_path) {
+                let orig_ino = meta0.ino();
+                let orig_mtime = meta0.modified().ok();
+                let fs_watch = fs.clone();
+                let sess_watch = session.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+                    interval.tick().await; // skip initial tick
+                    loop {
+                        interval.tick().await;
+                        if fs_watch.state.lock().quit {
+                            break;
+                        }
+                        if let Ok(meta) = std::fs::metadata(&exe_path) {
+                            let changed = meta.ino() != orig_ino || meta.modified().ok() != orig_mtime;
+                            if changed {
+                                let can_reload = {
+                                    let st = fs_watch.state.lock();
+                                    !st.busy
+                                        && !st.active_streaming()
+                                        && st.input.is_empty()
+                                        && st.config_panel.is_none()
+                                        && st.modal.is_none()
+                                        && !st.update_modal_open
+                                };
+                                if can_reload {
+                                    persist_session_after_turn(&sess_watch);
+                                    fs_watch.request_relaunch(exe_path.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();

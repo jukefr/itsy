@@ -360,6 +360,10 @@ impl FullscreenState {
         &self.sessions[idx]
     }
 
+    pub fn active_streaming(&self) -> bool {
+        self.active().streaming
+    }
+
     fn push_line(&mut self, line: ChatLine) {
         let tab = self.active_mut();
         tab.chat_lines.push(line);
@@ -1442,6 +1446,16 @@ fn render_modal<'a>(modal: &'a PendingModal, area: Rect, p: &Palette) -> (Paragr
     (par, Rect { x, y, width: w, height: h })
 }
 
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let head: String = chars[..keep].iter().collect();
+    format!("{head}…")
+}
+
 fn render_update_modal(
     info: &UpdateInfo,
     phase: &UpdatePromptPhase,
@@ -1449,6 +1463,10 @@ fn render_update_modal(
     p: &Palette,
     tick: usize,
 ) -> (Paragraph<'static>, Rect) {
+    let w = area.width.saturating_sub(4).clamp(46, 66);
+    let inner_w = w.saturating_sub(2) as usize;
+    let note_max = inner_w.saturating_sub(6).max(16);
+
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(""),
         Line::from(vec![
@@ -1469,12 +1487,20 @@ fn render_update_modal(
 
     match phase {
         UpdatePromptPhase::Confirm { selected_button } => {
-            let max_notes = if area.height >= 20 { 4 } else { 2 };
+            let max_notes = if area.height >= 20 {
+                4
+            } else if area.height >= 15 {
+                3
+            } else if area.height >= 12 {
+                2
+            } else {
+                0
+            };
             let shown = info.notes.len().min(max_notes);
             for note in info.notes.iter().take(shown) {
                 lines.push(Line::from(vec![
                     Span::styled("  • ", Style::default().fg(p.muted)),
-                    Span::styled(note.clone(), Style::default().fg(p.text)),
+                    Span::styled(truncate_end(note, note_max), Style::default().fg(p.text)),
                 ]));
             }
             if info.notes.len() > shown {
@@ -1491,7 +1517,7 @@ fn render_update_modal(
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "  Verifies SHA-256 and relaunches automatically.",
+                "  Verifies SHA-256 and hot-reloads automatically.",
                 Style::default().fg(p.dim),
             )));
             lines.push(Line::from(""));
@@ -1529,20 +1555,23 @@ fn render_update_modal(
                 Span::raw("  "),
                 Span::styled(format!("{spinner} "), Style::default().fg(p.accent)),
                 Span::styled(
-                    format!("Downloading v{} and verifying SHA-256…", info.latest_version),
+                    truncate_end(
+                        &format!("Downloading v{} and verifying SHA-256…", info.latest_version),
+                        note_max,
+                    ),
                     Style::default().fg(p.text),
                 ),
             ]));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "  itsy will relaunch automatically once installed.",
+                "  itsy will hot-reload automatically once installed.",
                 Style::default().fg(p.dim),
             )));
         }
         UpdatePromptPhase::Error { message, selected_button } => {
             lines.push(Line::from(vec![
                 Span::styled("  ✗ ", Style::default().fg(p.error)),
-                Span::styled(message.clone(), Style::default().fg(p.error)),
+                Span::styled(truncate_end(message, note_max), Style::default().fg(p.error)),
             ]));
             lines.push(Line::from(""));
             let btn_retry = if *selected_button == 0 {
@@ -1588,8 +1617,8 @@ fn render_update_modal(
             " update available ",
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ));
-    let w = area.width.saturating_sub(4).clamp(46, 66);
-    let h = (lines.len() as u16 + 3).min(area.height.saturating_sub(2)).max(9);
+    let visual_rows = wrapped_visual_line_count(&lines, inner_w as u16) as u16;
+    let h = (visual_rows + 3).min(area.height.saturating_sub(2)).max(9);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     (
@@ -2671,5 +2700,63 @@ mod tests {
         ];
         assert_eq!(wrapped_visual_line_count(&lines, 10), 1 + 3 + 1);
         assert_eq!(wrapped_visual_line_count(&lines, 0), 0);
+    }
+
+    #[test]
+    fn update_popup_renders_compact_changelog_and_buttons_without_clipping() {
+        let backend = TestBackend::new(100, 26);
+        let mut term = Terminal::new(backend).unwrap();
+        let fs = Fullscreen::with_theme_name("adaptive");
+        fs.notify_available_update(UpdateInfo {
+            current_version: "0.2.0".into(),
+            latest_version: "0.2.1".into(),
+            tag: "v0.2.1".into(),
+            asset_url: "https://example.com/itsy.tar.gz".into(),
+            asset_name: "itsy-v0.2.1-x86_64-unknown-linux-musl.tar.gz".into(),
+            sha256_url: Some("https://example.com/SHA256SUMS.txt".into()),
+            release_url: "https://example.com/releases/v0.2.1".into(),
+            notes: vec![
+                "A very long changelog bullet describing the full Claude Code and Codex style TUI redesign and streaming usage fix".into(),
+                "Fixed selected-row contrast across adaptive and RGB themes".into(),
+                "Added automatic update confirmation popup with exec hot-reload".into(),
+                "Fourth release highlight item".into(),
+                "Fifth release highlight item that folds into +1 more".into(),
+            ],
+        });
+
+        let buffer_text = |term: &Terminal<TestBackend>| -> String {
+            let b = term.backend().buffer();
+            (0..b.area.height)
+                .map(|y| {
+                    (0..b.area.width)
+                        .map(|x| b[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. Confirm phase shows versions, changelog, +1 more, and BOTH buttons cleanly.
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let txt = buffer_text(&term);
+        assert!(txt.contains("v0.2.0"));
+        assert!(txt.contains("v0.2.1"));
+        assert!(txt.contains("+1 more"));
+        assert!(txt.contains("Update now"));
+        assert!(txt.contains("Later"));
+
+        // 2. Installing phase shows spinner + verifying text.
+        fs.set_update_installing();
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let txt2 = buffer_text(&term);
+        assert!(txt2.contains("Downloading v0.2.1"));
+
+        // 3. Error phase shows error message + Retry + Close buttons.
+        fs.set_update_error("network timeout");
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let txt3 = buffer_text(&term);
+        assert!(txt3.contains("network timeout"));
+        assert!(txt3.contains("Retry"));
+        assert!(txt3.contains("Close"));
     }
 }
