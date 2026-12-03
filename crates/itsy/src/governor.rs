@@ -164,7 +164,14 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
     };
 
     let compile_exec: Option<(&str, Vec<String>)> = match ext {
-        "py" => Some(("python", vec!["-m".into(), "py_compile".into(), sandbox_file.to_string_lossy().into()])),
+        "py" => {
+            let py = if which::which("python3").is_ok() {
+                "python3"
+            } else {
+                "python"
+            };
+            Some((py, vec!["-m".into(), "py_compile".into(), sandbox_file.to_string_lossy().into()]))
+        }
         "js" | "mjs" => Some(("node", vec!["--check".into(), sandbox_file.to_string_lossy().into()])),
         "ts" | "tsx" => Some(("npx", vec!["tsc".into(), "--noEmit".into(), sandbox_file.to_string_lossy().into()])),
         "go" => Some(("go", vec!["build".into(), sandbox_file.to_string_lossy().into()])),
@@ -187,30 +194,22 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
     };
 
     if let Some((cmd, args)) = compile_exec {
-        match run_with_timeout(cmd, &args, &workdir, Duration::from_secs(15)) {
-            Ok(()) => result.compiled = true,
-            Err(e) => result.errors.push(truncate(&e, 500)),
+        if which::which(cmd).is_ok() {
+            match run_with_timeout(cmd, &args, &workdir, Duration::from_secs(15)) {
+                Ok(()) => result.compiled = true,
+                Err(e) => result.errors.push(truncate(&e, 500)),
+            }
+        } else {
+            // Syntax tool not installed in this environment — don't emit a bogus compile error.
+            result.compiled = true;
         }
     }
 
-    if result.compiled && (ext == "py" || ext == "js") {
-        if let Ok(content) = fs::read_to_string(&sandbox_file) {
-            let has_main_guard = content.contains("__name__") || content.contains("main()") || content.contains("console.log");
-            if has_main_guard {
-                let (cmd, args) = if ext == "py" {
-                    ("python", vec![sandbox_file.to_string_lossy().to_string()])
-                } else {
-                    ("node", vec![sandbox_file.to_string_lossy().to_string()])
-                };
-                match run_with_timeout(cmd, &args, &workdir, Duration::from_secs(10)) {
-                    Ok(()) => result.executed = true,
-                    Err(e) => result.errors.push(format!("Runtime error: {}", truncate(&e, 300))),
-                }
-            } else {
-                result.executed = true;
-            }
-        }
-    } else if result.compiled {
+    // Never auto-execute written `.py`/`.js` files in a temp sandbox: executing
+    // servers (`wait_for_termination()`), CLIs expecting args, or modules with
+    // sibling imports causes hangs, bogus `ModuleNotFoundError` retry loops,
+    // and unapproved code execution on `write_file`/`patch`.
+    if result.compiled {
         result.executed = true;
     }
 

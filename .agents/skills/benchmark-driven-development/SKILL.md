@@ -9,41 +9,33 @@ description: Use when adding, tuning, or removing any agent-behaviour change in 
 
 **No agent-behaviour change ships without a measured before/after on Terminal-Bench 2.1.**
 
-Vibes are not evidence. Keep iteration fast (< 15 minutes) by running the curated 5-task difficulty-tiered suite at 2 attempts per task, strictly sequentially (`--n-concurrent 1`) on local Ollama (`mimo-v2.6:latest`, 32k context).
+Keep everyday iteration fast with two strictly sequential (`--n-concurrent 1`) suites on local Ollama (`mimo-v2.6:latest`, 32k context):
 
-## When to use
+1. **Fast regression suite (`run_fast_bench.sh`, <= 5 min)**: 3 tasks × 2 attempts (`fix-git`, `git-leak-recovery`, `pypi-server`, 120s cap). Run on every agent-behavior edit.
+2. **Release suite (`run_release_bench.sh`, < 20 min)**: 5 difficulty-tiered tasks × 2 attempts (adds `cobol-modernization` and `kv-store-grpc`, 210s cap). Run before tagging a release or shipping major agent-loop changes.
 
-- Prompt edits, tool schema changes, tool-router tweaks, dedup/early-stop rules, context compaction changes, or model-client retry changes.
-- Comparing a change against both the previous `itsy` baseline and `smallcode`'s published Terminal-Bench scores.
-
-**Skip for:** doc edits, pure UI/theme changes, or unit-tested bugfixes with zero agent-loop impact.
-
-## The fast iteration loop (< 15 min)
+## The iteration loop
 
 1. **Pin a baseline commit** (`git rev-parse --short HEAD`).
-2. **Build the static binary** and run the 5-task × 2-attempt sequential baseline via [terminal-bench-2.1](../terminal-bench-2.1/SKILL.md):
+2. **Run the fast regression baseline** (`<= 5 min`):
    ```bash
    ./.agents/skills/terminal-bench-2.1/run_fast_bench.sh baseline-<sha>
    ```
-   Snapshot `jobs/baseline-<sha>/` (result.json + trial summaries) into `.agents/skills/benchmark-driven-development/baselines/`.
-3. **Make your change.**
-4. **Rebuild and re-run the exact same 5-task × 2-attempt sequential suite:**
+   Snapshot `jobs/baseline-<sha>/` into `.agents/skills/benchmark-driven-development/baselines/`.
+3. **Make your change and rebuild the static binary.**
+4. **Re-run the fast regression suite** and compare with `./diff.py`:
    ```bash
    ./.agents/skills/terminal-bench-2.1/run_fast_bench.sh feat-<name>
-   ```
-5. **Compare side-by-side:**
-   ```bash
    ./.agents/skills/benchmark-driven-development/diff.py \
        .agents/skills/benchmark-driven-development/baselines/baseline-<sha> \
        jobs/feat-<name>
    ```
-6. **Decide:** Keep changes that improve pass rate or cut wall-clock time without regressions. Revert changes that regress pass rate or inflate wall-clock time.
+5. **Before cutting a release**, run `./.agents/skills/terminal-bench-2.1/run_release_bench.sh release-vX.Y.Z` (< 20 min) to verify Medium-Hard and Hard tasks too.
 
-## Interpreting a 10-trial fast run (5 tasks × 2 attempts)
+## Decision bar
 
 | Signal | Action |
 |---|---|
-| Pass rate up (≥ +10 pp) and wall-clock flat/faster | Ship it |
-| Pass rate flat and wall-clock clearly faster | Ship it |
-| Regression on any Easy/Medium task (`fix-git`, `git-leak-recovery`, `pypi-server`) | Investigate traces and revert/fix |
-| Borderline ±1 trial swing on Hard task (`cobol-modernization` / `kv-store-grpc`) | Re-run just that task with `--n-attempts 4` to confirm |
+| Fast regression stays 100% (or improves) and wall-clock is flat/faster | Proceed |
+| Any Easy/Medium regression in the fast suite | Read the trial `itsy.txt` trace and fix or revert before shipping |
+| Release suite improves or holds steady vs previous release & `smallcode` | Ready to tag |

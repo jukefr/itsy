@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fast sequential Terminal-Bench 2.1 runner for itsy on local Ollama (32k ctx).
-# Runs 5 curated difficulty-tiered tasks x 2 attempts = 10 sequential trials
-# designed to finish under 15 minutes on a single GPU without VRAM contention.
+# Fast regression suite for itsy on Terminal-Bench 2.1 (target: <= 5 minutes).
+# Runs 3 fast tasks (Easy -> Medium) x 2 attempts = 6 sequential trials on
+# local Ollama (mimo-v2.6:latest, 32k context, --n-concurrent 1).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SKILL_DIR="${REPO_ROOT}/.agents/skills/terminal-bench-2.1"
@@ -13,23 +13,18 @@ BASE_URL="${ITSY_BASE_URL:-http://127.0.0.1:11434/v1}"
 CTX_WIN="${ITSY_CONTEXT_WINDOW:-32768}"
 BINARY="${ITSY_BINARY:-${REPO_ROOT}/target/x86_64-unknown-linux-musl/release/itsy}"
 ATTEMPTS="${ITSY_ATTEMPTS:-2}"
-TRIAL_TIMEOUT="${ITSY_TRIAL_TIMEOUT_SECS:-150}"
+TRIAL_TIMEOUT="${ITSY_TRIAL_TIMEOUT_SECS:-120}"
 ENV_TYPE="${HARBOR_ENV:-podman}"
 JOB_NAME="${1:-tb21-fast-$(date +%Y%m%d-%H%M%S)}"
 
-# Curated 5-task difficulty ladder from NovitaAI/tb21-code-debug
-# (every task also overlaps with smallcode's published scoreboard):
+# 3 fast, reliable regression tasks from NovitaAI/tb21-code-debug:
 #   Easy:        fix-git
 #   Easy-Medium: git-leak-recovery
 #   Medium:      pypi-server
-#   Medium-Hard: cobol-modernization
-#   Hard:        kv-store-grpc
 TASKS=(
     terminal-bench/fix-git
     terminal-bench/git-leak-recovery
     terminal-bench/pypi-server
-    terminal-bench/cobol-modernization
-    terminal-bench/kv-store-grpc
 )
 
 if [ ! -x "$BINARY" ]; then
@@ -39,12 +34,11 @@ if [ ! -x "$BINARY" ]; then
     exit 1
 fi
 
-echo "=== itsy Terminal-Bench 2.1 fast sequential suite ==="
+echo "=== itsy Terminal-Bench 2.1 FAST regression suite (<= 5 min target) ==="
 echo "  Job:      ${JOB_NAME}"
 echo "  Model:    ${MODEL} (context: ${CTX_WIN}, sequential --n-concurrent 1)"
-echo "  Endpoint: ${BASE_URL}"
 echo "  Tasks:    ${TASKS[*]} (${ATTEMPTS} attempts each = $((${#TASKS[@]} * ATTEMPTS)) trials)"
-echo "  Binary:   ${BINARY}"
+echo "  Timeout:  ${TRIAL_TIMEOUT}s per trial"
 echo "  Env:      ${ENV_TYPE}"
 echo ""
 

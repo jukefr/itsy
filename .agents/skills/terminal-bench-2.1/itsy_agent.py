@@ -190,8 +190,10 @@ class ItsyAgent(BaseInstalledAgent):
         )
         cmd = (
             f"mkdir -p /tmp/itsy-home /logs/agent && "
-            f"{timeout_prefix}{self._BINARY_TARGET} {' '.join(flags)} -p {escaped} "
-            f"2>&1 </dev/null | tee /logs/agent/{self._OUTPUT_FILENAME}"
+            f"( {timeout_prefix}{self._BINARY_TARGET} {' '.join(flags)} -p {escaped} "
+            f"2>&1 </dev/null ; rc=$?; "
+            f"if [ \"$rc\" -eq 124 ]; then echo '[itsy-bench] trial timed out after {trial_timeout}s'; fi; "
+            f"exit 0 ) | tee /logs/agent/{self._OUTPUT_FILENAME}"
         )
         await self.exec_as_agent(environment, command=cmd, env=env)
 
