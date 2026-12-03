@@ -1,16 +1,23 @@
-//! OMP-style theme: a rich color-token palette plus presets.
+//! Color-token theme palette and presets for the fullscreen TUI.
 //!
-//! Mirrors the token set documented in
-//! [`oh-my-pi/oh-my-pi`](https://github.com/can1357/oh-my-pi/blob/main/docs/theme.md)
-//! — core text/borders, message backgrounds, markdown styling, syntax
-//! highlighting, tool-diff colors, and status-line segments. Each token is
-//! a ratatui `Color` so widgets can reach in and paint with `Style::default().fg(theme.accent)`.
-//!
-//! Three presets ship: `dark` (default), `light`, `minimal` (single-foreground
-//! grayscale). Users can pick via `ITSY_THEME=light` (etc.) — that lookup
-//! lives in `crate::fullscreen::Theme::from_env`. This module is the data only.
+//! Ships 8 named presets (inspired by `paneo` and modern coding TUIs):
+//! `tokyo-night` (default), `catppuccin-mocha`, `dracula`, `gruvbox-dark`,
+//! `rose-pine`, `adaptive` (inherits terminal ANSI palette), `light`, and
+//! `minimal`. Legacy `"dark"` maps to `"tokyo-night"`.
 
 use ratatui::style::Color;
+
+/// Ordered list of all selectable theme names (used by the Config Panel).
+pub const THEME_NAMES: &[&str] = &[
+    "tokyo-night",
+    "catppuccin-mocha",
+    "dracula",
+    "gruvbox-dark",
+    "rose-pine",
+    "adaptive",
+    "light",
+    "minimal",
+];
 
 /// Rich color palette. Every widget pulls its colors from this struct so a
 /// theme swap is one assignment.
@@ -18,6 +25,7 @@ use ratatui::style::Color;
 pub struct Theme {
     // ── Core text + borders ────────────────────────────────────────────
     pub accent: Color,
+    pub accent_fg: Color,
     pub border: Color,
     pub border_accent: Color,
     pub border_muted: Color,
@@ -29,8 +37,9 @@ pub struct Theme {
     pub text: Color,
     pub thinking_text: Color,
 
-    // ── Backgrounds (for chips / message blocks) ───────────────────────
+    // ── Backgrounds (for chips / message blocks / modals) ──────────────
     pub bg: Color,
+    pub surface_bg: Color,
     pub selected_bg: Color,
     pub user_message_bg: Color,
     pub custom_message_bg: Color,
@@ -89,73 +98,441 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// The shipped default — dark background, OMP-leaning accent palette.
-    pub fn dark() -> Self {
+    /// Default dark preset — Tokyo Night.
+    pub fn tokyo_night() -> Self {
         Self {
-            accent: Color::Rgb(0x88, 0xc0, 0xd0),
-            border: Color::Rgb(0x4c, 0x56, 0x6a),
-            border_accent: Color::Rgb(0x88, 0xc0, 0xd0),
-            border_muted: Color::Rgb(0x3b, 0x42, 0x52),
-            success: Color::Rgb(0xa3, 0xbe, 0x8c),
-            error: Color::Rgb(0xbf, 0x61, 0x6a),
-            warning: Color::Rgb(0xeb, 0xcb, 0x8b),
-            muted: Color::Rgb(0x81, 0x8b, 0xa0),
-            dim: Color::Rgb(0x4c, 0x56, 0x6a),
-            text: Color::Rgb(0xd8, 0xde, 0xe9),
-            thinking_text: Color::Rgb(0x81, 0x8b, 0xa0),
+            accent: Color::Rgb(0x7a, 0xa2, 0xf7),
+            accent_fg: Color::Rgb(0x15, 0x16, 0x1e),
+            border: Color::Rgb(0x3b, 0x42, 0x61),
+            border_accent: Color::Rgb(0x7a, 0xa2, 0xf7),
+            border_muted: Color::Rgb(0x29, 0x2e, 0x42),
+            success: Color::Rgb(0x9e, 0xce, 0x6a),
+            error: Color::Rgb(0xf7, 0x76, 0x8e),
+            warning: Color::Rgb(0xe0, 0xaf, 0x68),
+            muted: Color::Rgb(0x82, 0x8b, 0xb8),
+            dim: Color::Rgb(0x56, 0x5f, 0x89),
+            text: Color::Rgb(0xc0, 0xca, 0xf5),
+            thinking_text: Color::Rgb(0x73, 0x7a, 0xa2),
 
-            bg: Color::Rgb(0x2e, 0x34, 0x40),
-            selected_bg: Color::Rgb(0x3b, 0x42, 0x52),
-            user_message_bg: Color::Rgb(0x3b, 0x42, 0x52),
-            custom_message_bg: Color::Rgb(0x43, 0x4c, 0x5e),
-            tool_pending_bg: Color::Rgb(0x3b, 0x42, 0x52),
-            tool_success_bg: Color::Rgb(0x36, 0x40, 0x3a),
-            tool_error_bg: Color::Rgb(0x4a, 0x35, 0x39),
-            status_line_bg: Color::Rgb(0x3b, 0x42, 0x52),
+            bg: Color::Rgb(0x1a, 0x1b, 0x26),
+            surface_bg: Color::Rgb(0x1f, 0x23, 0x35),
+            selected_bg: Color::Rgb(0x29, 0x2e, 0x42),
+            user_message_bg: Color::Rgb(0x24, 0x28, 0x3b),
+            custom_message_bg: Color::Rgb(0x29, 0x2e, 0x42),
+            tool_pending_bg: Color::Rgb(0x24, 0x28, 0x3b),
+            tool_success_bg: Color::Rgb(0x1f, 0x2b, 0x28),
+            tool_error_bg: Color::Rgb(0x31, 0x1f, 0x29),
+            status_line_bg: Color::Rgb(0x16, 0x16, 0x1e),
 
-            user_message_text: Color::Rgb(0xe5, 0xe9, 0xf0),
-            custom_message_text: Color::Rgb(0xe5, 0xe9, 0xf0),
-            custom_message_label: Color::Rgb(0xb4, 0x8e, 0xad),
-            tool_title: Color::Rgb(0x88, 0xc0, 0xd0),
-            tool_output: Color::Rgb(0xd8, 0xde, 0xe9),
+            user_message_text: Color::Rgb(0xdc, 0xe3, 0xff),
+            custom_message_text: Color::Rgb(0xc0, 0xca, 0xf5),
+            custom_message_label: Color::Rgb(0xbb, 0x9a, 0xf7),
+            tool_title: Color::Rgb(0x7d, 0xcf, 0xff),
+            tool_output: Color::Rgb(0xc0, 0xca, 0xf5),
 
-            md_heading: Color::Rgb(0xeb, 0xcb, 0x8b),
-            md_link: Color::Rgb(0x88, 0xc0, 0xd0),
-            md_link_url: Color::Rgb(0x81, 0xa1, 0xc1),
-            md_code: Color::Rgb(0xb4, 0x8e, 0xad),
-            md_code_block: Color::Rgb(0xd8, 0xde, 0xe9),
-            md_code_block_border: Color::Rgb(0x4c, 0x56, 0x6a),
-            md_quote: Color::Rgb(0xd8, 0xde, 0xe9),
-            md_quote_border: Color::Rgb(0x88, 0xc0, 0xd0),
-            md_hr: Color::Rgb(0x4c, 0x56, 0x6a),
-            md_list_bullet: Color::Rgb(0x88, 0xc0, 0xd0),
+            md_heading: Color::Rgb(0xbb, 0x9a, 0xf7),
+            md_link: Color::Rgb(0x7d, 0xcf, 0xff),
+            md_link_url: Color::Rgb(0x7a, 0xa2, 0xf7),
+            md_code: Color::Rgb(0x73, 0xda, 0xca),
+            md_code_block: Color::Rgb(0xc0, 0xca, 0xf5),
+            md_code_block_border: Color::Rgb(0x3b, 0x42, 0x61),
+            md_quote: Color::Rgb(0xa9, 0xb1, 0xd6),
+            md_quote_border: Color::Rgb(0x7a, 0xa2, 0xf7),
+            md_hr: Color::Rgb(0x3b, 0x42, 0x61),
+            md_list_bullet: Color::Rgb(0x7a, 0xa2, 0xf7),
 
-            tool_diff_added: Color::Rgb(0xa3, 0xbe, 0x8c),
-            tool_diff_removed: Color::Rgb(0xbf, 0x61, 0x6a),
-            tool_diff_context: Color::Rgb(0x81, 0x8b, 0xa0),
-            syntax_comment: Color::Rgb(0x81, 0x8b, 0xa0),
-            syntax_keyword: Color::Rgb(0x81, 0xa1, 0xc1),
-            syntax_function: Color::Rgb(0x88, 0xc0, 0xd0),
-            syntax_variable: Color::Rgb(0xd8, 0xde, 0xe9),
-            syntax_string: Color::Rgb(0xa3, 0xbe, 0x8c),
-            syntax_number: Color::Rgb(0xb4, 0x8e, 0xad),
-            syntax_type: Color::Rgb(0x8f, 0xbc, 0xbb),
-            syntax_operator: Color::Rgb(0x81, 0xa1, 0xc1),
-            syntax_punctuation: Color::Rgb(0xd8, 0xde, 0xe9),
+            tool_diff_added: Color::Rgb(0x9e, 0xce, 0x6a),
+            tool_diff_removed: Color::Rgb(0xf7, 0x76, 0x8e),
+            tool_diff_context: Color::Rgb(0x73, 0x7a, 0xa2),
+            syntax_comment: Color::Rgb(0x56, 0x5f, 0x89),
+            syntax_keyword: Color::Rgb(0xbb, 0x9a, 0xf7),
+            syntax_function: Color::Rgb(0x7a, 0xa2, 0xf7),
+            syntax_variable: Color::Rgb(0xc0, 0xca, 0xf5),
+            syntax_string: Color::Rgb(0x9e, 0xce, 0x6a),
+            syntax_number: Color::Rgb(0xff, 0x9e, 0x64),
+            syntax_type: Color::Rgb(0x2a, 0xc3, 0xde),
+            syntax_operator: Color::Rgb(0x89, 0xdd, 0xff),
+            syntax_punctuation: Color::Rgb(0xa9, 0xb1, 0xd6),
 
-            sl_sep: Color::Rgb(0x4c, 0x56, 0x6a),
-            sl_model: Color::Rgb(0x88, 0xc0, 0xd0),
-            sl_path: Color::Rgb(0x81, 0xa1, 0xc1),
-            sl_git_clean: Color::Rgb(0xa3, 0xbe, 0x8c),
-            sl_git_dirty: Color::Rgb(0xeb, 0xcb, 0x8b),
-            sl_context: Color::Rgb(0xb4, 0x8e, 0xad),
-            sl_spend: Color::Rgb(0xeb, 0xcb, 0x8b),
-            sl_staged: Color::Rgb(0xa3, 0xbe, 0x8c),
-            sl_dirty: Color::Rgb(0xeb, 0xcb, 0x8b),
-            sl_untracked: Color::Rgb(0x81, 0x8b, 0xa0),
-            sl_output: Color::Rgb(0x88, 0xc0, 0xd0),
-            sl_cost: Color::Rgb(0xeb, 0xcb, 0x8b),
-            sl_subagents: Color::Rgb(0xb4, 0x8e, 0xad),
+            sl_sep: Color::Rgb(0x3b, 0x42, 0x61),
+            sl_model: Color::Rgb(0x7a, 0xa2, 0xf7),
+            sl_path: Color::Rgb(0x7d, 0xcf, 0xff),
+            sl_git_clean: Color::Rgb(0x9e, 0xce, 0x6a),
+            sl_git_dirty: Color::Rgb(0xe0, 0xaf, 0x68),
+            sl_context: Color::Rgb(0xbb, 0x9a, 0xf7),
+            sl_spend: Color::Rgb(0xe0, 0xaf, 0x68),
+            sl_staged: Color::Rgb(0x9e, 0xce, 0x6a),
+            sl_dirty: Color::Rgb(0xe0, 0xaf, 0x68),
+            sl_untracked: Color::Rgb(0x82, 0x8b, 0xb8),
+            sl_output: Color::Rgb(0x7d, 0xcf, 0xff),
+            sl_cost: Color::Rgb(0xe0, 0xaf, 0x68),
+            sl_subagents: Color::Rgb(0xbb, 0x9a, 0xf7),
+        }
+    }
+
+    /// Alias for the default dark theme (`tokyo-night`).
+    pub fn dark() -> Self {
+        Self::tokyo_night()
+    }
+
+    /// Catppuccin Mocha preset.
+    pub fn catppuccin_mocha() -> Self {
+        Self {
+            accent: Color::Rgb(0x89, 0xb4, 0xfa),
+            accent_fg: Color::Rgb(0x11, 0x11, 0x1b),
+            border: Color::Rgb(0x45, 0x47, 0x5a),
+            border_accent: Color::Rgb(0x89, 0xb4, 0xfa),
+            border_muted: Color::Rgb(0x31, 0x32, 0x44),
+            success: Color::Rgb(0xa6, 0xe3, 0xa1),
+            error: Color::Rgb(0xf3, 0x8b, 0xa8),
+            warning: Color::Rgb(0xf9, 0xe2, 0xaf),
+            muted: Color::Rgb(0x93, 0x99, 0xb2),
+            dim: Color::Rgb(0x6c, 0x70, 0x86),
+            text: Color::Rgb(0xcd, 0xd6, 0xf4),
+            thinking_text: Color::Rgb(0x7f, 0x84, 0x9c),
+
+            bg: Color::Rgb(0x1e, 0x1e, 0x2e),
+            surface_bg: Color::Rgb(0x25, 0x25, 0x38),
+            selected_bg: Color::Rgb(0x31, 0x32, 0x44),
+            user_message_bg: Color::Rgb(0x2a, 0x2b, 0x3d),
+            custom_message_bg: Color::Rgb(0x31, 0x32, 0x44),
+            tool_pending_bg: Color::Rgb(0x2a, 0x2b, 0x3d),
+            tool_success_bg: Color::Rgb(0x21, 0x30, 0x29),
+            tool_error_bg: Color::Rgb(0x36, 0x23, 0x2d),
+            status_line_bg: Color::Rgb(0x18, 0x18, 0x25),
+
+            user_message_text: Color::Rgb(0xe2, 0xe8, 0xff),
+            custom_message_text: Color::Rgb(0xcd, 0xd6, 0xf4),
+            custom_message_label: Color::Rgb(0xcb, 0xa6, 0xf7),
+            tool_title: Color::Rgb(0x89, 0xdc, 0xeb),
+            tool_output: Color::Rgb(0xcd, 0xd6, 0xf4),
+
+            md_heading: Color::Rgb(0xcb, 0xa6, 0xf7),
+            md_link: Color::Rgb(0x89, 0xdc, 0xeb),
+            md_link_url: Color::Rgb(0x89, 0xb4, 0xfa),
+            md_code: Color::Rgb(0x94, 0xe2, 0xd5),
+            md_code_block: Color::Rgb(0xcd, 0xd6, 0xf4),
+            md_code_block_border: Color::Rgb(0x45, 0x47, 0x5a),
+            md_quote: Color::Rgb(0xba, 0xc2, 0xde),
+            md_quote_border: Color::Rgb(0x89, 0xb4, 0xfa),
+            md_hr: Color::Rgb(0x45, 0x47, 0x5a),
+            md_list_bullet: Color::Rgb(0x89, 0xb4, 0xfa),
+
+            tool_diff_added: Color::Rgb(0xa6, 0xe3, 0xa1),
+            tool_diff_removed: Color::Rgb(0xf3, 0x8b, 0xa8),
+            tool_diff_context: Color::Rgb(0x93, 0x99, 0xb2),
+            syntax_comment: Color::Rgb(0x6c, 0x70, 0x86),
+            syntax_keyword: Color::Rgb(0xcb, 0xa6, 0xf7),
+            syntax_function: Color::Rgb(0x89, 0xb4, 0xfa),
+            syntax_variable: Color::Rgb(0xcd, 0xd6, 0xf4),
+            syntax_string: Color::Rgb(0xa6, 0xe3, 0xa1),
+            syntax_number: Color::Rgb(0xfa, 0xb3, 0x87),
+            syntax_type: Color::Rgb(0x94, 0xe2, 0xd5),
+            syntax_operator: Color::Rgb(0x89, 0xdc, 0xeb),
+            syntax_punctuation: Color::Rgb(0xba, 0xc2, 0xde),
+
+            sl_sep: Color::Rgb(0x45, 0x47, 0x5a),
+            sl_model: Color::Rgb(0x89, 0xb4, 0xfa),
+            sl_path: Color::Rgb(0x89, 0xdc, 0xeb),
+            sl_git_clean: Color::Rgb(0xa6, 0xe3, 0xa1),
+            sl_git_dirty: Color::Rgb(0xf9, 0xe2, 0xaf),
+            sl_context: Color::Rgb(0xcb, 0xa6, 0xf7),
+            sl_spend: Color::Rgb(0xf9, 0xe2, 0xaf),
+            sl_staged: Color::Rgb(0xa6, 0xe3, 0xa1),
+            sl_dirty: Color::Rgb(0xf9, 0xe2, 0xaf),
+            sl_untracked: Color::Rgb(0x93, 0x99, 0xb2),
+            sl_output: Color::Rgb(0x89, 0xdc, 0xeb),
+            sl_cost: Color::Rgb(0xf9, 0xe2, 0xaf),
+            sl_subagents: Color::Rgb(0xcb, 0xa6, 0xf7),
+        }
+    }
+
+    /// Dracula preset.
+    pub fn dracula() -> Self {
+        Self {
+            accent: Color::Rgb(0xbd, 0x93, 0xf9),
+            accent_fg: Color::Rgb(0x21, 0x22, 0x2c),
+            border: Color::Rgb(0x44, 0x47, 0x5a),
+            border_accent: Color::Rgb(0xbd, 0x93, 0xf9),
+            border_muted: Color::Rgb(0x34, 0x37, 0x46),
+            success: Color::Rgb(0x50, 0xfa, 0x7b),
+            error: Color::Rgb(0xff, 0x55, 0x55),
+            warning: Color::Rgb(0xf1, 0xfa, 0x8c),
+            muted: Color::Rgb(0x96, 0xa3, 0xd4),
+            dim: Color::Rgb(0x62, 0x72, 0xa4),
+            text: Color::Rgb(0xf8, 0xf8, 0xf2),
+            thinking_text: Color::Rgb(0x62, 0x72, 0xa4),
+
+            bg: Color::Rgb(0x28, 0x2a, 0x36),
+            surface_bg: Color::Rgb(0x2f, 0x32, 0x42),
+            selected_bg: Color::Rgb(0x38, 0x3b, 0x4d),
+            user_message_bg: Color::Rgb(0x34, 0x37, 0x46),
+            custom_message_bg: Color::Rgb(0x38, 0x3b, 0x4d),
+            tool_pending_bg: Color::Rgb(0x34, 0x37, 0x46),
+            tool_success_bg: Color::Rgb(0x24, 0x38, 0x2d),
+            tool_error_bg: Color::Rgb(0x3d, 0x24, 0x2c),
+            status_line_bg: Color::Rgb(0x21, 0x22, 0x2c),
+
+            user_message_text: Color::Rgb(0xf8, 0xf8, 0xf2),
+            custom_message_text: Color::Rgb(0xf8, 0xf8, 0xf2),
+            custom_message_label: Color::Rgb(0xff, 0x79, 0xc6),
+            tool_title: Color::Rgb(0x8b, 0xe9, 0xfd),
+            tool_output: Color::Rgb(0xf8, 0xf8, 0xf2),
+
+            md_heading: Color::Rgb(0xbd, 0x93, 0xf9),
+            md_link: Color::Rgb(0x8b, 0xe9, 0xfd),
+            md_link_url: Color::Rgb(0xbd, 0x93, 0xf9),
+            md_code: Color::Rgb(0x50, 0xfa, 0x7b),
+            md_code_block: Color::Rgb(0xf8, 0xf8, 0xf2),
+            md_code_block_border: Color::Rgb(0x44, 0x47, 0x5a),
+            md_quote: Color::Rgb(0xba, 0xc4, 0xe8),
+            md_quote_border: Color::Rgb(0xbd, 0x93, 0xf9),
+            md_hr: Color::Rgb(0x44, 0x47, 0x5a),
+            md_list_bullet: Color::Rgb(0xff, 0x79, 0xc6),
+
+            tool_diff_added: Color::Rgb(0x50, 0xfa, 0x7b),
+            tool_diff_removed: Color::Rgb(0xff, 0x55, 0x55),
+            tool_diff_context: Color::Rgb(0x62, 0x72, 0xa4),
+            syntax_comment: Color::Rgb(0x62, 0x72, 0xa4),
+            syntax_keyword: Color::Rgb(0xff, 0x79, 0xc6),
+            syntax_function: Color::Rgb(0x50, 0xfa, 0x7b),
+            syntax_variable: Color::Rgb(0xf8, 0xf8, 0xf2),
+            syntax_string: Color::Rgb(0xf1, 0xfa, 0x8c),
+            syntax_number: Color::Rgb(0xbd, 0x93, 0xf9),
+            syntax_type: Color::Rgb(0x8b, 0xe9, 0xfd),
+            syntax_operator: Color::Rgb(0xff, 0x79, 0xc6),
+            syntax_punctuation: Color::Rgb(0xf8, 0xf8, 0xf2),
+
+            sl_sep: Color::Rgb(0x44, 0x47, 0x5a),
+            sl_model: Color::Rgb(0xbd, 0x93, 0xf9),
+            sl_path: Color::Rgb(0x8b, 0xe9, 0xfd),
+            sl_git_clean: Color::Rgb(0x50, 0xfa, 0x7b),
+            sl_git_dirty: Color::Rgb(0xf1, 0xfa, 0x8c),
+            sl_context: Color::Rgb(0xff, 0x79, 0xc6),
+            sl_spend: Color::Rgb(0xf1, 0xfa, 0x8c),
+            sl_staged: Color::Rgb(0x50, 0xfa, 0x7b),
+            sl_dirty: Color::Rgb(0xf1, 0xfa, 0x8c),
+            sl_untracked: Color::Rgb(0x96, 0xa3, 0xd4),
+            sl_output: Color::Rgb(0x8b, 0xe9, 0xfd),
+            sl_cost: Color::Rgb(0xf1, 0xfa, 0x8c),
+            sl_subagents: Color::Rgb(0xff, 0x79, 0xc6),
+        }
+    }
+
+    /// Gruvbox Dark preset.
+    pub fn gruvbox_dark() -> Self {
+        Self {
+            accent: Color::Rgb(0xfa, 0xbd, 0x2f),
+            accent_fg: Color::Rgb(0x28, 0x28, 0x28),
+            border: Color::Rgb(0x50, 0x49, 0x45),
+            border_accent: Color::Rgb(0xfa, 0xbd, 0x2f),
+            border_muted: Color::Rgb(0x3c, 0x38, 0x36),
+            success: Color::Rgb(0xb8, 0xbb, 0x26),
+            error: Color::Rgb(0xfb, 0x49, 0x34),
+            warning: Color::Rgb(0xfe, 0x80, 0x19),
+            muted: Color::Rgb(0xa8, 0x99, 0x84),
+            dim: Color::Rgb(0x7c, 0x6f, 0x64),
+            text: Color::Rgb(0xeb, 0xdb, 0xb2),
+            thinking_text: Color::Rgb(0x92, 0x83, 0x74),
+
+            bg: Color::Rgb(0x28, 0x28, 0x28),
+            surface_bg: Color::Rgb(0x32, 0x30, 0x2f),
+            selected_bg: Color::Rgb(0x3c, 0x38, 0x36),
+            user_message_bg: Color::Rgb(0x36, 0x32, 0x30),
+            custom_message_bg: Color::Rgb(0x3c, 0x38, 0x36),
+            tool_pending_bg: Color::Rgb(0x36, 0x32, 0x30),
+            tool_success_bg: Color::Rgb(0x32, 0x36, 0x24),
+            tool_error_bg: Color::Rgb(0x3d, 0x26, 0x24),
+            status_line_bg: Color::Rgb(0x1d, 0x20, 0x21),
+
+            user_message_text: Color::Rgb(0xfb, 0xf1, 0xc7),
+            custom_message_text: Color::Rgb(0xeb, 0xdb, 0xb2),
+            custom_message_label: Color::Rgb(0xd3, 0x86, 0x9b),
+            tool_title: Color::Rgb(0x83, 0xa5, 0x98),
+            tool_output: Color::Rgb(0xeb, 0xdb, 0xb2),
+
+            md_heading: Color::Rgb(0xfa, 0xbd, 0x2f),
+            md_link: Color::Rgb(0x83, 0xa5, 0x98),
+            md_link_url: Color::Rgb(0x8e, 0xc0, 0x7c),
+            md_code: Color::Rgb(0x8e, 0xc0, 0x7c),
+            md_code_block: Color::Rgb(0xeb, 0xdb, 0xb2),
+            md_code_block_border: Color::Rgb(0x50, 0x49, 0x45),
+            md_quote: Color::Rgb(0xd5, 0xc4, 0xa1),
+            md_quote_border: Color::Rgb(0xfa, 0xbd, 0x2f),
+            md_hr: Color::Rgb(0x50, 0x49, 0x45),
+            md_list_bullet: Color::Rgb(0xfe, 0x80, 0x19),
+
+            tool_diff_added: Color::Rgb(0xb8, 0xbb, 0x26),
+            tool_diff_removed: Color::Rgb(0xfb, 0x49, 0x34),
+            tool_diff_context: Color::Rgb(0xa8, 0x99, 0x84),
+            syntax_comment: Color::Rgb(0x92, 0x83, 0x74),
+            syntax_keyword: Color::Rgb(0xfb, 0x49, 0x34),
+            syntax_function: Color::Rgb(0xb8, 0xbb, 0x26),
+            syntax_variable: Color::Rgb(0xeb, 0xdb, 0xb2),
+            syntax_string: Color::Rgb(0xb8, 0xbb, 0x26),
+            syntax_number: Color::Rgb(0xd3, 0x86, 0x9b),
+            syntax_type: Color::Rgb(0xfa, 0xbd, 0x2f),
+            syntax_operator: Color::Rgb(0xfe, 0x80, 0x19),
+            syntax_punctuation: Color::Rgb(0xeb, 0xdb, 0xb2),
+
+            sl_sep: Color::Rgb(0x50, 0x49, 0x45),
+            sl_model: Color::Rgb(0xfa, 0xbd, 0x2f),
+            sl_path: Color::Rgb(0x83, 0xa5, 0x98),
+            sl_git_clean: Color::Rgb(0xb8, 0xbb, 0x26),
+            sl_git_dirty: Color::Rgb(0xfe, 0x80, 0x19),
+            sl_context: Color::Rgb(0xd3, 0x86, 0x9b),
+            sl_spend: Color::Rgb(0xfa, 0xbd, 0x2f),
+            sl_staged: Color::Rgb(0xb8, 0xbb, 0x26),
+            sl_dirty: Color::Rgb(0xfe, 0x80, 0x19),
+            sl_untracked: Color::Rgb(0xa8, 0x99, 0x84),
+            sl_output: Color::Rgb(0x83, 0xa5, 0x98),
+            sl_cost: Color::Rgb(0xfa, 0xbd, 0x2f),
+            sl_subagents: Color::Rgb(0xd3, 0x86, 0x9b),
+        }
+    }
+
+    /// Rosé Pine preset.
+    pub fn rose_pine() -> Self {
+        Self {
+            accent: Color::Rgb(0xc4, 0xa7, 0xe7),
+            accent_fg: Color::Rgb(0x19, 0x17, 0x24),
+            border: Color::Rgb(0x40, 0x3d, 0x52),
+            border_accent: Color::Rgb(0xc4, 0xa7, 0xe7),
+            border_muted: Color::Rgb(0x26, 0x23, 0x3a),
+            success: Color::Rgb(0x9c, 0xcf, 0xd8),
+            error: Color::Rgb(0xeb, 0x6f, 0x92),
+            warning: Color::Rgb(0xf6, 0xc1, 0x77),
+            muted: Color::Rgb(0x90, 0x8c, 0xaa),
+            dim: Color::Rgb(0x6e, 0x6a, 0x86),
+            text: Color::Rgb(0xe0, 0xde, 0xf4),
+            thinking_text: Color::Rgb(0x90, 0x8c, 0xaa),
+
+            bg: Color::Rgb(0x19, 0x17, 0x24),
+            surface_bg: Color::Rgb(0x1f, 0x1d, 0x2e),
+            selected_bg: Color::Rgb(0x39, 0x35, 0x52),
+            user_message_bg: Color::Rgb(0x26, 0x23, 0x3a),
+            custom_message_bg: Color::Rgb(0x2e, 0x2a, 0x45),
+            tool_pending_bg: Color::Rgb(0x26, 0x23, 0x3a),
+            tool_success_bg: Color::Rgb(0x1f, 0x2d, 0x33),
+            tool_error_bg: Color::Rgb(0x36, 0x1e, 0x2b),
+            status_line_bg: Color::Rgb(0x14, 0x12, 0x1e),
+
+            user_message_text: Color::Rgb(0xeb, 0xe9, 0xfa),
+            custom_message_text: Color::Rgb(0xe0, 0xde, 0xf4),
+            custom_message_label: Color::Rgb(0xeb, 0xbc, 0xba),
+            tool_title: Color::Rgb(0x9c, 0xcf, 0xd8),
+            tool_output: Color::Rgb(0xe0, 0xde, 0xf4),
+
+            md_heading: Color::Rgb(0xc4, 0xa7, 0xe7),
+            md_link: Color::Rgb(0x9c, 0xcf, 0xd8),
+            md_link_url: Color::Rgb(0x31, 0x74, 0x8f),
+            md_code: Color::Rgb(0xeb, 0xbc, 0xba),
+            md_code_block: Color::Rgb(0xe0, 0xde, 0xf4),
+            md_code_block_border: Color::Rgb(0x40, 0x3d, 0x52),
+            md_quote: Color::Rgb(0xb0, 0xac, 0xcc),
+            md_quote_border: Color::Rgb(0xc4, 0xa7, 0xe7),
+            md_hr: Color::Rgb(0x40, 0x3d, 0x52),
+            md_list_bullet: Color::Rgb(0xeb, 0xbc, 0xba),
+
+            tool_diff_added: Color::Rgb(0x9c, 0xcf, 0xd8),
+            tool_diff_removed: Color::Rgb(0xeb, 0x6f, 0x92),
+            tool_diff_context: Color::Rgb(0x90, 0x8c, 0xaa),
+            syntax_comment: Color::Rgb(0x6e, 0x6a, 0x86),
+            syntax_keyword: Color::Rgb(0x31, 0x74, 0x8f),
+            syntax_function: Color::Rgb(0xeb, 0xbc, 0xba),
+            syntax_variable: Color::Rgb(0xe0, 0xde, 0xf4),
+            syntax_string: Color::Rgb(0xf6, 0xc1, 0x77),
+            syntax_number: Color::Rgb(0xc4, 0xa7, 0xe7),
+            syntax_type: Color::Rgb(0x9c, 0xcf, 0xd8),
+            syntax_operator: Color::Rgb(0x90, 0x8c, 0xaa),
+            syntax_punctuation: Color::Rgb(0xe0, 0xde, 0xf4),
+
+            sl_sep: Color::Rgb(0x40, 0x3d, 0x52),
+            sl_model: Color::Rgb(0xc4, 0xa7, 0xe7),
+            sl_path: Color::Rgb(0x9c, 0xcf, 0xd8),
+            sl_git_clean: Color::Rgb(0x9c, 0xcf, 0xd8),
+            sl_git_dirty: Color::Rgb(0xf6, 0xc1, 0x77),
+            sl_context: Color::Rgb(0xeb, 0xbc, 0xba),
+            sl_spend: Color::Rgb(0xf6, 0xc1, 0x77),
+            sl_staged: Color::Rgb(0x9c, 0xcf, 0xd8),
+            sl_dirty: Color::Rgb(0xf6, 0xc1, 0x77),
+            sl_untracked: Color::Rgb(0x90, 0x8c, 0xaa),
+            sl_output: Color::Rgb(0x9c, 0xcf, 0xd8),
+            sl_cost: Color::Rgb(0xf6, 0xc1, 0x77),
+            sl_subagents: Color::Rgb(0xeb, 0xbc, 0xba),
+        }
+    }
+
+    /// Adaptive preset — inherits the terminal's own ANSI color theme (ideal
+    /// for Omarchy / ghostty / kitty theme sync).
+    pub fn adaptive() -> Self {
+        Self {
+            accent: Color::Indexed(4),
+            accent_fg: Color::Indexed(0),
+            border: Color::Indexed(8),
+            border_accent: Color::Indexed(4),
+            border_muted: Color::Indexed(8),
+            success: Color::Indexed(2),
+            error: Color::Indexed(1),
+            warning: Color::Indexed(3),
+            muted: Color::Indexed(8),
+            dim: Color::Indexed(8),
+            text: Color::Reset,
+            thinking_text: Color::Indexed(8),
+
+            bg: Color::Reset,
+            surface_bg: Color::Indexed(0),
+            selected_bg: Color::Indexed(4),
+            user_message_bg: Color::Indexed(0),
+            custom_message_bg: Color::Indexed(0),
+            tool_pending_bg: Color::Reset,
+            tool_success_bg: Color::Reset,
+            tool_error_bg: Color::Reset,
+            status_line_bg: Color::Indexed(0),
+
+            user_message_text: Color::Reset,
+            custom_message_text: Color::Reset,
+            custom_message_label: Color::Indexed(5),
+            tool_title: Color::Indexed(6),
+            tool_output: Color::Reset,
+
+            md_heading: Color::Indexed(5),
+            md_link: Color::Indexed(6),
+            md_link_url: Color::Indexed(4),
+            md_code: Color::Indexed(6),
+            md_code_block: Color::Reset,
+            md_code_block_border: Color::Indexed(8),
+            md_quote: Color::Indexed(7),
+            md_quote_border: Color::Indexed(4),
+            md_hr: Color::Indexed(8),
+            md_list_bullet: Color::Indexed(4),
+
+            tool_diff_added: Color::Indexed(2),
+            tool_diff_removed: Color::Indexed(1),
+            tool_diff_context: Color::Indexed(8),
+            syntax_comment: Color::Indexed(8),
+            syntax_keyword: Color::Indexed(5),
+            syntax_function: Color::Indexed(4),
+            syntax_variable: Color::Reset,
+            syntax_string: Color::Indexed(2),
+            syntax_number: Color::Indexed(3),
+            syntax_type: Color::Indexed(6),
+            syntax_operator: Color::Indexed(6),
+            syntax_punctuation: Color::Reset,
+
+            sl_sep: Color::Indexed(8),
+            sl_model: Color::Indexed(4),
+            sl_path: Color::Indexed(6),
+            sl_git_clean: Color::Indexed(2),
+            sl_git_dirty: Color::Indexed(3),
+            sl_context: Color::Indexed(5),
+            sl_spend: Color::Indexed(3),
+            sl_staged: Color::Indexed(2),
+            sl_dirty: Color::Indexed(3),
+            sl_untracked: Color::Indexed(8),
+            sl_output: Color::Indexed(6),
+            sl_cost: Color::Indexed(3),
+            sl_subagents: Color::Indexed(5),
         }
     }
 
@@ -163,10 +540,11 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             accent: Color::Rgb(0x00, 0x5c, 0x91),
+            accent_fg: Color::Rgb(0xff, 0xff, 0xff),
             border: Color::Rgb(0x9b, 0xa3, 0xb0),
             border_accent: Color::Rgb(0x00, 0x5c, 0x91),
             border_muted: Color::Rgb(0xd1, 0xd5, 0xdc),
-            success: Color::Rgb(0x4f, 0x7a, 0x28),
+            success: Color::Rgb(0x3a, 0x6b, 0x22),
             error: Color::Rgb(0xb0, 0x2a, 0x37),
             warning: Color::Rgb(0xa8, 0x6c, 0x0e),
             muted: Color::Rgb(0x68, 0x6f, 0x7d),
@@ -175,7 +553,8 @@ impl Theme {
             thinking_text: Color::Rgb(0x68, 0x6f, 0x7d),
 
             bg: Color::Rgb(0xfa, 0xfa, 0xfa),
-            selected_bg: Color::Rgb(0xe5, 0xe9, 0xf0),
+            surface_bg: Color::Rgb(0xf1, 0xf3, 0xf7),
+            selected_bg: Color::Rgb(0xdf, 0xe6, 0xf2),
             user_message_bg: Color::Rgb(0xe8, 0xee, 0xf6),
             custom_message_bg: Color::Rgb(0xf3, 0xed, 0xfb),
             tool_pending_bg: Color::Rgb(0xee, 0xf2, 0xf7),
@@ -189,25 +568,25 @@ impl Theme {
             tool_title: Color::Rgb(0x00, 0x5c, 0x91),
             tool_output: Color::Rgb(0x1b, 0x1e, 0x25),
 
-            md_heading: Color::Rgb(0xa8, 0x6c, 0x0e),
+            md_heading: Color::Rgb(0x70, 0x3d, 0x6a),
             md_link: Color::Rgb(0x00, 0x5c, 0x91),
             md_link_url: Color::Rgb(0x2d, 0x5f, 0x9e),
-            md_code: Color::Rgb(0x70, 0x3d, 0x6a),
+            md_code: Color::Rgb(0x0e, 0x70, 0x6f),
             md_code_block: Color::Rgb(0x1b, 0x1e, 0x25),
             md_code_block_border: Color::Rgb(0xc4, 0xcb, 0xd6),
-            md_quote: Color::Rgb(0x1b, 0x1e, 0x25),
+            md_quote: Color::Rgb(0x37, 0x41, 0x51),
             md_quote_border: Color::Rgb(0x00, 0x5c, 0x91),
             md_hr: Color::Rgb(0xc4, 0xcb, 0xd6),
             md_list_bullet: Color::Rgb(0x00, 0x5c, 0x91),
 
-            tool_diff_added: Color::Rgb(0x4f, 0x7a, 0x28),
+            tool_diff_added: Color::Rgb(0x3a, 0x6b, 0x22),
             tool_diff_removed: Color::Rgb(0xb0, 0x2a, 0x37),
             tool_diff_context: Color::Rgb(0x68, 0x6f, 0x7d),
             syntax_comment: Color::Rgb(0x68, 0x6f, 0x7d),
             syntax_keyword: Color::Rgb(0x2d, 0x5f, 0x9e),
             syntax_function: Color::Rgb(0x00, 0x5c, 0x91),
             syntax_variable: Color::Rgb(0x1b, 0x1e, 0x25),
-            syntax_string: Color::Rgb(0x4f, 0x7a, 0x28),
+            syntax_string: Color::Rgb(0x3a, 0x6b, 0x22),
             syntax_number: Color::Rgb(0x70, 0x3d, 0x6a),
             syntax_type: Color::Rgb(0x0e, 0x70, 0x6f),
             syntax_operator: Color::Rgb(0x2d, 0x5f, 0x9e),
@@ -216,11 +595,11 @@ impl Theme {
             sl_sep: Color::Rgb(0xa1, 0xa8, 0xb3),
             sl_model: Color::Rgb(0x00, 0x5c, 0x91),
             sl_path: Color::Rgb(0x2d, 0x5f, 0x9e),
-            sl_git_clean: Color::Rgb(0x4f, 0x7a, 0x28),
+            sl_git_clean: Color::Rgb(0x3a, 0x6b, 0x22),
             sl_git_dirty: Color::Rgb(0xa8, 0x6c, 0x0e),
             sl_context: Color::Rgb(0x70, 0x3d, 0x6a),
             sl_spend: Color::Rgb(0xa8, 0x6c, 0x0e),
-            sl_staged: Color::Rgb(0x4f, 0x7a, 0x28),
+            sl_staged: Color::Rgb(0x3a, 0x6b, 0x22),
             sl_dirty: Color::Rgb(0xa8, 0x6c, 0x0e),
             sl_untracked: Color::Rgb(0x68, 0x6f, 0x7d),
             sl_output: Color::Rgb(0x00, 0x5c, 0x91),
@@ -229,14 +608,13 @@ impl Theme {
         }
     }
 
-    /// Monochrome preset — single foreground for terminals without good color.
+    /// Monochrome preset — single foreground for minimal terminals.
     pub fn minimal() -> Self {
-        // Use Color::Reset to fall back to terminal default, and color a few
-        // semantic accents (success/error) so feedback still reads.
         let fg = Color::Reset;
         let muted = Color::DarkGray;
         Self {
             accent: fg,
+            accent_fg: Color::Black,
             border: muted,
             border_accent: fg,
             border_muted: muted,
@@ -249,6 +627,7 @@ impl Theme {
             thinking_text: muted,
 
             bg: Color::Reset,
+            surface_bg: Color::Reset,
             selected_bg: Color::DarkGray,
             user_message_bg: Color::Reset,
             custom_message_bg: Color::Reset,
@@ -303,18 +682,37 @@ impl Theme {
         }
     }
 
-    /// Pick a theme by name: `"light"`, `"minimal"`, anything else → dark.
+    /// Pick a theme by name. Unknown names fall back to `tokyo-night` (`dark`).
     pub fn from_name(name: &str) -> Self {
-        match name {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "catppuccin-mocha" | "catppuccin" => Self::catppuccin_mocha(),
+            "dracula" => Self::dracula(),
+            "gruvbox-dark" | "gruvbox" => Self::gruvbox_dark(),
+            "rose-pine" | "rosepine" => Self::rose_pine(),
+            "adaptive" => Self::adaptive(),
             "light" => Self::light(),
             "minimal" => Self::minimal(),
-            _ => Self::dark(),
+            "tokyo-night" | "tokyonight" | "dark" => Self::tokyo_night(),
+            _ => Self::tokyo_night(),
+        }
+    }
+
+    /// Canonical preset name for display in the Config Panel.
+    pub fn canonical_name(name: &str) -> &'static str {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "catppuccin-mocha" | "catppuccin" => "catppuccin-mocha",
+            "dracula" => "dracula",
+            "gruvbox-dark" | "gruvbox" => "gruvbox-dark",
+            "rose-pine" | "rosepine" => "rose-pine",
+            "adaptive" => "adaptive",
+            "light" => "light",
+            "minimal" => "minimal",
+            _ => "tokyo-night",
         }
     }
 }
 
 /// Map a tool/status state to its semantic border color in the active theme.
-/// Used by `output_block` and `code_cell` to color their frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockState {
     Running,
@@ -350,19 +748,23 @@ mod tests {
 
     #[test]
     fn from_name_known_presets() {
-        // Dark fallback.
         let dark = Theme::from_name("dark");
+        let tokyo = Theme::from_name("tokyo-night");
         let unknown = Theme::from_name("nonsense");
+        assert_eq!(dark.text, tokyo.text);
         assert_eq!(dark.text, unknown.text, "unknown name must fall back to dark");
 
-        // Light differs in at least bg/text.
         let light = Theme::from_name("light");
         assert_ne!(dark.bg, light.bg);
         assert_ne!(dark.text, light.text);
 
-        // Minimal uses Color::Reset for text — never collides with dark/light.
         let minimal = Theme::from_name("minimal");
         assert_eq!(minimal.text, Color::Reset);
+
+        for name in THEME_NAMES {
+            let _ = Theme::from_name(name);
+            assert_eq!(Theme::canonical_name(name), *name);
+        }
     }
 
     #[test]
@@ -374,9 +776,6 @@ mod tests {
 
     #[test]
     fn block_state_picks_dim_for_success() {
-        // Anti-regression: a completed tool block must NOT keep the accent
-        // border — it should fade to dim so the eye flows to the current
-        // running block instead.
         let t = Theme::dark();
         assert_eq!(BlockState::Success.border_color(&t), t.dim);
     }

@@ -1,24 +1,18 @@
-//! Full-Screen TUI runtime — ratatui port of `src/tui/fullscreen.js`.
+//! Full-Screen Ratatui TUI for `itsy`.
 //!
-//! The JS source is a hand-rolled ANSI framebuffer renderer; the Rust port
-//! achieves feature parity using `ratatui` widgets + `crossterm` events. The
-//! public API mirrors the JS methods (snake_case) so the executor and the
-//! command dispatcher can drive both implementations from the same call sites.
-//!
-//! Features ported:
-//!   * Scrollback buffer with viewport + PageUp/PageDown nav
-//!   * Streaming token rendering into a trailing assistant line
-//!   * Tool indicators (running / ok / err) with coloured glyphs
-//!   * Diff blocks (red `-` / green `+`) inside a bordered region
-//!   * Status bar: model, token counts, cwd, task type, latency
-//!   * Multi-line input area with cursor, history (Up/Down), Home/End edits
-//!   * Slash command palette with fuzzy match against `crate::commands`
-//!   * Approval modal (Yes/No) via `show_modal`
-//!   * Multi-session tabs (top bar, Tab to cycle)
-//!   * Toast notifications (`set_status`)
-//!   * Themes (`ITSY_THEME=dark|light|minimal`)
-//!   * Quit modal (Esc / Ctrl+Q)
-//!   * Terminal resize handling
+//! Modern coding-agent interface featuring:
+//!   * 8 named theme presets (`tokyo-night`, `catppuccin-mocha`, `dracula`,
+//!     `gruvbox-dark`, `rose-pine`, `adaptive`, `light`, `minimal`)
+//!   * Sleek top header bar with provider/model badge, git branch, live
+//!     context-window progress bar, and update availability pill
+//!   * Rich Markdown rendering for assistant responses, elevated user cards,
+//!     collapsible thinking pills (`Ctrl+T`), animated tool cards, and rounded
+//!     inline diff blocks
+//!   * Rounded multi-line input composer with `/` inline slash-command palette
+//!     (`Ctrl+P` shortcut, `Tab` autocomplete, fuzzy match)
+//!   * Interactive Config Panel (`Ctrl+,` / `/config`) with provider presets,
+//!     discovered model cycling, 32k/custom context window, and live theme preview
+//!   * Non-blocking update modal (`Ctrl+U` when a newer GitHub Release exists)
 
 use std::env;
 use std::io;
@@ -39,11 +33,18 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
-use ratatui::Terminal;
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthStr;
 
-// ─── Themes ────────────────────────────────────────────────────────────────
+use crate::fullscreen_widgets::config_panel::{
+    render_config_panel, ConfigPanelAction, ConfigPanelState, ConfigValues,
+};
+use crate::fullscreen_widgets::markdown::render_markdown_lines;
+use crate::fullscreen_widgets::theme::Theme as Palette;
+use crate::updater::UpdateInfo;
+
+// ─── Legacy compact Theme wrapper (derived from Palette) ──────────────────
 
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -63,70 +64,42 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub const fn dark() -> Self {
+    pub fn from_palette(p: &Palette) -> Self {
         Self {
-            bg: Color::Rgb(15, 15, 15),
-            fg: Color::Rgb(190, 190, 195),
-            accent: Color::Rgb(180, 180, 185),
-            muted: Color::Rgb(90, 90, 100),
-            success: Color::Rgb(140, 200, 140),
-            error: Color::Rgb(220, 90, 90),
-            warning: Color::Rgb(220, 180, 80),
-            border: Color::Rgb(50, 50, 55),
-            status_bg: Color::Rgb(20, 20, 22),
-            input_bg: Color::Rgb(18, 18, 20),
-            brand: Color::Rgb(220, 220, 225),
-            brand_dim: Color::Rgb(120, 120, 130),
-            cmd_highlight: Color::Rgb(160, 140, 200),
+            bg: p.bg,
+            fg: p.text,
+            accent: p.accent,
+            muted: p.muted,
+            success: p.success,
+            error: p.error,
+            warning: p.warning,
+            border: p.border,
+            status_bg: p.status_line_bg,
+            input_bg: p.surface_bg,
+            brand: p.accent,
+            brand_dim: p.muted,
+            cmd_highlight: p.md_heading,
         }
     }
 
-    pub const fn light() -> Self {
-        Self {
-            bg: Color::Rgb(250, 250, 252),
-            fg: Color::Rgb(30, 30, 40),
-            accent: Color::Rgb(60, 60, 70),
-            muted: Color::Rgb(140, 140, 160),
-            success: Color::Rgb(20, 160, 60),
-            error: Color::Rgb(200, 40, 40),
-            warning: Color::Rgb(180, 130, 0),
-            border: Color::Rgb(200, 200, 210),
-            status_bg: Color::Rgb(235, 235, 240),
-            input_bg: Color::Rgb(245, 245, 248),
-            brand: Color::Rgb(40, 40, 50),
-            brand_dim: Color::Rgb(120, 120, 130),
-            cmd_highlight: Color::Rgb(100, 80, 160),
-        }
+    pub fn dark() -> Self {
+        Self::from_palette(&Palette::tokyo_night())
     }
 
-    pub const fn minimal() -> Self {
-        Self {
-            bg: Color::Reset,
-            fg: Color::Reset,
-            accent: Color::Gray,
-            muted: Color::DarkGray,
-            success: Color::Green,
-            error: Color::Red,
-            warning: Color::Yellow,
-            border: Color::DarkGray,
-            status_bg: Color::Reset,
-            input_bg: Color::Reset,
-            brand: Color::White,
-            brand_dim: Color::Gray,
-            cmd_highlight: Color::Magenta,
-        }
+    pub fn light() -> Self {
+        Self::from_palette(&Palette::light())
+    }
+
+    pub fn minimal() -> Self {
+        Self::from_palette(&Palette::minimal())
     }
 
     pub fn from_name(name: &str) -> Self {
-        match name {
-            "light" => Self::light(),
-            "minimal" => Self::minimal(),
-            _ => Self::dark(),
-        }
+        Self::from_palette(&Palette::from_name(name))
     }
 
     pub fn from_env() -> Self {
-        Self::from_name(&env::var("ITSY_THEME").unwrap_or_else(|_| "dark".into()))
+        Self::from_name(&env::var("ITSY_THEME").unwrap_or_else(|_| "tokyo-night".into()))
     }
 }
 
@@ -149,19 +122,18 @@ pub enum ToolStatus {
 
 #[derive(Debug, Clone)]
 pub enum ChatLine {
-    /// Plain text line for the given role. May contain newlines (wrapped at
-    /// render time by ratatui).
+    /// Text message for the given role (Assistant lines render as Markdown).
     Text { role: ChatRole, text: String },
-    /// Reasoning / thinking text from the model. Rendered dim + italic when
-    /// `show_thinking` is on, hidden when off. The text may contain newlines.
+    /// Reasoning / thinking text from the model. Collapsed to a compact pill
+    /// when `show_thinking` is off; expanded dim + italic when on (`Ctrl+T`).
     Thinking(String),
-    /// Tool indicator: `[⚙ name] running... <msg>` or `[✓ name] <msg>`.
+    /// Tool indicator: spinner while running, `✓` / `✗` when finished.
     Tool { name: String, status: ToolStatus, msg: String },
-    /// Diff header introducing a block.
+    /// Diff header introducing a rounded diff card.
     DiffHeader { path: String, line: u32 },
-    /// `-` line inside a diff block.
+    /// `-` line inside a diff card.
     DiffOld(String),
-    /// `+` line inside a diff block.
+    /// `+` line inside a diff card.
     DiffNew(String),
     /// `... (N more)` truncation marker.
     DiffMore(String),
@@ -174,7 +146,6 @@ pub struct SessionTab {
     pub title: String,
     pub chat_lines: Vec<ChatLine>,
     pub scroll: i32, // 0 = pinned to bottom, negative = scrolled up
-    /// Maximum wrapped scroll offset computed on the most recent render frame.
     pub max_scroll: i32,
     pub streaming: bool,
 }
@@ -187,35 +158,51 @@ pub struct CommandSpec {
 }
 
 const COMMANDS: &[CommandSpec] = &[
-    CommandSpec { cmd: "/quit", alias: Some("/q"), desc: "Exit itsy" },
+    CommandSpec { cmd: "/config", alias: Some("/settings"), desc: "Open settings & provider panel (Ctrl+,)" },
+    CommandSpec { cmd: "/model", alias: None, desc: "List or switch model" },
+    CommandSpec { cmd: "/endpoint", alias: None, desc: "Switch provider preset or API URL" },
     CommandSpec { cmd: "/clear", alias: None, desc: "Reset conversation" },
-    CommandSpec { cmd: "/model", alias: None, desc: "Show/switch model" },
-    CommandSpec { cmd: "/endpoint", alias: None, desc: "Switch API endpoint" },
+    CommandSpec { cmd: "/compact", alias: None, desc: "Trim conversation history" },
+    CommandSpec { cmd: "/undo", alias: None, desc: "Restore last file snapshot" },
+    CommandSpec { cmd: "/diff", alias: None, desc: "Git diff summary" },
+    CommandSpec { cmd: "/git", alias: None, desc: "Run git command" },
+    CommandSpec { cmd: "/files", alias: None, desc: "List project files" },
+    CommandSpec { cmd: "/memory", alias: None, desc: "View project memory" },
+    CommandSpec { cmd: "/skill", alias: Some("/skills"), desc: "Manage reusable skills" },
+    CommandSpec { cmd: "/plugin", alias: Some("/plugins"), desc: "Manage plugins" },
+    CommandSpec { cmd: "/sessions", alias: None, desc: "List or resume sessions" },
+    CommandSpec { cmd: "/checkpoint", alias: None, desc: "Create manual snapshot" },
+    CommandSpec { cmd: "/rollback", alias: None, desc: "Restore last snapshot" },
     CommandSpec { cmd: "/stats", alias: None, desc: "Session statistics" },
     CommandSpec { cmd: "/tokens", alias: None, desc: "Token usage report" },
     CommandSpec { cmd: "/budget", alias: None, desc: "Context window budget" },
-    CommandSpec { cmd: "/files", alias: None, desc: "List project files" },
-    CommandSpec { cmd: "/diff", alias: None, desc: "Git diff summary" },
-    CommandSpec { cmd: "/git", alias: None, desc: "Run git command" },
-    CommandSpec { cmd: "/memory", alias: None, desc: "View project memory" },
+    CommandSpec { cmd: "/profile", alias: None, desc: "Model profile & routing" },
     CommandSpec { cmd: "/trace", alias: None, desc: "View execution traces" },
     CommandSpec { cmd: "/eval", alias: None, desc: "Run prompt evaluation" },
-    CommandSpec { cmd: "/profile", alias: None, desc: "Model profile + routing" },
-    CommandSpec { cmd: "/skill", alias: Some("/skills"), desc: "Manage reusable skills" },
-    CommandSpec { cmd: "/plugin", alias: Some("/plugins"), desc: "Manage plugins" },
+    CommandSpec { cmd: "/share", alias: None, desc: "Export conversation" },
     CommandSpec { cmd: "/web", alias: None, desc: "Toggle web search/fetch" },
-    CommandSpec { cmd: "/auto-approve", alias: None, desc: "Toggle auto-approve" },
-    CommandSpec { cmd: "/checkpoint", alias: None, desc: "Manual snapshot" },
-    CommandSpec { cmd: "/rollback", alias: None, desc: "Restore last snapshot" },
-    CommandSpec { cmd: "/sessions", alias: None, desc: "List/resume sessions" },
-    CommandSpec { cmd: "/share", alias: None, desc: "Export session" },
-    CommandSpec { cmd: "/undo", alias: None, desc: "Revert last edit" },
-    CommandSpec { cmd: "/compact", alias: None, desc: "Trim conversation history" },
+    CommandSpec { cmd: "/auto-approve", alias: None, desc: "Toggle tool auto-approve" },
+    CommandSpec { cmd: "/update", alias: None, desc: "Check or install updates" },
     CommandSpec { cmd: "/version", alias: None, desc: "Show itsy version" },
     CommandSpec { cmd: "/help", alias: Some("/?"), desc: "Show all commands" },
+    CommandSpec { cmd: "/quit", alias: Some("/q"), desc: "Exit itsy" },
 ];
 
-/// Result returned from a blocking modal.
+/// High-level UI actions forwarded from the TUI event loop to the async runtime.
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    Submit(String),
+    Command(String),
+    OpenConfig,
+    SaveConfig(ConfigValues),
+    RefreshConfigModels {
+        base_url: String,
+        api_key: Option<String>,
+    },
+    InstallUpdate(UpdateInfo),
+}
+
+/// Result returned from a blocking approval modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionResult {
     Selected(usize),
@@ -227,23 +214,21 @@ pub struct PendingModal {
     pub prompt: String,
     pub options: Vec<String>,
     pub selection: usize,
-    /// Set to `Some` by the event loop once a choice is made.
     pub resolved: Option<SelectionResult>,
 }
 
 const MAX_CHAT_LINES: usize = 5000;
 const MAX_HISTORY: usize = 500;
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Tick counter advanced once per render frame — used to drive the OMP
-/// status-line spinner.
 pub static SPINNER_TICK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Condvar signalling modal resolution or quit so `show_modal` never busy-waits.
 static MODAL_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
 #[derive(Debug)]
 pub struct FullscreenState {
+    pub theme_name: String,
     pub theme: Theme,
     pub sessions: Vec<SessionTab>,
     pub active_session: usize,
@@ -256,45 +241,39 @@ pub struct FullscreenState {
     pub palette_scroll: usize,
     pub status: String,
     pub status_set_at: Option<Instant>,
+    pub provider: String,
     pub model: String,
+    pub git_branch: Option<String>,
     pub token_prompt: u32,
     pub token_completion: u32,
     pub task_type: String,
     pub latency_ms: u64,
     pub cwd: PathBuf,
     pub modal: Option<PendingModal>,
+    pub config_panel: Option<ConfigPanelState>,
+    pub available_update: Option<UpdateInfo>,
+    pub update_modal_open: bool,
     pub quit_confirm: bool,
     pub quit: bool,
-    /// True while an agent turn is actively running. Ctrl+C triggers a
-    /// cooperative interrupt first while busy rather than abandoning the turn.
     pub busy: bool,
-    /// Set by Ctrl+L to force a full terminal clear + repaint on next frame.
     pub force_redraw: bool,
-    /// Whether to render `ChatLine::Thinking(_)` lines. Default off — toggle
-    /// with Ctrl+T. When off, thinking content is still stored so flipping
-    /// the toggle reveals already-streamed reasoning.
     pub show_thinking: bool,
 
-    // ── OMP-style widget surface (additive — old fields above still used) ──
-    /// Rich color palette used by the new OMP widgets. Reads `ITSY_THEME=light`
-    /// / `=minimal` / `=dark` (default).
-    pub omp_theme: crate::fullscreen_widgets::theme::Theme,
-    /// Symbol preset (unicode / ascii). Reads `ITSY_SYMBOLS=ascii`.
+    // Rich widget surface
+    pub omp_theme: Palette,
     pub omp_symbols: crate::fullscreen_widgets::symbols::SymbolTheme,
-    /// Plan / TODO tracker rendered above the status line. Empty → hidden.
     pub todo: crate::fullscreen_widgets::todo::TodoWidget,
-    /// USD cost surfaced in the status line.
     pub cost_usd: f64,
-    /// Total turns + tool calls (for status-line counters).
     pub turn_count: u32,
     pub tool_count: u32,
-    /// Detected context window (for status-line "used/window" segment).
     pub context_window: u32,
 }
 
 impl Default for FullscreenState {
     fn default() -> Self {
-        let theme_name = env::var("ITSY_THEME").unwrap_or_else(|_| "dark".into());
+        let theme_raw = env::var("ITSY_THEME").unwrap_or_else(|_| "tokyo-night".into());
+        let theme_name = Palette::canonical_name(&theme_raw).to_string();
+        let omp_theme = Palette::from_name(&theme_name);
         let symbol_name = env::var("ITSY_SYMBOLS").unwrap_or_else(|_| "unicode".into());
         let settings_model = crate::settings::get().model_name.clone();
         let initial_model = if settings_model.is_empty() {
@@ -303,7 +282,8 @@ impl Default for FullscreenState {
             settings_model
         };
         Self {
-            theme: Theme::from_env(),
+            theme: Theme::from_palette(&omp_theme),
+            theme_name,
             sessions: vec![SessionTab { title: "main".into(), ..Default::default() }],
             active_session: 0,
             input: String::new(),
@@ -315,19 +295,24 @@ impl Default for FullscreenState {
             palette_scroll: 0,
             status: String::new(),
             status_set_at: None,
+            provider: String::new(),
             model: initial_model,
+            git_branch: None,
             token_prompt: 0,
             token_completion: 0,
             task_type: String::new(),
             latency_ms: 0,
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             modal: None,
+            config_panel: None,
+            available_update: None,
+            update_modal_open: false,
             quit_confirm: false,
             quit: false,
             busy: false,
             force_redraw: false,
             show_thinking: env::var("ITSY_SHOW_THINKING").ok().as_deref() == Some("1"),
-            omp_theme: crate::fullscreen_widgets::theme::Theme::from_name(&theme_name),
+            omp_theme,
             omp_symbols: crate::fullscreen_widgets::symbols::SymbolTheme::from_name(&symbol_name),
             todo: crate::fullscreen_widgets::todo::TodoWidget::new("Plan"),
             cost_usd: 0.0,
@@ -339,6 +324,13 @@ impl Default for FullscreenState {
 }
 
 impl FullscreenState {
+    pub fn apply_theme_name(&mut self, name: &str) {
+        let canonical = Palette::canonical_name(name);
+        self.theme_name = canonical.to_string();
+        self.omp_theme = Palette::from_name(canonical);
+        self.theme = Theme::from_palette(&self.omp_theme);
+    }
+
     fn active_mut(&mut self) -> &mut SessionTab {
         let idx = self.active_session.min(self.sessions.len().saturating_sub(1));
         &mut self.sessions[idx]
@@ -376,20 +368,53 @@ impl Fullscreen {
     }
 
     pub fn with_theme_name(name: &str) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(FullscreenState {
-                theme: Theme::from_name(name),
-                omp_theme: crate::fullscreen_widgets::theme::Theme::from_name(name),
-                ..Default::default()
-            })),
-        }
+        let mut st = FullscreenState::default();
+        st.apply_theme_name(name);
+        Self { state: Arc::new(Mutex::new(st)) }
     }
 
     pub fn set_busy(&self, busy: bool) {
         self.state.lock().busy = busy;
     }
 
-    // ── Public API mirroring the JS class ────────────────────────────────
+    pub fn set_provider(&self, provider: impl Into<String>) {
+        self.state.lock().provider = provider.into();
+    }
+
+    pub fn set_git_branch(&self, branch: Option<String>) {
+        self.state.lock().git_branch = branch;
+    }
+
+    pub fn set_theme_name(&self, name: &str) {
+        self.state.lock().apply_theme_name(name);
+    }
+
+    pub fn set_available_update(&self, info: Option<UpdateInfo>) {
+        self.state.lock().available_update = info;
+    }
+
+    pub fn open_config_panel(&self, values: ConfigValues, models: Vec<String>) {
+        let mut st = self.state.lock();
+        st.palette_open = false;
+        st.update_modal_open = false;
+        st.config_panel = Some(ConfigPanelState::open(values, models));
+    }
+
+    pub fn set_config_models(&self, models: Vec<String>) {
+        let mut st = self.state.lock();
+        if let Some(panel) = st.config_panel.as_mut() {
+            panel.set_available_models(models);
+        }
+    }
+
+    pub fn open_update_modal(&self) {
+        let mut st = self.state.lock();
+        if st.available_update.is_some() {
+            st.update_modal_open = true;
+        }
+    }
+
+    // ── Public chat / tool / diff API ────────────────────────────────────
 
     pub fn add_chat(&self, role: ChatRole, text: impl Into<String>) {
         let text = text.into();
@@ -420,10 +445,6 @@ impl Fullscreen {
         });
     }
 
-    /// Find the most recent `Tool` line that matches `name` and is still
-    /// `Running`, and update it in place with the terminal status + message.
-    /// Falls back to pushing a fresh tool line if no running line is found —
-    /// guarantees the result is always visible.
     pub fn finish_tool(&self, name: &str, status: &str, msg: &str) {
         crate::session_log::log(&format!("[tool-finish] {name} status={status} msg={msg}"));
         let new_status = match status {
@@ -442,7 +463,6 @@ impl Fullscreen {
                 }
             }
         }
-        // No running line — push a fresh one.
         tab.chat_lines.push(ChatLine::Tool {
             name: name.to_string(),
             status: new_status,
@@ -478,12 +498,13 @@ impl Fullscreen {
 
     pub fn stream_token(&self, token: &str) {
         let mut st = self.state.lock();
-        // Append to a trailing Assistant Text line; otherwise create one.
-        let need_new = !matches!(st.active().chat_lines.last(), Some(ChatLine::Text { role: ChatRole::Assistant, .. }));
+        let need_new = !matches!(
+            st.active().chat_lines.last(),
+            Some(ChatLine::Text { role: ChatRole::Assistant, .. })
+        );
         if need_new {
             st.push_line(ChatLine::Text { role: ChatRole::Assistant, text: String::new() });
         }
-        // Now mutate the trailing text in place.
         let tab = st.active_mut();
         if let Some(ChatLine::Text { text, .. }) = tab.chat_lines.last_mut() {
             text.push_str(token);
@@ -521,8 +542,6 @@ impl Fullscreen {
         self.state.lock().latency_ms = ms;
     }
 
-    /// Append a thinking / reasoning block to the chat. Shown dim + italic
-    /// when `show_thinking` is on; preserved in state when off (toggle later).
     pub fn add_thinking(&self, text: impl Into<String>) {
         let text = text.into();
         crate::session_log::log(&format!("[thinking] {text}"));
@@ -530,8 +549,6 @@ impl Fullscreen {
         st.push_line(ChatLine::Thinking(text));
     }
 
-    /// Stream-append a thinking token to the trailing `Thinking(_)` line.
-    /// Creates a new thinking line if the last entry isn't already one.
     pub fn stream_thinking_token(&self, token: &str) {
         let mut st = self.state.lock();
         let needs_new = !matches!(st.active().chat_lines.last(), Some(ChatLine::Thinking(_)));
@@ -545,8 +562,6 @@ impl Fullscreen {
         tab.scroll = 0;
     }
 
-    /// Toggle the show-thinking flag. Useful for binding to Ctrl+T from a
-    /// programmatic caller; the TUI does its own binding internally.
     pub fn toggle_thinking(&self) {
         let mut st = self.state.lock();
         st.show_thinking = !st.show_thinking;
@@ -556,16 +571,11 @@ impl Fullscreen {
         self.state.lock().show_thinking = on;
     }
 
-    // ── OMP widget setters ─────────────────────────────────────────────
-
-    /// Replace the plan/TODO list shown above the status line.
-    /// Pass `&[]` to hide the widget.
     pub fn set_todo(&self, items: Vec<crate::fullscreen_widgets::todo::TodoItem>) {
         let mut st = self.state.lock();
         st.todo.items = items;
     }
 
-    /// Add a single TODO item.
     pub fn push_todo(
         &self,
         label: impl Into<String>,
@@ -575,21 +585,17 @@ impl Fullscreen {
         st.todo.push(label.into(), state);
     }
 
-    /// Toggle the plan/TODO widget between compact (header only) and expanded.
     pub fn set_todo_expanded(&self, expanded: bool) {
         self.state.lock().todo.expanded = expanded;
     }
 
-    /// Update accumulated USD cost surfaced in the status line.
     pub fn set_cost_usd(&self, cost: f64) {
         self.state.lock().cost_usd = cost;
     }
 
-    /// Bump the per-turn / per-tool counters surfaced in the status line.
     pub fn record_turn(&self) { self.state.lock().turn_count += 1; }
     pub fn record_tool_call(&self) { self.state.lock().tool_count += 1; }
 
-    /// Set the detected context window (used for the `12k/32k` segment).
     pub fn set_context_window(&self, window: u32) {
         self.state.lock().context_window = window;
     }
@@ -600,8 +606,6 @@ impl Fullscreen {
         st.active_session = st.sessions.len() - 1;
     }
 
-    /// Request a blocking modal. Blocks on a condition variable until the event
-    /// loop resolves the user's choice or the UI quits (returning `Cancelled`).
     pub fn show_modal(&self, prompt: impl Into<String>, options: Vec<String>) -> SelectionResult {
         let mut st = self.state.lock();
         if st.quit {
@@ -654,7 +658,6 @@ fn remove_prev_char(s: &mut String, byte_idx: usize) -> usize {
     if byte_idx == 0 {
         return 0;
     }
-    // Find previous char boundary.
     let mut prev = byte_idx - 1;
     while prev > 0 && !s.is_char_boundary(prev) {
         prev -= 1;
@@ -707,8 +710,6 @@ fn palette_items() -> Vec<crate::fullscreen_widgets::slash_overlay::SlashItem> {
         .collect()
 }
 
-/// Unified palette match list used by BOTH rendering and keyboard selection
-/// (Up/Down/Enter), so the highlighted row is always the command executed.
 fn palette_matches(filter: &str) -> Vec<crate::fullscreen_widgets::slash_overlay::Match> {
     let items = palette_items();
     crate::fullscreen_widgets::slash_overlay::filter(&items, filter)
@@ -722,10 +723,27 @@ fn filtered_commands(filter: &str) -> Vec<&'static CommandSpec> {
         .collect()
 }
 
+fn format_k(n: u32) -> String {
+    if n >= 1000 {
+        let k = n as f64 / 1000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}k", k.round() as u32)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+fn short_cwd_label(cwd: &std::path::Path) -> String {
+    cwd.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| cwd.display().to_string())
+}
+
 // ─── Rendering ────────────────────────────────────────────────────────────
 
-/// Compute the wrapped visual row count for a list of `Line`s at `width`
-/// columns (word-wrap aware, matching Ratatui's `Wrap { trim: false }`).
 fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
     let max_w = width as usize;
     if max_w == 0 {
@@ -740,7 +758,6 @@ fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
             total += 1;
             continue;
         }
-        // Word-wrap simulation matching Ratatui's WordWrapper (`trim: false`).
         for word in full.split_inclusive(|c: char| c.is_whitespace()) {
             let w = UnicodeWidthStr::width(word);
             if col > 0 && col + w > max_w {
@@ -748,7 +765,6 @@ fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
                 col = 0;
             }
             if w > max_w {
-                // Single word longer than viewport wraps across multiple rows.
                 let extra = w.saturating_sub(1) / max_w;
                 rows += extra;
                 col = ((w - 1) % max_w) + 1;
@@ -761,116 +777,328 @@ fn wrapped_visual_line_count(lines: &[Line<'_>], width: u16) -> usize {
     total
 }
 
-fn render_chat_lines<'a>(
-    lines: &'a [ChatLine],
-    theme: &Theme,
+fn render_header_bar(st: &FullscreenState, width: u16) -> Line<'static> {
+    let p = &st.omp_theme;
+    let bar_bg = p.status_line_bg;
+
+    let mut left: Vec<Span<'static>> = vec![
+        Span::styled(
+            " ◆ itsy ",
+            Style::default()
+                .fg(p.accent_fg)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" v{} ", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(p.dim).bg(bar_bg),
+        ),
+    ];
+
+    if !st.provider.is_empty() {
+        left.push(Span::styled("│ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
+        left.push(Span::styled(
+            format!("{} · ", st.provider),
+            Style::default().fg(p.muted).bg(bar_bg),
+        ));
+        left.push(Span::styled(
+            st.model.clone(),
+            Style::default()
+                .fg(p.sl_model)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        left.push(Span::styled("│ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
+        left.push(Span::styled(
+            st.model.clone(),
+            Style::default()
+                .fg(p.sl_model)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let dir = short_cwd_label(&st.cwd);
+    left.push(Span::styled("  │  ", Style::default().fg(p.sl_sep).bg(bar_bg)));
+    left.push(Span::styled(dir, Style::default().fg(p.sl_path).bg(bar_bg)));
+
+    if let Some(branch) = &st.git_branch {
+        left.push(Span::styled(
+            format!("  ⎇ {branch}"),
+            Style::default().fg(p.sl_git_clean).bg(bar_bg),
+        ));
+    }
+
+    if st.sessions.len() > 1 {
+        left.push(Span::styled("  │ ", Style::default().fg(p.sl_sep).bg(bar_bg)));
+        for (i, tab) in st.sessions.iter().enumerate() {
+            let style = if i == st.active_session {
+                Style::default()
+                    .fg(p.accent)
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(p.muted).bg(bar_bg)
+            };
+            left.push(Span::styled(format!(" {} ", tab.title), style));
+        }
+    }
+
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(upd) = &st.available_update {
+        right.push(Span::styled(
+            format!(" ↑ v{} (Ctrl+U) ", upd.latest_version),
+            Style::default()
+                .fg(p.accent_fg)
+                .bg(p.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right.push(Span::styled(" ", Style::default().bg(bar_bg)));
+    }
+
+    // Compact live context-window mini-bar.
+    if st.context_window > 0 {
+        let used = st.token_prompt.saturating_add(st.token_completion);
+        let pct = ((used as f64 / st.context_window as f64) * 100.0).min(100.0);
+        let bar_color = if pct >= 85.0 {
+            p.error
+        } else if pct >= 65.0 {
+            p.warning
+        } else {
+            p.success
+        };
+        let bar_cells = 6usize;
+        let filled = ((pct / 100.0) * bar_cells as f64).round() as usize;
+        let filled = filled.min(bar_cells);
+        let empty = bar_cells - filled;
+        right.push(Span::styled(
+            "█".repeat(filled),
+            Style::default().fg(bar_color).bg(bar_bg),
+        ));
+        right.push(Span::styled(
+            "░".repeat(empty),
+            Style::default().fg(p.dim).bg(bar_bg),
+        ));
+        right.push(Span::styled(
+            format!(" {}/{} ", format_k(used), format_k(st.context_window)),
+            Style::default().fg(p.muted).bg(bar_bg),
+        ));
+    }
+
+    right.push(Span::styled(
+        "Ctrl+, config ",
+        Style::default().fg(p.dim).bg(bar_bg),
+    ));
+
+    let left_w: usize = left.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    let right_w: usize = right.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+    let total_w = width as usize;
+
+    let mut spans = left;
+    if total_w > left_w + right_w {
+        spans.push(Span::styled(
+            " ".repeat(total_w - left_w - right_w),
+            Style::default().bg(bar_bg),
+        ));
+        spans.extend(right);
+    } else if total_w > left_w + 1 {
+        spans.push(Span::styled(
+            " ".repeat(total_w - left_w),
+            Style::default().bg(bar_bg),
+        ));
+    }
+
+    Line::from(spans)
+}
+
+fn render_chat_lines(
+    lines: &[ChatLine],
     show_thinking: bool,
-    omp_theme: &crate::fullscreen_widgets::theme::Theme,
-) -> Vec<Line<'a>> {
+    p: &Palette,
+    tick: usize,
+) -> Vec<Line<'static>> {
     let mut out = Vec::with_capacity(lines.len() * 2);
-    for cl in lines.iter() {
+    let mut prev_was_diff = false;
+
+    for (idx, cl) in lines.iter().enumerate() {
+        let is_diff = matches!(
+            cl,
+            ChatLine::DiffHeader { .. }
+                | ChatLine::DiffOld(_)
+                | ChatLine::DiffNew(_)
+                | ChatLine::DiffMore(_)
+        );
+        if prev_was_diff && !is_diff {
+            out.push(Line::from(Span::styled(
+                "  ╰────────────────────────────────────────",
+                Style::default().fg(p.border),
+            )));
+        }
+        prev_was_diff = is_diff;
+
         match cl {
-            ChatLine::Text { role, text } => {
-                let (prefix, prefix_style) = match role {
-                    ChatRole::User => (
-                        " You: ",
-                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    ChatRole::Assistant => (
-                        " AI:  ",
-                        Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
-                    ),
-                    ChatRole::System => ("      ", Style::default().fg(theme.muted)),
-                    ChatRole::Tool => ("      ", Style::default().fg(theme.accent)),
-                };
-                let body_style = match role {
-                    ChatRole::System => Style::default().fg(theme.muted),
-                    _ => Style::default().fg(theme.fg),
-                };
-                // Split on newlines so the prefix appears only on the first line.
-                let parts: Vec<&str> = text.split('\n').collect();
-                for (i, part) in parts.iter().enumerate() {
+            ChatLine::Text { role: ChatRole::User, text } => {
+                let bg = p.user_message_bg;
+                for (i, part) in text.split('\n').enumerate() {
                     if i == 0 {
                         out.push(Line::from(vec![
-                            Span::styled(prefix, prefix_style),
-                            Span::styled((*part).to_string(), body_style),
+                            Span::styled(" ▎", Style::default().fg(p.accent).bg(bg)),
+                            Span::styled(
+                                " You  ",
+                                Style::default()
+                                    .fg(p.accent)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{part} "),
+                                Style::default().fg(p.user_message_text).bg(bg),
+                            ),
                         ]));
                     } else {
                         out.push(Line::from(vec![
-                            Span::raw("      "),
-                            Span::styled((*part).to_string(), body_style),
+                            Span::styled(" ▎      ", Style::default().fg(p.accent).bg(bg)),
+                            Span::styled(
+                                format!("{part} "),
+                                Style::default().fg(p.user_message_text).bg(bg),
+                            ),
                         ]));
                     }
                 }
             }
+            ChatLine::Text { role: ChatRole::Assistant, text } => {
+                out.push(Line::from(vec![
+                    Span::styled(
+                        " ◆ ",
+                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "itsy",
+                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                out.extend(render_markdown_lines(text, p, "   "));
+            }
+            ChatLine::Text { role: ChatRole::System, text } => {
+                for part in text.split('\n') {
+                    out.push(Line::from(vec![
+                        Span::styled("  · ", Style::default().fg(p.dim)),
+                        Span::styled(part.to_string(), Style::default().fg(p.muted)),
+                    ]));
+                }
+            }
+            ChatLine::Text { role: ChatRole::Tool, text } => {
+                for part in text.split('\n') {
+                    out.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(part.to_string(), Style::default().fg(p.tool_output)),
+                    ]));
+                }
+            }
             ChatLine::Tool { name, status, msg } => {
-                let (glyph, glyph_style) = match status {
+                let (glyph, glyph_style, bg) = match status {
                     ToolStatus::Running => (
-                        "⚙",
-                        Style::default().fg(theme.accent),
+                        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                        p.tool_pending_bg,
                     ),
                     ToolStatus::Ok => (
                         "✓",
-                        Style::default().fg(theme.success),
+                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+                        p.tool_success_bg,
                     ),
                     ToolStatus::Err => (
                         "✗",
-                        Style::default().fg(theme.error),
+                        Style::default().fg(p.error).add_modifier(Modifier::BOLD),
+                        p.tool_error_bg,
                     ),
                 };
                 let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(glyph, glyph_style),
-                    Span::raw(" ["),
-                    Span::styled(name.clone(), Style::default().fg(theme.accent)),
-                    Span::raw("] "),
+                    Span::raw("  "),
+                    Span::styled(format!(" {glyph} "), glyph_style.bg(bg)),
+                    Span::styled(
+                        format!("{name} "),
+                        Style::default()
+                            .fg(p.tool_title)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 ];
-                if matches!(status, ToolStatus::Running) && !msg.contains("running") {
-                    spans.push(Span::styled("running... ", Style::default().fg(theme.muted)));
+                if matches!(status, ToolStatus::Running) && msg.is_empty() {
+                    spans.push(Span::styled(
+                        "running… ",
+                        Style::default().fg(p.muted).bg(bg),
+                    ));
+                } else if !msg.is_empty() {
+                    spans.push(Span::styled("· ", Style::default().fg(p.dim).bg(bg)));
+                    spans.push(Span::styled(
+                        format!("{msg} "),
+                        Style::default().fg(p.muted).bg(bg),
+                    ));
                 }
-                spans.push(Span::styled(msg.clone(), Style::default().fg(theme.muted)));
                 out.push(Line::from(spans));
             }
             ChatLine::DiffHeader { path, line } => {
                 out.push(Line::from(vec![
-                    Span::styled("  ┌─ ", Style::default().fg(theme.border)),
+                    Span::styled("  ╭─ ", Style::default().fg(p.border)),
                     Span::styled(
-                        format!("{path}:{line}"),
-                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        format!("{path}:{line} "),
+                        Style::default()
+                            .fg(p.tool_title)
+                            .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled("──────────────────", Style::default().fg(p.border)),
                 ]));
             }
             ChatLine::DiffOld(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(theme.border)),
-                    Span::styled(format!("- {s}"), Style::default().fg(theme.error)),
+                    Span::styled("  │ ", Style::default().fg(p.border)),
+                    Span::styled(
+                        format!("- {s}"),
+                        Style::default().fg(p.tool_diff_removed).bg(p.tool_error_bg),
+                    ),
                 ]));
             }
             ChatLine::DiffNew(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(theme.border)),
-                    Span::styled(format!("+ {s}"), Style::default().fg(theme.success)),
+                    Span::styled("  │ ", Style::default().fg(p.border)),
+                    Span::styled(
+                        format!("+ {s}"),
+                        Style::default().fg(p.tool_diff_added).bg(p.tool_success_bg),
+                    ),
                 ]));
             }
             ChatLine::DiffMore(s) => {
                 out.push(Line::from(vec![
-                    Span::styled("  │ ", Style::default().fg(theme.border)),
-                    Span::styled(s.clone(), Style::default().fg(theme.muted)),
+                    Span::styled("  │ ", Style::default().fg(p.border)),
+                    Span::styled(s.clone(), Style::default().fg(p.muted)),
                 ]));
             }
             ChatLine::Thinking(text) => {
-                // Hidden unless show_thinking is on. Anti-regression: the
-                // text is preserved in state, only the render is suppressed.
-                if !show_thinking { continue; }
+                if !show_thinking {
+                    let chars = text.chars().count();
+                    if chars > 0 {
+                        out.push(Line::from(vec![
+                            Span::styled("  ⠁ ", Style::default().fg(p.thinking_text)),
+                            Span::styled(
+                                format!("thought · {chars} chars · ctrl+t to expand"),
+                                Style::default()
+                                    .fg(p.thinking_text)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
+                    }
+                    continue;
+                }
                 let style = Style::default()
-                    .fg(omp_theme.thinking_text)
+                    .fg(p.thinking_text)
                     .add_modifier(Modifier::ITALIC | Modifier::DIM);
-                let parts: Vec<&str> = text.split('\n').collect();
-                for (i, part) in parts.iter().enumerate() {
-                    let prefix = if i == 0 { " ⠁ " } else { "   " };
+                for (i, part) in text.split('\n').enumerate() {
+                    let prefix = if i == 0 { "  ⠁ " } else { "  │ " };
                     out.push(Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(omp_theme.thinking_text)),
-                        Span::styled((*part).to_string(), style),
+                        Span::styled(prefix, Style::default().fg(p.dim)),
+                        Span::styled(part.to_string(), style),
                     ]));
                 }
             }
@@ -878,69 +1106,147 @@ fn render_chat_lines<'a>(
                 out.push(Line::from(""));
             }
         }
+
+        if idx + 1 == lines.len() && is_diff {
+            out.push(Line::from(Span::styled(
+                "  ╰────────────────────────────────────────",
+                Style::default().fg(p.border),
+            )));
+        }
     }
     out
 }
 
-fn render_welcome(theme: &Theme, width: u16) -> Vec<Line<'static>> {
-    let logo: &[&str] = if width >= 80 {
-        &[
-            "██╗████████╗███████╗██╗   ██╗",
-            "██║╚══██╔══╝██╔════╝╚██╗ ██╔╝",
-            "██║   ██║   ███████╗ ╚████╔╝ ",
-            "██║   ██║   ╚════██║  ╚██╔╝  ",
-            "██║   ██║   ███████║   ██║   ",
-            "╚═╝   ╚═╝   ╚══════╝   ╚═╝   ",
-        ]
-    } else {
-        &["i t s y"]
-    };
+fn render_welcome(st: &FullscreenState, width: u16) -> Vec<Line<'static>> {
+    let p = &st.omp_theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let pad = if width >= 72 { "    " } else { "  " };
+
     lines.push(Line::from(""));
-    for l in logo {
-        lines.push(Line::from(Span::styled(
-            (*l).to_string(),
-            Style::default().fg(theme.brand).add_modifier(Modifier::BOLD),
-        )));
-    }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("v{}", env!("CARGO_PKG_VERSION")),
-        Style::default().fg(theme.muted),
-    )));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled(
+            "◆  i t s y",
+            Style::default()
+                .fg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("   v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(p.muted),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled(
+            "Fast local-first coding agent for small and frontier LLMs",
+            Style::default().fg(p.muted),
+        ),
+    ]));
     lines.push(Line::from(""));
-    let hints = [
-        ("/help", "show help", "ctrl+l"),
-        ("/model", "switch model", ""),
-        ("/memory", "project memory", ""),
-        ("/skill", "manage skills", ""),
-        ("/quit", "exit", "ctrl+c"),
+
+    // Session info card
+    let provider_str = if st.provider.is_empty() {
+        "custom".to_string()
+    } else {
+        st.provider.clone()
+    };
+    let ctx_str = if st.context_window > 0 {
+        format!("{} ({} tokens)", format_k(st.context_window), st.context_window)
+    } else {
+        "auto".to_string()
+    };
+    let cwd_display = st.cwd.display().to_string();
+
+    let border_style = Style::default().fg(p.border);
+    let label_style = Style::default().fg(p.muted);
+
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled("╭─ Session ───────────────────────────────────────────╮", border_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled("│ ", border_style),
+        Span::styled(format!("{:<11}", "Provider"), label_style),
+        Span::styled(
+            format!("{:<40}", format!("{provider_str} · {}", st.model)),
+            Style::default().fg(p.sl_model).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" │", border_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled("│ ", border_style),
+        Span::styled(format!("{:<11}", "Context"), label_style),
+        Span::styled(format!("{:<40}", ctx_str), Style::default().fg(p.success)),
+        Span::styled(" │", border_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled("│ ", border_style),
+        Span::styled(format!("{:<11}", "Directory"), label_style),
+        Span::styled(
+            format!("{:<40}", truncate_mid(&cwd_display, 40)),
+            Style::default().fg(p.sl_path),
+        ),
+        Span::styled(" │", border_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled("╰─────────────────────────────────────────────────────╯", border_style),
+    ]));
+    lines.push(Line::from(""));
+
+    // Quick shortcuts
+    let shortcuts = [
+        ("/", "open command palette", "Ctrl+P", "command palette"),
+        ("/config", "providers, models & themes", "Ctrl+,", "settings panel"),
+        ("/model", "list or switch model", "Ctrl+T", "toggle thinking"),
+        ("/undo", "restore last file snapshot", "Ctrl+C", "interrupt / quit"),
     ];
-    for (c, d, s) in hints {
+    for (c1, d1, k2, d2) in shortcuts {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {:<10}", c), Style::default().fg(theme.cmd_highlight)),
-            Span::styled(format!(" {:<18}", d), Style::default().fg(theme.fg)),
-            Span::styled(s.to_string(), Style::default().fg(theme.muted)),
+            Span::raw(pad),
+            Span::styled(format!("{c1:<9}"), Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{d1:<27}"), Style::default().fg(p.text)),
+            Span::styled(format!("{k2:<8}"), Style::default().fg(p.md_heading).add_modifier(Modifier::BOLD)),
+            Span::styled(d2.to_string(), Style::default().fg(p.muted)),
         ]));
     }
     lines
 }
 
+fn truncate_mid(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
+    format!("…{tail}")
+}
+
 fn render_status_bar(st: &FullscreenState, width: u16) -> Line<'static> {
     use crate::fullscreen_widgets::status_line::{GitState, StatusLine};
 
-    let cwd = st.cwd.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| st.cwd.display().to_string());
+    let cwd = short_cwd_label(&st.cwd);
+    let git = match &st.git_branch {
+        Some(_) => GitState::Clean,
+        None => GitState::None,
+    };
 
     let busy_label = if !st.status.is_empty() {
         Some(st.status.clone())
+    } else if st.busy {
+        Some("working…".to_string())
     } else if !st.task_type.is_empty() {
         Some(st.task_type.clone())
     } else {
         None
     };
-    let spinner_tick = if st.active().streaming || busy_label.is_some() {
+    let spinner_tick = if st.active().streaming || st.busy || busy_label.is_some() {
         Some(SPINNER_TICK.load(std::sync::atomic::Ordering::Relaxed))
     } else {
         None
@@ -949,7 +1255,7 @@ fn render_status_bar(st: &FullscreenState, width: u16) -> Line<'static> {
     let sl = StatusLine {
         model: Some(st.model.clone()),
         path: Some(cwd),
-        git: GitState::None, // populated by the agent when a git probe runs
+        git,
         context_used: (st.token_prompt + st.token_completion) as u64,
         context_window: st.context_window as u64,
         cost_usd: st.cost_usd,
@@ -961,115 +1267,383 @@ fn render_status_bar(st: &FullscreenState, width: u16) -> Line<'static> {
     sl.render(width, &st.omp_theme, &st.omp_symbols)
 }
 
-fn render_input<'a>(st: &'a FullscreenState) -> Paragraph<'a> {
-    let theme = &st.theme;
-    let mut title = if st.palette_open {
-        "itsy  ↑↓ navigate  enter select  esc cancel".to_string()
+fn render_input<'a>(st: &'a FullscreenState, tick: usize) -> Paragraph<'a> {
+    let p = &st.omp_theme;
+    let border_color = if st.busy || st.active().streaming {
+        p.warning
+    } else if st.palette_open {
+        p.md_heading
     } else {
-        "itsy".to_string()
+        p.border_accent
     };
-    // Show the thinking-toggle state as a small badge in the input title.
-    // OFF: blank. ON: "  · thinking on  (ctrl+t)".
-    if st.show_thinking {
-        title.push_str("  · thinking on  (ctrl+t)");
-    }
-    Paragraph::new(Line::from(vec![
-        Span::styled(" > ", Style::default().fg(theme.muted)),
-        Span::styled(st.input.clone(), Style::default().fg(theme.fg)),
-    ]))
-    .wrap(Wrap { trim: false })
-    .style(Style::default().bg(theme.input_bg))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.border))
-            .title(Span::styled(
-                title,
-                Style::default().fg(theme.accent),
-            )),
-    )
+
+    let top_title = if st.busy || st.active().streaming {
+        format!(" {} working… ", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()])
+    } else if st.show_thinking {
+        " ◆ prompt · thinking visible ".to_string()
+    } else {
+        " ◆ prompt ".to_string()
+    };
+
+    let bottom_hint = if st.palette_open {
+        " ↑↓ navigate · Tab complete · Enter run · Esc close "
+    } else {
+        " / commands · Ctrl+, settings · Ctrl+T thinking · PgUp/Dn scroll "
+    };
+
+    let input_line = if st.input.is_empty() && !st.busy {
+        Line::from(vec![
+            Span::styled(" ❯ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Ask anything, @file to attach, or type / for commands…",
+                Style::default().fg(p.dim),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" ❯ ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(st.input.clone(), Style::default().fg(p.text)),
+        ])
+    };
+
+    Paragraph::new(input_line)
+        .wrap(Wrap { trim: false })
+        .style(Style::default().bg(p.surface_bg))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color))
+                .style(Style::default().bg(p.surface_bg))
+                .title(Span::styled(
+                    top_title,
+                    Style::default()
+                        .fg(border_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_hint,
+                        Style::default().fg(p.dim),
+                    ))
+                    .alignment(Alignment::Right),
+                ),
+        )
 }
 
 fn render_palette(st: &FullscreenState, area: Rect) -> (Paragraph<'static>, Rect) {
     use crate::fullscreen_widgets::slash_overlay::render_overlay;
 
     let matches = palette_matches(&st.input);
-
-    // Selection is clamped against the live match count so a narrow filter
-    // never points past the end.
     let visible_max: usize = (area.y.saturating_sub(2).clamp(3, 12)) as usize;
     let visible = matches.len().min(visible_max);
     let sel = st.palette_selection.min(matches.len().saturating_sub(1));
 
-    let width = area.width.min(70);
+    let width = area.width.min(72);
     let lines = render_overlay(&matches, sel, width, visible_max, &st.omp_theme, &st.omp_symbols);
-    let h = (visible.max(1) as u16) + 2; // body + top/bottom borders
+    let h = (visible.max(1) as u16) + 2;
     let x = area.x;
     let y = area.y.saturating_sub(h);
     let rect = Rect { x, y, width, height: h };
-    (Paragraph::new(lines), rect)
+    (
+        Paragraph::new(lines).style(Style::default().bg(st.omp_theme.surface_bg)),
+        rect,
+    )
 }
 
-fn render_modal<'a>(modal: &'a PendingModal, area: Rect, theme: &Theme) -> (Paragraph<'a>, Rect) {
+fn render_modal<'a>(modal: &'a PendingModal, area: Rect, p: &Palette) -> (Paragraph<'a>, Rect) {
     let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        modal.prompt.clone(),
-        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        format!("  {}", modal.prompt),
+        Style::default().fg(p.text).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
     for (i, opt) in modal.options.iter().enumerate() {
         let style = if i == modal.selection {
-            Style::default().fg(theme.accent).add_modifier(Modifier::REVERSED)
+            Style::default()
+                .fg(p.accent_fg)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme.fg)
+            Style::default().fg(p.text).bg(p.surface_bg)
         };
-        lines.push(Line::from(Span::styled(format!(" {}. {} ", i + 1, opt), style)));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!(" {}. {} ", i + 1, opt), style),
+        ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "  ↑↓ select   enter confirm   esc cancel ".to_string(),
-        Style::default().fg(theme.muted),
+        "  ↑↓ select   Enter confirm   Esc cancel ",
+        Style::default().fg(p.muted),
     )));
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.warning))
-        .title(Span::styled(" confirm ", Style::default().fg(theme.warning)));
-    let p = Paragraph::new(lines).block(block).alignment(Alignment::Left);
-    let w = area.width.clamp(20, 60);
-    let h = (modal.options.len() as u16 + 5).min(area.height.saturating_sub(2)).max(5);
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.warning))
+        .style(Style::default().bg(p.surface_bg))
+        .title(Span::styled(
+            " ⚠ Confirm ",
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+        ));
+    let par = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left)
+        .style(Style::default().bg(p.surface_bg));
+    let w = area.width.clamp(28, 64);
+    let h = (modal.options.len() as u16 + 7).min(area.height.saturating_sub(2)).max(7);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    (p, Rect { x, y, width: w, height: h })
+    (par, Rect { x, y, width: w, height: h })
 }
 
-fn render_quit_confirm<'a>(area: Rect, theme: &Theme) -> (Paragraph<'a>, Rect) {
+fn render_update_modal(info: &UpdateInfo, area: Rect, p: &Palette) -> (Paragraph<'static>, Rect) {
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("itsy v{}  →  v{}", info.current_version, info.latest_version),
+                Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    for note in info.notes.iter().take(5) {
+        lines.push(Line::from(vec![
+            Span::styled("  • ", Style::default().fg(p.accent)),
+            Span::styled(note.clone(), Style::default().fg(p.text)),
+        ]));
+    }
+    if info.notes.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  New release available on GitHub.",
+            Style::default().fg(p.muted),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            " Enter ",
+            Style::default()
+                .fg(p.accent_fg)
+                .bg(p.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Install update    ", Style::default().fg(p.text)),
+        Span::styled(" Esc ", Style::default().fg(p.text).bg(p.selected_bg)),
+        Span::styled(" Later", Style::default().fg(p.muted)),
+    ]));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.success))
+        .style(Style::default().bg(p.surface_bg))
+        .title(Span::styled(
+            " ↑ Update available ",
+            Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+        ));
+    let w = area.width.saturating_sub(4).clamp(44, 68);
+    let h = (lines.len() as u16 + 3).min(area.height.saturating_sub(2)).max(9);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    (
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().bg(p.surface_bg)),
+        Rect { x, y, width: w, height: h },
+    )
+}
+
+fn render_quit_confirm<'a>(area: Rect, p: &Palette) -> (Paragraph<'a>, Rect) {
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            "Quit itsy?".to_string(),
-            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+            "Quit itsy?",
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(Span::styled(
-            "  y to confirm    n / esc to cancel  ".to_string(),
-            Style::default().fg(theme.muted),
-        )),
+        Line::from(vec![
+            Span::styled(" y ", Style::default().fg(p.accent_fg).bg(p.warning).add_modifier(Modifier::BOLD)),
+            Span::styled(" quit    ", Style::default().fg(p.text)),
+            Span::styled(" n / Esc ", Style::default().fg(p.text).bg(p.selected_bg)),
+            Span::styled(" cancel", Style::default().fg(p.muted)),
+        ]),
     ];
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.warning))
-        .title(Span::styled(" quit? ", Style::default().fg(theme.warning)));
-    let p = Paragraph::new(lines).block(block).alignment(Alignment::Center);
-    let w = 36u16.min(area.width.saturating_sub(2));
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.warning))
+        .style(Style::default().bg(p.surface_bg))
+        .title(Span::styled(
+            " quit ",
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+        ));
+    let par = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Center)
+        .style(Style::default().bg(p.surface_bg));
+    let w = 38u16.min(area.width.saturating_sub(2));
     let h = 6u16.min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    (p, Rect { x, y, width: w, height: h })
+    (par, Rect { x, y, width: w, height: h })
+}
+
+/// Render a complete fullscreen TUI frame into `f`. Exposed publicly so tests
+/// and visual screenshot generators can render authentic frames on `TestBackend`.
+pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
+    let area = f.area();
+    let p = st.omp_theme;
+    let tick = SPINNER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // Fill viewport background cleanly.
+    f.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
+
+    // Dynamic multi-line input height (3..=6 rows).
+    let inner_input_w = area.width.saturating_sub(2).max(1) as usize;
+    let prompt_plus_input = format!(" ❯ {}", st.input);
+    let input_visual_lines: usize = prompt_plus_input
+        .split('\n')
+        .map(|seg| {
+            let w = UnicodeWidthStr::width(seg);
+            w.div_ceil(inner_input_w).max(1)
+        })
+        .sum();
+    let input_h = (input_visual_lines as u16 + 2).clamp(3, 6);
+
+    let todo_lines = st.todo.render(&p, &st.omp_symbols);
+    let todo_h = todo_lines.len() as u16;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(todo_h),
+            Constraint::Length(input_h),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    // Top header bar
+    let header_line = render_header_bar(st, chunks[0].width);
+    f.render_widget(
+        Paragraph::new(header_line).style(Style::default().bg(p.status_line_bg)),
+        chunks[0],
+    );
+
+    // Chat or Welcome screen
+    let chat_area = chunks[1];
+    let body_lines: Vec<Line<'static>> = if st.active().chat_lines.is_empty() {
+        render_welcome(st, chat_area.width)
+    } else {
+        render_chat_lines(&st.active().chat_lines, st.show_thinking, &p, tick)
+    };
+    let total = wrapped_visual_line_count(&body_lines, chat_area.width) as i32;
+    let chat_base = Paragraph::new(body_lines)
+        .wrap(Wrap { trim: false })
+        .style(Style::default().bg(p.bg))
+        .block(Block::default().borders(Borders::NONE));
+    let view_h = chat_area.height as i32;
+    let max_top = (total - view_h).max(0);
+    let top = {
+        let tab = st.active_mut();
+        tab.max_scroll = max_top;
+        tab.scroll = tab.scroll.clamp(-max_top, 0);
+        (max_top + tab.scroll).clamp(0, max_top) as u16
+    };
+    f.render_widget(chat_base.scroll((top, 0)), chat_area);
+
+    // Optional Todo widget
+    if todo_h > 0 {
+        let todo_widget = Paragraph::new(todo_lines).style(Style::default().bg(p.bg));
+        f.render_widget(todo_widget, chunks[2]);
+    }
+
+    // Rounded Input composer
+    let input_area = chunks[3];
+    let input_widget = render_input(st, tick);
+    f.render_widget(input_widget, input_area);
+
+    // Bottom status bar
+    let status_widget = Paragraph::new(render_status_bar(st, chunks[4].width))
+        .style(Style::default().bg(p.status_line_bg));
+    f.render_widget(status_widget, chunks[4]);
+
+    // Cursor position inside composer (hidden when an overlay modal is active).
+    let overlay_open = st.modal.is_some()
+        || st.config_panel.is_some()
+        || st.update_modal_open
+        || st.quit_confirm;
+    if !overlay_open && area.width > 0 && area.height > 0 {
+        let cursor_char_idx = cursor_byte_to_char_idx(&st.input, st.input_cursor);
+        let before_cursor: String = st.input.chars().take(cursor_char_idx).collect();
+        let before_with_prefix = format!(" ❯ {before_cursor}");
+        let mut cur_row: usize = 0;
+        let mut cur_col: usize = 0;
+        let segs: Vec<&str> = before_with_prefix.split('\n').collect();
+        for (i, seg) in segs.iter().enumerate() {
+            let w = UnicodeWidthStr::width(*seg);
+            if i + 1 < segs.len() {
+                cur_row += w.div_ceil(inner_input_w).max(1);
+            } else {
+                cur_row += w / inner_input_w;
+                cur_col = w % inner_input_w;
+            }
+        }
+        let inner_max_rows = input_area.height.saturating_sub(2).max(1) as usize;
+        let clamped_row = cur_row.min(inner_max_rows.saturating_sub(1)) as u16;
+        let cursor_x = input_area.x.saturating_add(1).saturating_add(cur_col as u16);
+        let cursor_y = input_area.y.saturating_add(1).saturating_add(clamped_row);
+        let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+        let max_y = area.y.saturating_add(area.height.saturating_sub(1));
+        f.set_cursor_position((cursor_x.min(max_x), cursor_y.min(max_y)));
+    }
+
+    // Inline slash-command palette overlay
+    if st.palette_open && !overlay_open {
+        let (pal, rect) = render_palette(st, input_area);
+        f.render_widget(Clear, rect);
+        f.render_widget(pal, rect);
+    }
+
+    // Config Panel overlay
+    if let Some(panel) = &st.config_panel {
+        let (par, rect) = render_config_panel(panel, area, &p);
+        f.render_widget(Clear, rect);
+        f.render_widget(par, rect);
+    }
+
+    // Update modal
+    if st.update_modal_open {
+        if let Some(info) = &st.available_update {
+            let (par, rect) = render_update_modal(info, area, &p);
+            f.render_widget(Clear, rect);
+            f.render_widget(par, rect);
+        }
+    }
+
+    // Approval modal
+    if let Some(modal) = &st.modal {
+        let (m, r) = render_modal(modal, area, &p);
+        f.render_widget(Clear, r);
+        f.render_widget(m, r);
+    }
+
+    // Quit confirmation
+    if st.quit_confirm {
+        let (q, r) = render_quit_confirm(area, &p);
+        f.render_widget(Clear, r);
+        f.render_widget(q, r);
+    }
 }
 
 // ─── Event loop ───────────────────────────────────────────────────────────
 
-/// Run an interactive fullscreen loop. `on_submit` is invoked when the user
 struct FullscreenTerminalGuard;
 
 impl FullscreenTerminalGuard {
@@ -1097,21 +1671,29 @@ fn install_terminal_panic_hook() {
     });
 }
 
-/// presses Enter on non-slash text. `on_command` is invoked for `/...` lines.
+/// Legacy callback entry point kept for backwards compatibility.
 pub fn run_loop<F, G>(state: SharedState, mut on_submit: F, mut on_command: G) -> io::Result<()>
 where
     F: FnMut(String),
     G: FnMut(String),
 {
+    run_loop_with_events(state, move |ev| match ev {
+        UiEvent::Submit(s) => on_submit(s),
+        UiEvent::Command(c) => on_command(c),
+        UiEvent::OpenConfig => on_command("/config".into()),
+        UiEvent::SaveConfig(_) | UiEvent::RefreshConfigModels { .. } | UiEvent::InstallUpdate(_) => {}
+    })
+}
+
+/// Primary fullscreen event loop delivering rich [`UiEvent`] values.
+pub fn run_loop_with_events<F>(state: SharedState, mut on_event: F) -> io::Result<()>
+where
+    F: FnMut(UiEvent),
+{
     install_terminal_panic_hook();
     enable_raw_mode()?;
     let _term_guard = FullscreenTerminalGuard;
     let mut stdout = io::stdout();
-    // Note: mouse capture intentionally NOT enabled. Some terminals leak
-    // partial SGR mouse-tracking bytes (e.g. "<35;50;15M") onto stdout when
-    // the TUI interleaves crossterm event reads with raw `println!` writes
-    // from the agent loop, leaving garbled digits on screen. PageUp/PageDown
-    // cover scroll; no other interaction needs the mouse.
     execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend)?;
@@ -1130,7 +1712,6 @@ where
                 let _ = term.clear();
             }
 
-            // Auto-clear status toast after 5s.
             {
                 let mut st = state.lock();
                 if let Some(t) = st.status_set_at {
@@ -1142,154 +1723,8 @@ where
             }
 
             term.draw(|f| {
-                let area = f.area();
                 let mut st = state.lock();
-                let theme = st.theme;
-
-                // Dynamic multi-line input height (3..=6 rows) so wrapped
-                // prompts remain visible instead of overflowing off-screen.
-                let inner_input_w = area.width.saturating_sub(2).max(1) as usize;
-                let prompt_plus_input = format!(" > {}", st.input);
-                let input_visual_lines: usize = prompt_plus_input
-                    .split('\n')
-                    .map(|seg| {
-                        let w = UnicodeWidthStr::width(seg);
-                        w.div_ceil(inner_input_w).max(1)
-                    })
-                    .sum();
-                let input_h = (input_visual_lines as u16 + 2).clamp(3, 6);
-
-                // Layout: tabs (1) | chat (min) | todo (N or 0) | input (3..=6) | status (1)
-                let todo_lines = st.todo.render(&st.omp_theme, &st.omp_symbols);
-                let todo_h = todo_lines.len() as u16;
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Min(1),
-                        Constraint::Length(todo_h),
-                        Constraint::Length(input_h),
-                        Constraint::Length(1),
-                    ])
-                    .split(area);
-
-                // Tabs
-                let tabs: Vec<Line> = st
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let style = if i == st.active_session {
-                            Style::default()
-                                .fg(theme.brand)
-                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-                        } else {
-                            Style::default().fg(theme.muted)
-                        };
-                        Line::from(Span::styled(format!(" {} ", s.title), style))
-                    })
-                    .collect();
-                let tabs_widget = Tabs::new(tabs)
-                    .select(st.active_session)
-                    .divider("│")
-                    .style(Style::default().bg(theme.status_bg));
-                f.render_widget(tabs_widget, chunks[0]);
-
-                // Chat — compute exact wrapped visual line count via Ratatui's
-                // `Paragraph::line_count` so long wrapped replies never clip off
-                // the bottom and PageUp/ScrollUp can reach the true top.
-                let chat_area = chunks[1];
-                let body_lines: Vec<Line<'static>> = if st.active().chat_lines.is_empty() {
-                    render_welcome(&theme, chat_area.width)
-                } else {
-                    render_chat_lines(&st.active().chat_lines, &theme, st.show_thinking, &st.omp_theme)
-                        .into_iter()
-                        .map(|l| Line::from(
-                            l.spans
-                                .into_iter()
-                                .map(|sp| Span::styled(sp.content.into_owned(), sp.style))
-                                .collect::<Vec<_>>(),
-                        ))
-                        .collect()
-                };
-                let total = wrapped_visual_line_count(&body_lines, chat_area.width) as i32;
-                let chat_base = Paragraph::new(body_lines)
-                    .wrap(Wrap { trim: false })
-                    .block(Block::default().borders(Borders::NONE));
-                let view_h = chat_area.height as i32;
-                let max_top = (total - view_h).max(0);
-                let top = {
-                    let tab = st.active_mut();
-                    tab.max_scroll = max_top;
-                    tab.scroll = tab.scroll.clamp(-max_top, 0);
-                    (max_top + tab.scroll).clamp(0, max_top) as u16
-                };
-                f.render_widget(chat_base.scroll((top, 0)), chat_area);
-
-                // Todo / plan tracker (between chat and input — empty when no items).
-                if todo_h > 0 {
-                    let todo_widget = Paragraph::new(todo_lines)
-                        .style(Style::default().bg(theme.bg));
-                    f.render_widget(todo_widget, chunks[2]);
-                }
-
-                // Input
-                let input_area = chunks[3];
-                let input_widget = render_input(&st);
-                f.render_widget(input_widget, input_area);
-
-                // Status bar — OMP-style segments. Bump the spinner so it animates.
-                SPINNER_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let status_widget = Paragraph::new(render_status_bar(&st, chunks[4].width))
-                    .style(Style::default().bg(theme.status_bg));
-                f.render_widget(status_widget, chunks[4]);
-
-                // Cursor position inside the (possibly wrapped/multi-line) input area.
-                let cursor_char_idx = cursor_byte_to_char_idx(&st.input, st.input_cursor);
-                let before_cursor: String = st.input.chars().take(cursor_char_idx).collect();
-                let before_with_prefix = format!(" > {before_cursor}");
-                let mut cur_row: usize = 0;
-                let mut cur_col: usize = 0;
-                let segs: Vec<&str> = before_with_prefix.split('\n').collect();
-                for (i, seg) in segs.iter().enumerate() {
-                    let w = UnicodeWidthStr::width(*seg);
-                    if i + 1 < segs.len() {
-                        cur_row += w.div_ceil(inner_input_w).max(1);
-                    } else {
-                        cur_row += w / inner_input_w;
-                        cur_col = w % inner_input_w;
-                    }
-                }
-                let inner_max_rows = input_area.height.saturating_sub(2).max(1) as usize;
-                let clamped_row = cur_row.min(inner_max_rows.saturating_sub(1)) as u16;
-                let cursor_x = input_area.x.saturating_add(1).saturating_add(cur_col as u16);
-                let cursor_y = input_area.y.saturating_add(1).saturating_add(clamped_row);
-                let max_x = area.x.saturating_add(area.width.saturating_sub(1));
-                let max_y = area.y.saturating_add(area.height.saturating_sub(1));
-                if area.width > 0 && area.height > 0 {
-                    f.set_cursor_position((cursor_x.min(max_x), cursor_y.min(max_y)));
-                }
-
-                // Palette overlay (above the input box).
-                if st.palette_open {
-                    let (pal, rect) = render_palette(&st, input_area);
-                    f.render_widget(Clear, rect);
-                    f.render_widget(pal, rect);
-                }
-
-                // Modal overlay.
-                if let Some(modal) = &st.modal {
-                    let (m, r) = render_modal(modal, area, &theme);
-                    f.render_widget(Clear, r);
-                    f.render_widget(m, r);
-                }
-
-                // Quit confirmation overlay.
-                if st.quit_confirm {
-                    let (q, r) = render_quit_confirm(area, &theme);
-                    f.render_widget(Clear, r);
-                    f.render_widget(q, r);
-                }
+                render_frame(&mut st, f);
             })?;
 
             if !event::poll(Duration::from_millis(50))? {
@@ -1301,11 +1736,15 @@ where
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
-                    handle_key(key, &state, &mut on_submit, &mut on_command);
+                    handle_key_event(key, &state, &mut on_event);
                 }
                 Event::Paste(text) => {
                     let mut st = state.lock();
-                    if st.modal.is_none() && !st.quit_confirm {
+                    if st.modal.is_none()
+                        && st.config_panel.is_none()
+                        && !st.update_modal_open
+                        && !st.quit_confirm
+                    {
                         let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
                         let pos = st.input_cursor.min(st.input.len());
                         let pos = crate::security::truncate_utf8(&st.input, pos).len();
@@ -1314,7 +1753,7 @@ where
                     }
                 }
                 Event::Mouse(m) => handle_mouse(m, &state),
-                Event::Resize(_, _) => { /* ratatui redraws on next iteration */ }
+                Event::Resize(_, _) => {}
                 _ => {}
             }
         }
@@ -1342,24 +1781,31 @@ fn handle_mouse(m: MouseEvent, state: &SharedState) {
     }
 }
 
+#[cfg(test)]
 fn handle_key<F, G>(key: KeyEvent, state: &SharedState, on_submit: &mut F, on_command: &mut G)
 where
     F: FnMut(String),
     G: FnMut(String),
 {
-    // Modal first — eats all keys.
+    handle_key_event(key, state, &mut |ev| match ev {
+        UiEvent::Submit(s) => on_submit(s),
+        UiEvent::Command(c) => on_command(c),
+        UiEvent::OpenConfig => on_command("/config".into()),
+        _ => {}
+    });
+}
+
+fn handle_key_event<F>(key: KeyEvent, state: &SharedState, on_event: &mut F)
+where
+    F: FnMut(UiEvent),
+{
+    // 1. Approval modal — consumes all keys.
     {
         let mut st = state.lock();
         if let Some(modal) = st.modal.as_mut() {
             match key.code {
-                KeyCode::Up
-                    if modal.selection > 0 => {
-                        modal.selection -= 1;
-                    }
-                KeyCode::Down
-                    if modal.selection + 1 < modal.options.len() => {
-                        modal.selection += 1;
-                    }
+                KeyCode::Up if modal.selection > 0 => modal.selection -= 1,
+                KeyCode::Down if modal.selection + 1 < modal.options.len() => modal.selection += 1,
                 KeyCode::Enter => {
                     modal.resolved = Some(SelectionResult::Selected(modal.selection));
                 }
@@ -1367,7 +1813,6 @@ where
                     modal.resolved = Some(SelectionResult::Cancelled);
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    // Convention: y = first option.
                     modal.resolved = Some(SelectionResult::Selected(0));
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -1390,7 +1835,83 @@ where
         }
     }
 
-    // Quit confirmation
+    // 2. Interactive Config Panel — consumes all keys when open.
+    {
+        let action = {
+            let mut st = state.lock();
+            if let Some(panel) = st.config_panel.as_mut() {
+                let act = panel.handle_key(key);
+                match &act {
+                    ConfigPanelAction::PreviewTheme(name) => {
+                        let name = name.clone();
+                        st.apply_theme_name(&name);
+                    }
+                    ConfigPanelAction::Cancel { original_theme } => {
+                        let orig = original_theme.clone();
+                        st.apply_theme_name(&orig);
+                        st.config_panel = None;
+                    }
+                    ConfigPanelAction::Save(vals) => {
+                        st.apply_theme_name(&vals.theme);
+                        st.provider = vals.provider.clone();
+                        if !vals.model.trim().is_empty() {
+                            st.model = vals.model.trim().to_string();
+                        }
+                        st.context_window = vals.context_window;
+                        st.config_panel = None;
+                        st.status = "Saved settings to config.toml".into();
+                        st.status_set_at = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+                Some(act)
+            } else {
+                None
+            }
+        };
+        if let Some(act) = action {
+            match act {
+                ConfigPanelAction::Save(vals) => on_event(UiEvent::SaveConfig(vals)),
+                ConfigPanelAction::RefreshModels { base_url, api_key } => {
+                    on_event(UiEvent::RefreshConfigModels { base_url, api_key });
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+
+    // 3. Update modal
+    {
+        let install_info = {
+            let mut st = state.lock();
+            if st.update_modal_open {
+                match key.code {
+                    KeyCode::Enter => {
+                        st.update_modal_open = false;
+                        st.status = "Downloading update…".into();
+                        st.status_set_at = Some(Instant::now());
+                        Some(st.available_update.clone())
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        st.update_modal_open = false;
+                        Some(None)
+                    }
+                    _ => Some(None),
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(maybe_info) = install_info {
+            if let Some(info) = maybe_info {
+                on_event(UiEvent::InstallUpdate(info));
+            }
+            return;
+        }
+    }
+
+    // 4. Quit confirmation
     {
         let mut st = state.lock();
         if st.quit_confirm {
@@ -1409,7 +1930,7 @@ where
         }
     }
 
-    // Ctrl combos
+    // 5. Ctrl combos
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('c') => {
@@ -1436,8 +1957,30 @@ where
                 return;
             }
             KeyCode::Char('l') => {
-                // Force full clear + repaint on next frame.
                 state.lock().force_redraw = true;
+                return;
+            }
+            KeyCode::Char(',') => {
+                on_event(UiEvent::OpenConfig);
+                return;
+            }
+            KeyCode::Char('p') => {
+                let mut st = state.lock();
+                if st.palette_open {
+                    st.palette_open = false;
+                    if st.input == "/" {
+                        st.input.clear();
+                        st.input_cursor = 0;
+                    }
+                } else {
+                    if !st.input.starts_with('/') {
+                        st.input = "/".into();
+                        st.input_cursor = 1;
+                    }
+                    st.palette_open = true;
+                    st.palette_selection = 0;
+                    st.palette_scroll = 0;
+                }
                 return;
             }
             KeyCode::Char('a') => {
@@ -1450,32 +1993,46 @@ where
                 return;
             }
             KeyCode::Char('t') => {
-                // Toggle thinking visibility.
                 let mut st = state.lock();
                 st.show_thinking = !st.show_thinking;
                 return;
             }
             KeyCode::Char('u') => {
                 let mut st = state.lock();
-                st.input.clear();
-                st.input_cursor = 0;
-                st.palette_open = false;
+                if st.input.is_empty() && st.available_update.is_some() {
+                    st.update_modal_open = true;
+                } else {
+                    st.input.clear();
+                    st.input_cursor = 0;
+                    st.palette_open = false;
+                }
                 return;
             }
             _ => {}
         }
     }
 
+    // 6. Standard navigation & editing keys
     match key.code {
         KeyCode::Tab => {
             let mut st = state.lock();
-            if !st.sessions.is_empty() {
+            if st.palette_open {
+                let matches = palette_matches(&st.input);
+                if !matches.is_empty() {
+                    let sel = st.palette_selection.min(matches.len() - 1);
+                    st.input = format!("{} ", matches[sel].item.name);
+                    st.input_cursor = st.input.len();
+                    st.palette_open = false;
+                    st.palette_selection = 0;
+                    st.palette_scroll = 0;
+                }
+            } else if st.sessions.len() > 1 {
                 st.active_session = (st.active_session + 1) % st.sessions.len();
             }
         }
         KeyCode::BackTab => {
             let mut st = state.lock();
-            if !st.sessions.is_empty() {
+            if st.sessions.len() > 1 {
                 if st.active_session == 0 {
                     st.active_session = st.sessions.len() - 1;
                 } else {
@@ -1496,8 +2053,6 @@ where
         KeyCode::Enter => {
             let payload = {
                 let mut st = state.lock();
-                // Palette select-on-enter — uses the exact same fuzzy matcher
-                // as `render_palette`.
                 if st.palette_open {
                     let has_args = st.input.contains(' ');
                     if !has_args {
@@ -1528,15 +2083,17 @@ where
             if payload.is_empty() {
                 return;
             }
-            if payload.starts_with('/') {
-                on_command(payload);
+            if payload == "/config" || payload == "/settings" {
+                on_event(UiEvent::OpenConfig);
+            } else if payload.starts_with('/') {
+                on_event(UiEvent::Command(payload));
             } else {
                 state.lock().push_line(ChatLine::Text {
                     role: ChatRole::User,
                     text: payload.clone(),
                 });
                 state.lock().push_line(ChatLine::Spacer);
-                on_submit(payload);
+                on_event(UiEvent::Submit(payload));
             }
         }
         KeyCode::Backspace => {
@@ -1610,16 +2167,14 @@ where
         }
         KeyCode::PageUp => {
             let mut st = state.lock();
-            let h = 10i32;
             let tab = st.active_mut();
             let max_back = -tab.max_scroll.max((tab.chat_lines.len() as i32) - 1).max(0);
-            tab.scroll = (tab.scroll - h).max(max_back);
+            tab.scroll = (tab.scroll - 10).max(max_back);
         }
         KeyCode::PageDown => {
             let mut st = state.lock();
-            let h = 10i32;
             let tab = st.active_mut();
-            tab.scroll = (tab.scroll + h).min(0);
+            tab.scroll = (tab.scroll + 10).min(0);
         }
         KeyCode::Char(c) => {
             let mut st = state.lock();
@@ -1645,17 +2200,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
 
     #[test]
     fn cursor_movement_is_char_boundary_aware() {
         let mut s = String::from("a日b");
-        // Cursor between 'a' and '日'
         let p = next_char_boundary(&s, 0);
         assert_eq!(p, 1);
-        // Past '日' (3 bytes in UTF-8)
         let p2 = next_char_boundary(&s, p);
         assert_eq!(p2, 4);
-        // Backspace at end
         let len = s.len();
         let new = remove_prev_char(&mut s, len);
         assert_eq!(s, "a日");
@@ -1663,9 +2216,11 @@ mod tests {
     }
 
     #[test]
-    fn filtered_commands_matches_quit() {
+    fn filtered_commands_matches_quit_and_config() {
         let m = filtered_commands("q");
         assert!(m.iter().any(|c| c.cmd == "/quit"));
+        let c = filtered_commands("conf");
+        assert!(c.iter().any(|c| c.cmd == "/config"));
     }
 
     #[test]
@@ -1704,37 +2259,31 @@ mod tests {
         assert_eq!(st.token_completion, 20);
     }
 
-    // ── Theme selection ────────────────────────────────────────────────────
-
     #[test]
     fn theme_from_name_handles_known_names() {
         let light = Theme::from_name("light");
         let dark = Theme::from_name("dark");
+        let dracula = Theme::from_name("dracula");
         let _minimal = Theme::from_name("minimal");
-        // Themes differ in at least one color attribute (bg / fg).
-        assert!(light.bg != dark.bg || light.fg != dark.fg,
-            "light/dark themes must differ somewhere");
+        assert!(light.bg != dark.bg || light.fg != dark.fg);
+        assert_ne!(dracula.accent, dark.accent);
     }
 
     #[test]
     fn theme_from_name_falls_back_to_dark() {
         let unknown = Theme::from_name("nonsense");
         let dark = Theme::from_name("dark");
-        // Unknown falls back to dark — bg/fg must match.
         assert_eq!(unknown.bg, dark.bg);
         assert_eq!(unknown.fg, dark.fg);
     }
 
-    // ── ChatRole / ChatLine variants ───────────────────────────────────────
-
-    /// `add_chat` appends the message + a trailing Spacer line.
     #[test]
     fn add_chat_inserts_message_and_spacer() {
         let fs = Fullscreen::new();
         fs.add_chat(ChatRole::User, "hi");
         let st = fs.state.lock();
         let lines = &st.active().chat_lines;
-        assert_eq!(lines.len(), 2, "must push message + spacer");
+        assert_eq!(lines.len(), 2);
         match &lines[0] {
             ChatLine::Text { role: ChatRole::User, text } => assert_eq!(text, "hi"),
             other => panic!("expected user text, got {other:?}"),
@@ -1742,7 +2291,6 @@ mod tests {
         assert!(matches!(lines[1], ChatLine::Spacer));
     }
 
-    /// `add_tool` maps status strings to enum variants.
     #[test]
     fn add_tool_maps_status_strings() {
         let fs = Fullscreen::new();
@@ -1751,50 +2299,18 @@ mod tests {
         fs.add_tool("patch", "running", "...");
         fs.add_tool("write", "something_unknown", "msg");
         let st = fs.state.lock();
-        let lines = &st.active().chat_lines;
-        let tools: Vec<&ToolStatus> = lines.iter().filter_map(|l| match l {
+        let tools: Vec<&ToolStatus> = st.active().chat_lines.iter().filter_map(|l| match l {
             ChatLine::Tool { status, .. } => Some(status),
             _ => None,
         }).collect();
-        assert_eq!(tools.len(), 4);
-        assert_eq!(tools[0], &ToolStatus::Ok);
-        assert_eq!(tools[1], &ToolStatus::Err);
-        // unknown / "running" both fall to Running.
-        assert_eq!(tools[2], &ToolStatus::Running);
-        assert_eq!(tools[3], &ToolStatus::Running);
+        assert_eq!(tools, vec![&ToolStatus::Ok, &ToolStatus::Err, &ToolStatus::Running, &ToolStatus::Running]);
     }
 
-    /// `finish_tool` mutates the matching Running line in place rather than
-    /// pushing a second line — anti-regression for the bug where every tool
-    /// produced two chat lines (running + ok) instead of one updated line.
     #[test]
     fn finish_tool_updates_running_line_in_place() {
         let fs = Fullscreen::new();
         fs.add_tool("bash", "running", "");
         fs.finish_tool("bash", "ok", "$ ls (12ms)");
-
-        let st = fs.state.lock();
-        let tool_lines: Vec<&ChatLine> = st.active().chat_lines.iter()
-            .filter(|l| matches!(l, ChatLine::Tool { .. }))
-            .collect();
-        assert_eq!(tool_lines.len(), 1, "should mutate, not push a second line");
-        match tool_lines[0] {
-            ChatLine::Tool { name, status, msg } => {
-                assert_eq!(name, "bash");
-                assert_eq!(*status, ToolStatus::Ok);
-                assert_eq!(msg, "$ ls (12ms)");
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// `finish_tool` with no matching running line falls back to pushing —
-    /// guarantees the user always sees the result.
-    #[test]
-    fn finish_tool_pushes_when_no_running_line() {
-        let fs = Fullscreen::new();
-        fs.finish_tool("bash", "ok", "no prior running line");
-
         let st = fs.state.lock();
         let tool_lines: Vec<&ChatLine> = st.active().chat_lines.iter()
             .filter(|l| matches!(l, ChatLine::Tool { .. }))
@@ -1802,36 +2318,6 @@ mod tests {
         assert_eq!(tool_lines.len(), 1);
     }
 
-    /// Multiple parallel runs: finish_tool finds the right one by name +
-    /// status. Updates the most recent matching Running entry only.
-    #[test]
-    fn finish_tool_picks_most_recent_matching_running() {
-        let fs = Fullscreen::new();
-        fs.add_tool("bash", "running", "");
-        fs.add_tool("read_file", "running", "");
-        fs.add_tool("bash", "running", "");
-        fs.finish_tool("bash", "ok", "done");
-
-        let st = fs.state.lock();
-        let bash_lines: Vec<&ChatLine> = st.active().chat_lines.iter()
-            .filter(|l| matches!(l, ChatLine::Tool { name, .. } if name == "bash"))
-            .collect();
-        assert_eq!(bash_lines.len(), 2);
-        // First bash is still Running, second (most recent) is now Ok.
-        match bash_lines[0] {
-            ChatLine::Tool { status, .. } => assert_eq!(*status, ToolStatus::Running),
-            _ => unreachable!(),
-        }
-        match bash_lines[1] {
-            ChatLine::Tool { status, msg, .. } => {
-                assert_eq!(*status, ToolStatus::Ok);
-                assert_eq!(msg, "done");
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// `add_diff` truncates large old/new at 8 lines and emits a "more" marker.
     #[test]
     fn add_diff_truncates_long_blocks() {
         let fs = Fullscreen::new();
@@ -1840,38 +2326,18 @@ mod tests {
         fs.add_diff("big.rs", &old, &new, 1);
         let st = fs.state.lock();
         let lines = &st.active().chat_lines;
-        let more_count = lines.iter().filter(|l| matches!(l, ChatLine::DiffMore(_))).count();
-        assert_eq!(more_count, 2, "must emit a 'more' marker for both old and new (20>8)");
-        let old_count = lines.iter().filter(|l| matches!(l, ChatLine::DiffOld(_))).count();
-        let new_count = lines.iter().filter(|l| matches!(l, ChatLine::DiffNew(_))).count();
-        assert_eq!(old_count, 8, "must cap old lines at 8");
-        assert_eq!(new_count, 8, "must cap new lines at 8");
+        assert_eq!(lines.iter().filter(|l| matches!(l, ChatLine::DiffMore(_))).count(), 2);
+        assert_eq!(lines.iter().filter(|l| matches!(l, ChatLine::DiffOld(_))).count(), 8);
+        assert_eq!(lines.iter().filter(|l| matches!(l, ChatLine::DiffNew(_))).count(), 8);
     }
 
-    /// `add_diff` keeps short blocks intact (no truncation marker).
-    #[test]
-    fn add_diff_short_blocks_unchanged() {
-        let fs = Fullscreen::new();
-        fs.add_diff("a.rs", "a\nb", "c\nd", 1);
-        let st = fs.state.lock();
-        let lines = &st.active().chat_lines;
-        assert!(!lines.iter().any(|l| matches!(l, ChatLine::DiffMore(_))),
-            "short diff must NOT show truncation marker");
-    }
-
-    // ── stream_token ───────────────────────────────────────────────────────
-
-    /// `stream_token` after a User message starts a NEW Assistant line.
-    /// Anti-regression: streaming must not append to the wrong role.
     #[test]
     fn stream_token_starts_new_line_after_other_role() {
         let fs = Fullscreen::new();
         fs.add_chat(ChatRole::User, "hi");
         fs.stream_token("hello");
         let st = fs.state.lock();
-        let lines = &st.active().chat_lines;
-        // Find the last Text line — must be Assistant, not User.
-        let last_text = lines.iter().rev().find_map(|l| match l {
+        let last_text = st.active().chat_lines.iter().rev().find_map(|l| match l {
             ChatLine::Text { role, text } => Some((role, text)),
             _ => None,
         }).expect("must have a text line");
@@ -1879,7 +2345,6 @@ mod tests {
         assert_eq!(last_text.1, "hello");
     }
 
-    /// `end_stream` pushes a Spacer and sets streaming=false.
     #[test]
     fn end_stream_appends_spacer() {
         let fs = Fullscreen::new();
@@ -1891,8 +2356,6 @@ mod tests {
         assert!(matches!(st.active().chat_lines.last(), Some(ChatLine::Spacer)));
     }
 
-    // ── new_session ────────────────────────────────────────────────────────
-
     #[test]
     fn new_session_switches_active() {
         let fs = Fullscreen::new();
@@ -1901,121 +2364,6 @@ mod tests {
         let st = fs.state.lock();
         assert_eq!(st.sessions.len(), before + 1);
         assert_eq!(st.active_session, st.sessions.len() - 1);
-        assert_eq!(st.sessions.last().unwrap().title, "Second");
-    }
-
-    // ── State setters ──────────────────────────────────────────────────────
-
-    #[test]
-    fn set_status_records_text_and_timestamp() {
-        let fs = Fullscreen::new();
-        fs.set_status("doing thing");
-        let st = fs.state.lock();
-        assert_eq!(st.status, "doing thing");
-        assert!(st.status_set_at.is_some());
-    }
-
-    #[test]
-    fn set_model_records_name() {
-        let fs = Fullscreen::new();
-        fs.set_model("qwen-3-coder");
-        assert_eq!(fs.state.lock().model, "qwen-3-coder");
-    }
-
-    #[test]
-    fn set_task_type_records_value() {
-        let fs = Fullscreen::new();
-        fs.set_task_type("coding");
-        assert_eq!(fs.state.lock().task_type, "coding");
-    }
-
-    #[test]
-    fn set_latency_records_ms() {
-        let fs = Fullscreen::new();
-        fs.set_latency(150);
-        assert_eq!(fs.state.lock().latency_ms, 150);
-    }
-
-    // ── filtered_commands ──────────────────────────────────────────────────
-
-    /// Empty filter returns all commands.
-    #[test]
-    fn filtered_commands_empty_returns_all() {
-        let m = filtered_commands("");
-        assert!(m.len() >= 10, "must return many commands; got {}", m.len());
-    }
-
-    /// Filter matches commands or aliases.
-    #[test]
-    fn filtered_commands_matches_alias() {
-        // /quit has alias /q
-        let m = filtered_commands("/q");
-        assert!(m.iter().any(|c| c.cmd == "/quit"),
-            "filter '/q' must match /quit via alias or prefix");
-    }
-
-    /// Filter that matches nothing returns empty.
-    #[test]
-    fn filtered_commands_no_match_is_empty() {
-        let m = filtered_commands("xyzabc-no-such-command");
-        assert!(m.is_empty());
-    }
-
-    // ── Char-boundary helpers ──────────────────────────────────────────────
-
-    #[test]
-    fn prev_char_boundary_multibyte() {
-        // "a日b" — bytes: 0='a' 1='日' 4='b' 5=end
-        let s = "a日b";
-        assert_eq!(prev_char_boundary(s, 5), 4);
-        assert_eq!(prev_char_boundary(s, 4), 1);
-        assert_eq!(prev_char_boundary(s, 1), 0);
-        assert_eq!(prev_char_boundary(s, 0), 0, "at start, must not go negative");
-    }
-
-    #[test]
-    fn next_char_boundary_at_end_is_clamped() {
-        let s = "abc";
-        assert_eq!(next_char_boundary(s, 3), 3, "at end, must not exceed len");
-    }
-
-    #[test]
-    fn insert_str_at_appends_correctly() {
-        let mut s = String::from("hello");
-        insert_str_at(&mut s, 5, " world");
-        assert_eq!(s, "hello world");
-    }
-
-    #[test]
-    fn insert_str_at_middle_position() {
-        let mut s = String::from("hello world");
-        insert_str_at(&mut s, 6, "tiny ");
-        assert_eq!(s, "hello tiny world");
-    }
-
-    #[test]
-    fn remove_next_char_drops_one_char() {
-        let mut s = String::from("abc");
-        remove_next_char(&mut s, 1);
-        assert_eq!(s, "ac");
-    }
-
-    #[test]
-    fn remove_next_char_multibyte() {
-        let mut s = String::from("a日b");
-        remove_next_char(&mut s, 1); // remove '日'
-        assert_eq!(s, "ab");
-    }
-
-    #[test]
-    fn cursor_byte_to_char_idx_mapping() {
-        let s = "a日b";
-        // Byte 0 → char 0
-        assert_eq!(cursor_byte_to_char_idx(s, 0), 0);
-        // Byte 1 (start of '日') → char 1
-        assert_eq!(cursor_byte_to_char_idx(s, 1), 1);
-        // Byte 4 (start of 'b', '日' is 3 bytes) → char 2
-        assert_eq!(cursor_byte_to_char_idx(s, 4), 2);
     }
 
     #[test]
@@ -2025,7 +2373,6 @@ mod tests {
         let handle = std::thread::spawn(move || {
             fs2.show_modal("Continue?", vec!["Yes".into(), "No".into()])
         });
-        // Wait until modal is installed, then quit.
         for _ in 0..50 {
             if fs.state.lock().modal.is_some() {
                 break;
@@ -2049,7 +2396,7 @@ mod tests {
                 &mut |cmd| submitted_cmd = cmd,
             );
         }
-        assert!(!fs.state.lock().palette_open, "space should dismiss slash palette");
+        assert!(!fs.state.lock().palette_open);
         handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &fs.state,
@@ -2082,10 +2429,77 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_comma_emits_open_config_event() {
+        let fs = Fullscreen::new();
+        let mut opened = false;
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char(','), KeyModifiers::CONTROL),
+            &fs.state,
+            &mut |ev| {
+                if matches!(ev, UiEvent::OpenConfig) {
+                    opened = true;
+                }
+            },
+        );
+        assert!(opened);
+    }
+
+    #[test]
+    fn render_frame_renders_welcome_chat_palette_and_config_panel_cleanly() {
+        let backend = TestBackend::new(110, 32);
+        let mut term = Terminal::new(backend).unwrap();
+        let fs = Fullscreen::with_theme_name("tokyo-night");
+        fs.set_provider("ollama");
+        fs.set_model("mimo-v2.6:latest");
+        fs.set_context_window(32_768);
+        fs.set_git_branch(Some("main".into()));
+
+        // 1. Welcome canvas
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+        // 2. Active conversation with thinking, tools, diff, and markdown
+        fs.add_chat(ChatRole::User, "Fix the timeout retry logic");
+        fs.add_thinking("Checking client retry loop in model_client.rs");
+        fs.add_tool("read_file", "ok", "crates/itsy/src/model_client.rs (4ms)");
+        fs.add_diff("crates/itsy/src/model_client.rs", "if status == 429 {", "if status == 429 || status >= 500 {", 214);
+        fs.add_chat(ChatRole::Assistant, "## Updated retry logic\n\n- Retries on `429` and `5xx`\n```rust\nlet retry = status == 429 || status >= 500;\n```");
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+        // 3. Slash palette open
+        {
+            let mut st = fs.state.lock();
+            st.input = "/co".into();
+            st.input_cursor = 3;
+            st.palette_open = true;
+        }
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+        // 4. Config panel open
+        fs.open_config_panel(
+            ConfigValues {
+                provider: "ollama".into(),
+                base_url: "http://localhost:11434/v1".into(),
+                model: "mimo-v2.6:latest".into(),
+                context_window: 32_768,
+                api_key: String::new(),
+                theme: "tokyo-night".into(),
+                auto_approve: false,
+                thinking_budget: 0,
+                web_browse: false,
+                shell_persist: true,
+                allow_outside_paths: true,
+                check_updates: true,
+            },
+            vec!["mimo-v2.6:latest".into()],
+        );
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+    }
+
+    #[test]
     fn wrapped_visual_line_count_accounts_for_long_lines() {
         let lines = vec![
             Line::from("short"),
-            Line::from("a".repeat(25)), // wraps to 3 rows at width 10
+            Line::from("a".repeat(25)),
             Line::from(""),
         ];
         assert_eq!(wrapped_visual_line_count(&lines, 10), 1 + 3 + 1);

@@ -75,6 +75,10 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
 
         "/model" => Ok(CommandResult::Print(cmd_model(ctx, &rest).await)),
         "/endpoint" => Ok(CommandResult::Print(cmd_endpoint(ctx, &rest))),
+        "/config" | "/settings" => Ok(CommandResult::Print(format!(
+            "  Config file: {}\n  Press Ctrl+, in fullscreen TUI (or run `itsy --init`) to configure interactively.\n\n",
+            crate::paths::config_file().display()
+        ))),
         "/stats" => Ok(CommandResult::Print(cmd_stats(ctx))),
         "/tokens" => Ok(CommandResult::Print(cmd_tokens(ctx))),
         "/budget" => Ok(CommandResult::Print(cmd_budget(ctx))),
@@ -1008,8 +1012,9 @@ fn help_text() -> String {
     "
   Commands
   ─────────────────────────────────────
+  /config              Open settings & provider panel (Ctrl+, in TUI)
   /model [name]        Show or switch model (no arg → fetch list from endpoint)
-  /endpoint [url]      Show or switch endpoint
+  /endpoint [preset|url]  Show or switch provider preset / API endpoint
   /stats               Session stats (model, history, tokens)
   /tokens              Detailed token usage report
   /budget              Show context window budget

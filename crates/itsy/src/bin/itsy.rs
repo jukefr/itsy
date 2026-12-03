@@ -1974,116 +1974,221 @@ async fn run_repl(session: &AgentSession) -> Result<()> {
 
 /// Fullscreen ratatui REPL — the default interactive mode.
 ///
-/// Spawns the blocking `fullscreen::run_loop` on a dedicated thread; the
-/// closures forward submitted input through an mpsc channel that this async
-/// task drains, dispatching to `handle_turn` / `handle_command` like the
-/// classic REPL does.
+/// Spawns the blocking `fullscreen::run_loop_with_events` on a dedicated thread
+/// and handles prompts, slash commands, interactive Config Panel saves, live
+/// model discovery, and background GitHub Release update checks asynchronously.
 async fn run_fullscreen_repl(session: Arc<AgentSession>) -> Result<()> {
-    use itsy::fullscreen::Fullscreen;
+    use itsy::fullscreen::{Fullscreen, UiEvent};
+    use itsy::fullscreen_widgets::config_panel::ConfigValues;
     use tokio::sync::mpsc;
 
-    // Build the renderer and stash it on the session so executor + handle_turn
-    // can route their output (diffs, tool indicators, streamed tokens).
     let theme_name = session.shared.read().config.tui.theme.clone();
     let fs = Arc::new(Fullscreen::with_theme_name(&theme_name));
     {
-        // Seed the status bar from the current config + cwd.
-        let settings = itsy::settings::get();
-        fs.set_model(settings.model_name.clone());
-        fs.set_status(format!("cwd: {}", session.ro.cwd.display()));
-        let detected = session.shared.read().config.context.detected_window;
-        let ctx_window = itsy::model::profiles::get_profile(
-            &settings.model_name,
-            detected,
-        ).context_length;
+        let cfg = session.shared.read().config.clone();
+        let provider_label = itsy::providers_detect::preset_by_id(&cfg.model.provider)
+            .or_else(|| itsy::providers_detect::preset_for_url(&cfg.model.base_url))
+            .map(|p| p.id.to_string())
+            .unwrap_or_else(|| cfg.model.provider.clone());
+        fs.set_provider(provider_label);
+        fs.set_model(cfg.model.name.clone());
+        let ctx_window = if cfg.context.detected_window > 0 {
+            cfg.context.detected_window
+        } else {
+            itsy::model::profiles::get_profile(&cfg.model.name, cfg.context.detected_window)
+                .context_length
+        };
         if ctx_window > 0 {
             fs.set_context_window(ctx_window);
         }
+        // Best-effort git branch detection for the header bar.
+        let branch = Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&session.ro.cwd)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "HEAD");
+        fs.set_git_branch(branch);
     }
 
     session.mutable.lock().fullscreen = Some(fs.clone());
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    // Non-blocking background update check on startup.
+    if itsy::settings::get().check_updates {
+        let fs_upd = fs.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(info)) =
+                itsy::updater::check_github_releases(env!("CARGO_PKG_VERSION")).await
+            {
+                fs_upd.set_available_update(Some(info));
+            }
+        });
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<UiEvent>();
 
     // UI thread: blocking crossterm event loop.
     let ui_state = fs.state.clone();
-    let tx_submit = tx.clone();
-    let tx_command = tx.clone();
+    let tx_events = tx.clone();
     let ui_handle = std::thread::spawn(move || {
-        let _ = itsy::fullscreen::run_loop(
-            ui_state,
-            move |text| {
-                let _ = tx_submit.send(text);
-            },
-            move |cmd| {
-                let _ = tx_command.send(cmd);
-            },
-        );
+        let _ = itsy::fullscreen::run_loop_with_events(ui_state, move |ev| {
+            let _ = tx_events.send(ev);
+        });
     });
 
-    // Async dispatch loop — exits when the UI quits (channel closes) or the
-    // user runs `/quit`.
+    // Async dispatch loop — exits when the UI quits or the user runs `/quit`.
     loop {
-        // Refresh the status bar each tick. Use a short timeout so the loop
-        // can poll the quit flag the UI sets.
         let recv = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await;
-        // Check whether the UI thread has set the quit flag (Ctrl+Q, Esc).
         if fs.state.lock().quit {
             break;
         }
-        // Periodic status refresh.
         {
             fs.set_model(itsy::settings::get().model_name.clone());
+            let win = itsy::settings::get().detected_window;
+            if win > 0 {
+                fs.set_context_window(win);
+            }
             let totals = session.shared.read().tokens.stats();
             fs.set_token_count(totals.prompt as u32, totals.completion as u32);
         }
-        let payload = match recv {
-            Ok(Some(p)) => p,
-            Ok(None) => break,            // channel closed
-            Err(_) => continue,           // tick — loop back for a redraw cycle
+        let event = match recv {
+            Ok(Some(ev)) => ev,
+            Ok(None) => break,
+            Err(_) => continue,
         };
-        if payload.starts_with('/') {
-            match run_slash_command(&payload, &session).await {
-                Ok(CommandResult::Quit) => {
-                    fs.request_quit();
-                    break;
-                }
-                Ok(CommandResult::Print(s)) => {
-                    fs.add_chat(itsy::fullscreen::ChatRole::System, s);
-                }
-                Ok(CommandResult::Continue) => {}
-                Err(e) => {
-                    fs.add_chat(itsy::fullscreen::ChatRole::System, format!("error: {e}"));
+        match event {
+            UiEvent::OpenConfig => {
+                let cfg = session.shared.read().config.clone();
+                let vals = ConfigValues::from_config(&cfg);
+                let base_url = cfg.model.base_url.clone();
+                let api_key = cfg.model.api_key.clone();
+                fs.open_config_panel(vals, Vec::new());
+                let fs_models = fs.clone();
+                tokio::spawn(async move {
+                    let models = itsy::providers_detect::fetch_models_for_endpoint(
+                        &base_url,
+                        api_key.as_deref(),
+                    )
+                    .await;
+                    fs_models.set_config_models(models);
+                });
+            }
+            UiEvent::RefreshConfigModels { base_url, api_key } => {
+                let fs_models = fs.clone();
+                tokio::spawn(async move {
+                    let models = itsy::providers_detect::fetch_models_for_endpoint(
+                        &base_url,
+                        api_key.as_deref(),
+                    )
+                    .await;
+                    fs_models.set_config_models(models);
+                });
+            }
+            UiEvent::SaveConfig(vals) => {
+                let updated_cfg = {
+                    let mut shared = session.shared.write();
+                    vals.apply_to_config(&mut shared.config);
+                    shared.config.clone()
+                };
+                // Sync global settings immediately.
+                let new_settings = itsy::settings::from_full_config(&updated_cfg);
+                itsy::settings::init(new_settings);
+                fs.set_provider(updated_cfg.model.provider.clone());
+                fs.set_model(updated_cfg.model.name.clone());
+                fs.set_context_window(updated_cfg.context.detected_window);
+                fs.set_theme_name(&updated_cfg.tui.theme);
+                // Persist to ~/.config/itsy/config.toml.
+                let file = itsy::config::ConfigFile::from(&updated_cfg);
+                if let Err(e) = file.save_to_path(&itsy::paths::config_file()) {
+                    fs.set_status(format!("Save failed: {e}"));
+                } else {
+                    fs.set_status(format!(
+                        "Saved · {} · {} ({}k)",
+                        updated_cfg.model.provider,
+                        updated_cfg.model.name,
+                        updated_cfg.context.detected_window / 1024
+                    ));
                 }
             }
-        } else {
-            fs.set_busy(true);
-            let quit_watch = async {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    if fs.state.lock().quit {
+            UiEvent::InstallUpdate(info) => {
+                let fs_upd = fs.clone();
+                tokio::spawn(async move {
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            match itsy::updater::download_and_install_update(&info, &exe).await {
+                                Ok(dest) => {
+                                    fs_upd.set_available_update(None);
+                                    fs_upd.set_status(format!(
+                                        "Updated to v{} — restart itsy",
+                                        info.latest_version
+                                    ));
+                                    fs_upd.add_chat(
+                                        itsy::fullscreen::ChatRole::System,
+                                        format!(
+                                            "✓ Updated itsy v{} -> v{} at {}. Restart itsy to use the new version.",
+                                            info.current_version,
+                                            info.latest_version,
+                                            dest.display()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    fs_upd.set_status(format!("Update failed: {e}"));
+                                    fs_upd.add_chat(
+                                        itsy::fullscreen::ChatRole::System,
+                                        format!("✗ Update failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            fs_upd.set_status(format!("Update failed: {e}"));
+                        }
+                    }
+                });
+            }
+            UiEvent::Command(payload) => {
+                match run_slash_command(&payload, &session).await {
+                    Ok(CommandResult::Quit) => {
+                        fs.request_quit();
+                        break;
+                    }
+                    Ok(CommandResult::Print(s)) => {
+                        fs.add_chat(itsy::fullscreen::ChatRole::System, s);
+                    }
+                    Ok(CommandResult::Continue) => {}
+                    Err(e) => {
+                        fs.add_chat(itsy::fullscreen::ChatRole::System, format!("error: {e}"));
+                    }
+                }
+            }
+            UiEvent::Submit(payload) => {
+                fs.set_busy(true);
+                let quit_watch = async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        if fs.state.lock().quit {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = handle_turn(&payload, &session) => {
+                        persist_session_after_turn(&session);
+                    }
+                    _ = quit_watch => {
                         break;
                     }
                 }
-            };
-            tokio::select! {
-                _ = handle_turn(&payload, &session) => {
-                    persist_session_after_turn(&session);
-                }
-                _ = quit_watch => {
-                    break;
-                }
+                fs.set_busy(false);
             }
-            fs.set_busy(false);
         }
     }
 
-    // Signal the UI to tear down, then wait for the thread to exit so the
-    // alt-screen / raw-mode state is restored before main() returns.
     fs.request_quit();
     let _ = ui_handle.join();
-    // Drop the renderer from the session so executor stops routing into a
-    // dead handle if anything async fires later.
     session.mutable.lock().fullscreen = None;
     Ok(())
 }

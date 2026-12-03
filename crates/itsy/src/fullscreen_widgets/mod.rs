@@ -1,16 +1,12 @@
-//! OMP-style TUI widgets — bordered output blocks, code cells, status line,
-//! todo tracker, slash overlay.
-//!
-//! Component philosophy mirrors `oh-my-pi/oh-my-pi`'s coding-agent TUI: a
-//! shared rich `Theme`, a small set of unicode symbol presets, and pure
-//! render helpers that return `Vec<Line<'static>>` for ratatui to paint.
-//!
-//! Each widget here is self-contained — no global state, no async — so they
-//! can be unit-tested directly and composed however the parent layout wants.
+//! Fullscreen TUI widgets: color-token theme presets, unicode/ASCII symbols,
+//! rounded output blocks, Markdown renderer, status line, todo tracker,
+//! fuzzy slash-command palette, and interactive config panel.
 
-pub mod theme;
-pub mod symbols;
+pub mod config_panel;
+pub mod markdown;
 pub mod output_block;
-pub mod status_line;
-pub mod todo;
 pub mod slash_overlay;
+pub mod status_line;
+pub mod symbols;
+pub mod theme;
+pub mod todo;
