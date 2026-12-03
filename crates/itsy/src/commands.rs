@@ -1,9 +1,8 @@
-//! Slash-command dispatcher used by both the classic TUI and the
-//! fullscreen renderer.
+//! Slash-command dispatcher used by both the classic REPL and the fullscreen TUI.
 //!
-//! Ports the full feature set from `bin/commands.js` (~772 lines) to
-//! idiomatic Rust. Every JS command has a Rust counterpart with the
-//! same semantics; env vars are renamed `SMALLCODE_*` → `ITSY_*`.
+//! Configuration toggles (endpoint/provider, theme, context window, web browse,
+//! auto-approve, thinking budget, updates) live in the interactive Settings
+//! panel (`Ctrl+,` / `/config`) rather than duplicating into slash commands.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,21 +13,14 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::eval_runner::{format_results, known_suite, EvalRunner};
 use crate::memory::MemoryStore;
-use crate::model::profiles::get_profile;
-use crate::plugins::loader::PluginLoader;
 use crate::plugins::skills::{SkillManager, Trigger};
-use crate::session::git_context::get_git_diff_context_full;
 use crate::session::persistence::SessionStore;
-use crate::session::share::{export, export_to_file, export_to_gist, ShareFormat};
 use crate::session::snapshot::SnapshotManager;
 use crate::session::tokens::TokenTracker;
 use crate::token_monitor::TokenMonitor;
-use crate::trace_recorder::TraceRecorder;
 
-/// Bundle of shared handles passed to every slash-command. All fields except
-/// the basics are `Option` so callers can wire only what they need.
+/// Bundle of shared handles passed to every slash command.
 pub struct CommandCtx {
     pub config: Arc<Mutex<Config>>,
     pub history: Arc<Mutex<Vec<Value>>>,
@@ -39,9 +31,7 @@ pub struct CommandCtx {
     pub token_monitor: Option<Arc<Mutex<TokenMonitor>>>,
     pub sessions: Option<Arc<Mutex<SessionStore>>>,
     pub snapshots: Option<Arc<SnapshotManager>>,
-    pub trace: Option<Arc<Mutex<TraceRecorder>>>,
     pub skills: Option<Arc<Mutex<SkillManager>>>,
-    pub plugins: Option<Arc<Mutex<PluginLoader>>>,
 }
 
 impl CommandCtx {
@@ -73,35 +63,19 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
             Ok(CommandResult::Print("  ✓ Session cleared.\n\n".into()))
         }
 
-        "/model" => Ok(CommandResult::Print(cmd_model(ctx, &rest).await)),
-        "/endpoint" => Ok(CommandResult::Print(cmd_endpoint(ctx, &rest))),
         "/config" | "/settings" => Ok(CommandResult::Print(format!(
-            "  Config file: {}\n  Press Ctrl+, in fullscreen TUI (or run `itsy --init`) to configure interactively.\n\n",
+            "  Config file: {}\n  Press Ctrl+, (or Alt+, / F2) in fullscreen TUI, or run `itsy --init`.\n\n",
             crate::paths::config_file().display()
         ))),
-        "/stats" => Ok(CommandResult::Print(cmd_stats(ctx))),
-        "/tokens" => Ok(CommandResult::Print(cmd_tokens(ctx))),
-        "/budget" => Ok(CommandResult::Print(cmd_budget(ctx))),
-        "/memory" => Ok(CommandResult::Print(cmd_memory(ctx, &rest))),
+        "/model" => Ok(CommandResult::Print(cmd_model(ctx, &rest).await)),
+        "/status" => Ok(CommandResult::Print(cmd_status(ctx))),
         "/compact" => Ok(CommandResult::Print(cmd_compact(ctx))),
-        "/profile" => Ok(CommandResult::Print(cmd_profile(ctx))),
-        "/trace" => Ok(CommandResult::Print(cmd_trace(ctx, &rest))),
-        "/eval" => Ok(CommandResult::Print(cmd_eval(ctx, &rest).await)),
-        "/diff" => Ok(CommandResult::Print(cmd_diff(ctx))),
-        "/git" => Ok(CommandResult::Print(cmd_git(ctx, &rest))),
-        "/files" => Ok(CommandResult::Print(cmd_files(ctx))),
-        "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
-        "/share" => Ok(CommandResult::Print(cmd_share(ctx, &rest))),
         "/sessions" => Ok(CommandResult::Print(cmd_sessions(ctx, &rest))),
+        "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
+        "/diff" => Ok(CommandResult::Print(cmd_diff(ctx))),
+        "/memory" => Ok(CommandResult::Print(cmd_memory(ctx, &rest))),
         "/skill" | "/skills" => Ok(CommandResult::Print(cmd_skill(ctx, &rest))),
-        "/plugin" | "/plugins" => Ok(CommandResult::Print(cmd_plugin(ctx, &rest))),
-        "/web" => Ok(CommandResult::Print(cmd_web(&rest))),
-        "/auto-approve" => Ok(CommandResult::Print(cmd_auto_approve(&rest))),
-        "/checkpoint" => Ok(CommandResult::Print(cmd_checkpoint(ctx, &rest))),
-        "/rollback" => Ok(CommandResult::Print(cmd_rollback(ctx, &rest))),
         "/update" => Ok(CommandResult::Print(cmd_update(&rest).await)),
-        "/version" => Ok(CommandResult::Print(format!("  itsy v{}\n\n", env!("CARGO_PKG_VERSION")))),
-
         "/help" | "/?" => Ok(CommandResult::Print(help_text())),
 
         _ => Ok(CommandResult::Print(format!("  Unknown command: {head}. Try /help\n\n"))),
@@ -143,7 +117,6 @@ async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
             (cfg.model.base_url.clone(), cfg.model.api_key.clone())
         };
         crate::settings::update(|s| s.model_name = new_model.clone());
-        // Refresh context window from the server when switching models.
         if let Some(n_ctx) =
             crate::providers_detect::probe_context_window(&base_url, &new_model, api_key.as_deref())
                 .await
@@ -156,108 +129,24 @@ async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
     }
 }
 
-fn cmd_endpoint(ctx: &CommandCtx, rest: &[&str]) -> String {
-    if rest.is_empty() {
+fn cmd_status(ctx: &CommandCtx) -> String {
+    let (model_name, provider, base_url, max_ctx, budget_pct) = {
         let cfg = ctx.config.lock();
-        let presets: Vec<&str> = crate::providers_detect::PRESETS
-            .iter()
-            .filter(|p| !p.default_url.is_empty())
-            .map(|p| p.id)
-            .collect();
-        format!(
-            "  Current:  {}\n  Provider: {}\n  Presets:  {}\n  Switch:   /endpoint <preset|url>\n\n",
+        (
+            cfg.model.name.clone(),
+            cfg.model.provider.clone(),
             crate::config::redact_url_credentials(&cfg.model.base_url),
-            cfg.model.provider,
-            presets.join(", "),
-        )
-    } else {
-        let arg = rest[0];
-        let (provider_id, normalized, preset_ctx) =
-            if let Some(preset) = crate::providers_detect::preset_by_id(arg) {
-                let url = if preset.id == "ollama" {
-                    crate::providers_detect::default_ollama_base_url()
-                } else {
-                    preset.default_url.to_string()
-                };
-                (Some(preset.id.to_string()), url, preset.default_context_window)
+            cfg.context.detected_window.max(1) as usize,
+            if cfg.context.max_budget_pct == 0 {
+                70
             } else {
-                let url = crate::config::normalize_base_url(arg);
-                let inferred = crate::providers_detect::preset_for_url(&url);
-                (
-                    inferred.map(|p| p.id.to_string()),
-                    url,
-                    inferred.and_then(|p| p.default_context_window),
-                )
-            };
-        let mut cfg = ctx.config.lock();
-        cfg.model.base_url = normalized.clone();
-        if let Some(pid) = provider_id {
-            cfg.model.provider = pid.clone();
-            crate::settings::update(|s| s.provider = pid.clone());
-        }
-        if let Some(win) = preset_ctx {
-            cfg.context.detected_window = win;
-            crate::settings::update(|s| s.detected_window = win);
-        }
-        crate::settings::update(|s| s.base_url = normalized.clone());
-        format!(
-            "  ✓ Endpoint: {}\n\n",
-            crate::config::redact_url_credentials(&normalized)
+                cfg.context.max_budget_pct as usize
+            },
         )
-    }
-}
-
-fn cmd_stats(ctx: &CommandCtx) -> String {
-    let cfg = ctx.config.lock();
-    let hist = ctx.history.lock();
-    let tokens = ctx.tokens.lock();
-    let stats = tokens.stats();
-    let mut out = format!(
-        "  Model:    {}\n  Endpoint: {}\n  History:  {} messages\n  Dir:      {}\n  Tokens:   {} prompt + {} completion = {} total\n",
-        cfg.model.name,
-        cfg.model.base_url,
-        hist.len(),
-        ctx.cwd().display(),
-        stats.prompt,
-        stats.completion,
-        stats.total,
-    );
-    if let Some(tm) = &ctx.token_monitor {
-        out.push_str(&format!("  Monitor:  {}\n", tm.lock().format_short()));
-    }
-    out.push('\n');
-    out
-}
-
-fn cmd_tokens(ctx: &CommandCtx) -> String {
-    let mut out = String::new();
-    if let Some(tm) = &ctx.token_monitor {
-        let full = tm.lock().format_full();
-        for line in full.lines() {
-            out.push_str(&format!("  {line}\n"));
-        }
-    } else {
-        let s = ctx.tokens.lock().stats();
-        out.push_str(&format!(
-            "  prompt: {} | completion: {} | total: {} | calls: {} | cost: ${:.4}\n",
-            s.prompt, s.completion, s.total, s.calls, s.cost
-        ));
-    }
-    out.push('\n');
-    out
-}
-
-fn cmd_budget(ctx: &CommandCtx) -> String {
-    let (max_ctx, budget_pct) = {
-        let cfg = ctx.config.lock();
-        (cfg.context.detected_window.max(1) as usize, cfg.context.max_budget_pct as usize)
     };
-    let budget_pct = if budget_pct == 0 { 70 } else { budget_pct };
-    let max_budget = max_ctx * budget_pct / 100;
-
-    let current_est: usize = ctx
-        .history
-        .lock()
+    let hist = ctx.history.lock();
+    let msg_count = hist.len();
+    let current_est: usize = hist
         .iter()
         .map(|m| {
             let c = match m.get("content") {
@@ -268,22 +157,33 @@ fn cmd_budget(ctx: &CommandCtx) -> String {
             c.len().div_ceil(4)
         })
         .sum();
+    drop(hist);
 
-    let usage = current_est.checked_mul(100).and_then(|n| n.checked_div(max_budget)).unwrap_or(0);
+    let stats = ctx.tokens.lock().stats();
+    let max_budget = (max_ctx * budget_pct / 100).max(1);
+    let usage = current_est.saturating_mul(100) / max_budget;
     let filled = (usage / 5).min(20);
     let bar: String = "█".repeat(filled) + &"░".repeat(20 - filled);
 
-    let mut out = String::from("  Context Budget\n");
-    out.push_str(&format!("  Window:    {} tokens\n", max_ctx));
-    out.push_str(&format!("  Budget:    {} tokens ({}%)\n", max_budget, budget_pct));
-    out.push_str(&format!("  Used:      {} tokens (~{}%)\n", current_est, usage));
-    out.push_str(&format!("  [{}]\n", bar));
+    let mut out = format!(
+        "  itsy v{}\n  Model:    {} ({})\n  Endpoint: {}\n  Context:  ~{} / {} tokens ({}% of {}% budget) [{}]\n  History:  {} messages ({} prompt + {} completion = {} total)\n  Dir:      {}\n",
+        env!("CARGO_PKG_VERSION"),
+        model_name,
+        provider,
+        base_url,
+        current_est,
+        max_ctx,
+        usage,
+        budget_pct,
+        bar,
+        msg_count,
+        stats.prompt,
+        stats.completion,
+        stats.total,
+        ctx.cwd().display(),
+    );
     if let Some(tm) = &ctx.token_monitor {
-        let m = tm.lock().get_metrics();
-        out.push_str(&format!(
-            "  Compacts:  {} | Evictions: {}\n",
-            m.compactions, m.evictions
-        ));
+        out.push_str(&format!("  Monitor:  {}\n", tm.lock().format_short()));
     }
     out.push('\n');
     out
@@ -315,7 +215,6 @@ fn cmd_memory(ctx: &CommandCtx, rest: &[&str]) -> String {
             "  ✓ Memory cleared.\n\n".into()
         }
         "remember" => {
-            // /memory remember <type> <title> <content...>
             if rest.len() < 4 {
                 "  Usage: /memory remember <type> <title> <content>\n\n".into()
             } else {
@@ -368,168 +267,6 @@ fn cmd_compact(ctx: &CommandCtx) -> String {
     }
 }
 
-fn cmd_profile(ctx: &CommandCtx) -> String {
-    let (name, window) = {
-        let cfg = ctx.config.lock();
-        (cfg.model.name.clone(), cfg.context.detected_window)
-    };
-    let profile = get_profile(&name, window);
-    let routing = crate::settings::get().tool_routing.clone();
-    let mut out = String::from("  Model Profile\n");
-    out.push_str(&format!("  Model:     {}\n", name));
-    out.push_str(&format!(
-        "  Matched:   {}\n",
-        profile.matched_key.unwrap_or("none (using defaults)")
-    ));
-    out.push_str(&format!("  Context:   {} tokens\n", profile.context_length));
-    out.push_str(&format!("  Max out:   {} tokens\n", profile.max_output));
-    out.push_str(&format!("  Tools:     {}\n", profile.tool_format));
-    out.push_str(&format!("  Routing:   {}\n", routing));
-    if !profile.strengths.is_empty() {
-        out.push_str(&format!("  Strengths: {}\n", profile.strengths.join(", ")));
-    }
-    if !profile.weaknesses.is_empty() {
-        out.push_str(&format!("  Weak:      {}\n", profile.weaknesses.join(", ")));
-    }
-    out.push('\n');
-    out
-}
-
-fn cmd_trace(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let sub = rest.first().copied().unwrap_or("list");
-    let tr = match &ctx.trace {
-        Some(t) => t.clone(),
-        None => Arc::new(Mutex::new(TraceRecorder::new(ctx.cwd()))),
-    };
-    match sub {
-        "start" => {
-            let prompt = if rest.len() > 1 { rest[1..].join(" ") } else { String::new() };
-            let model = ctx.config.lock().model.name.clone();
-            let id = tr.lock().start(&prompt, &model);
-            format!("  ✓ Trace started: {id}\n\n")
-        }
-        "stop" => match tr.lock().stop() {
-            Some(t) => format!("  ✓ Trace stopped: {} ({} steps)\n\n", t.id, t.steps.len()),
-            None => "  No active trace.\n\n".into(),
-        },
-        "list" | "" => {
-            let traces = tr.lock().list();
-            if traces.is_empty() {
-                "  No traces recorded yet.\n  Traces are recorded automatically for each turn.\n\n".into()
-            } else {
-                let mut out = format!("  Traces ({}):\n", traces.len());
-                for t in traces.iter().take(15) {
-                    let tok = t.tokens.prompt + t.tokens.completion;
-                    let dur = t.duration_ms.unwrap_or(0);
-                    out.push_str(&format!(
-                        "    {} {} ({} steps, {} tok, {}ms)\n",
-                        t.id, t.prompt, t.steps, tok, dur
-                    ));
-                }
-                out.push('\n');
-                out
-            }
-        }
-        "replay" | "show" => {
-            let id = match rest.get(1) {
-                Some(i) => *i,
-                None => return "  Usage: /trace replay <id>\n\n".into(),
-            };
-            match tr.lock().load(id) {
-                Some(trace) => {
-                    let mut out = format!("  Trace {}\n", trace.id);
-                    let prompt_short: String = trace.prompt.chars().take(80).collect();
-                    out.push_str(&format!("  Prompt: {}\n", prompt_short));
-                    out.push_str(&format!("  Model:  {}\n", trace.model));
-                    out.push_str(&format!(
-                        "  Tokens: {}p + {}c\n",
-                        trace.tokens.prompt, trace.tokens.completion
-                    ));
-                    out.push_str("  Steps:\n");
-                    for step in &trace.steps {
-                        use crate::trace_recorder::TraceStep::*;
-                        match step {
-                            ToolCall { name, duration_ms, .. } => {
-                                out.push_str(&format!("    ⚙ {} ({}ms)\n", name, duration_ms));
-                            }
-                            Validation { file_path, passed, .. } => {
-                                let mark = if *passed { "✓" } else { "✗" };
-                                out.push_str(&format!("    {mark} validate {file_path}\n"));
-                            }
-                            ModelResponse { tool_calls, .. } => {
-                                let n = tool_calls.as_ref().map(|t| t.len()).unwrap_or(0);
-                                out.push_str(&format!("    ✎ model response ({n} tool calls)\n"));
-                            }
-                            ChatRequest { message_count, tool_count, .. } => {
-                                out.push_str(&format!(
-                                    "    → chat request ({message_count} msgs, {tool_count} tools)\n"
-                                ));
-                            }
-                            Classification { task_type, tool_category, confidence, .. } => {
-                                let cat = tool_category.as_deref().unwrap_or("·");
-                                out.push_str(&format!(
-                                    "    🧭 routed → task={task_type} cat={cat} (conf {confidence:.2})\n"
-                                ));
-                            }
-                            Error { scope, message, .. } => {
-                                out.push_str(&format!("    ✗ error [{scope}]: {message}\n"));
-                            }
-                        }
-                    }
-                    out.push('\n');
-                    out
-                }
-                None => format!("  Trace {id} not found.\n\n"),
-            }
-        }
-        "test" => {
-            let id = match rest.get(1) {
-                Some(i) => *i,
-                None => return "  Usage: /trace test <id>\n\n".into(),
-            };
-            match tr.lock().generate_test(id) {
-                Some(code) => {
-                    let out_path = ctx
-                        .cwd()
-                        .join(".test-workspace")
-                        .join(format!("trace_{id}.test.js"));
-                    if let Some(parent) = out_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    match std::fs::write(&out_path, code) {
-                        Ok(_) => format!("  ✓ Generated {}\n\n", out_path.display()),
-                        Err(e) => format!("  ✗ Failed to write: {e}\n\n"),
-                    }
-                }
-                None => format!("  Cannot generate test from trace {id}.\n\n"),
-            }
-        }
-        _ => "  /trace list           List recorded traces\n  /trace replay <id>    Show trace details\n  /trace test <id>      Generate test from trace\n  /trace start [prompt] Begin recording\n  /trace stop           Stop and save\n\n".into(),
-    }
-}
-
-async fn cmd_eval(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let suite = rest.first().copied().unwrap_or("classify_accuracy");
-    if let Err(e) = known_suite(suite) {
-        return format!("  {e}\n\n");
-    }
-    let cfg_snapshot = ctx.config.lock().clone();
-    let mut runner = EvalRunner::new(&cfg_snapshot);
-    let result = match suite {
-        "classify_accuracy" => runner.run_classify(),
-        // Other suites need a chat function — present a friendly message
-        // rather than wiring the full model client here.
-        other => {
-            return format!(
-                "  Suite '{other}' requires model integration.\n  Currently available offline: classify_accuracy.\n\n"
-            );
-        }
-    };
-    let mut out = format_results(&result);
-    out.push_str("\n\n");
-    out
-}
-
 fn cmd_diff(ctx: &CommandCtx) -> String {
     let cwd = ctx.cwd();
     let output = Command::new("git").args(["diff", "--stat"]).current_dir(&cwd).output();
@@ -552,145 +289,58 @@ fn cmd_diff(ctx: &CommandCtx) -> String {
     }
 }
 
-fn cmd_git(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let cwd = ctx.cwd();
-    if rest.is_empty() {
-        // Default: show full git diff context block via session::git_context.
-        match get_git_diff_context_full(&cwd, 100) {
-            Some(block) if !block.trim().is_empty() => format!("{block}\n"),
-            _ => "  /git status │ /git log │ /git diff │ /git commit -m \"msg\"\n\n".into(),
-        }
-    } else {
-        let args: Vec<&str> = rest.to_vec();
-        let output = Command::new("git").args(&args).current_dir(&cwd).output();
-        match output {
-            Ok(o) => {
-                let mut out = String::from_utf8_lossy(&o.stdout).into_owned();
-                if !o.status.success() {
-                    out.push_str(&String::from_utf8_lossy(&o.stderr));
-                }
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out
-            }
-            Err(e) => format!("  git error: {e}\n\n"),
-        }
-    }
-}
-
-fn cmd_files(ctx: &CommandCtx) -> String {
-    let cwd = ctx.cwd();
-    let output = Command::new("git").args(["ls-files"]).current_dir(&cwd).output();
-    match output {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let files: Vec<&str> = s.trim().lines().collect();
-            let mut out = format!("  Project files ({}):\n", files.len());
-            for f in files.iter().take(30) {
-                out.push_str(&format!("    {f}\n"));
-            }
-            if files.len() > 30 {
-                out.push_str(&format!("    ... ({} more)\n", files.len() - 30));
-            }
-            out.push('\n');
-            out
-        }
-        _ => {
-            let mut out = String::new();
-            if let Ok(entries) = std::fs::read_dir(&cwd) {
-                for entry in entries.flatten().take(20) {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    out.push_str(&format!("    {name}\n"));
-                }
-            }
-            out.push('\n');
-            out
-        }
-    }
-}
-
 fn cmd_undo(ctx: &CommandCtx, rest: &[&str]) -> String {
     let sub = rest.first().copied().unwrap_or("");
-    if sub == "all" {
-        let cwd = ctx.cwd();
-        return match Command::new("git").args(["checkout", "--", "."]).current_dir(&cwd).output() {
-            Ok(o) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
-            Ok(_) => "  Not a git repo (or git checkout failed).\n\n".into(),
-            Err(e) => format!("  ✗ {e}\n\n"),
-        };
-    }
-    cmd_rollback(ctx, rest)
-}
-
-fn cmd_share(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let hist = ctx.history.lock().clone();
-    if hist.is_empty() {
-        return "  No session to share.\n\n".into();
-    }
-    let model = ctx.config.lock().model.name.clone();
-    let title = hist
-        .iter()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
-        .map(|s| s.chars().take(40).collect::<String>())
-        .unwrap_or_default();
-    let session = json!({
-        "id": "tmp",
-        "title": title,
-        "messages": hist,
-        "model": model,
-        "createdAt": chrono::Utc::now().to_rfc3339(),
-    });
-
-    match rest.first().copied().unwrap_or("") {
-        "gist" => {
-            let result = export_to_gist(&session);
-            if result.success {
-                format!(
-                    "  ✓ Shared: {}\n\n",
-                    result.url.unwrap_or_else(|| "<no url>".into())
-                )
+    match sub {
+        "all" => {
+            let cwd = ctx.cwd();
+            match Command::new("git").args(["checkout", "--", "."]).current_dir(&cwd).output() {
+                Ok(o) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
+                Ok(_) => "  Not a git repo (or git checkout failed).\n\n".into(),
+                Err(e) => format!("  ✗ {e}\n\n"),
+            }
+        }
+        "save" | "checkpoint" => {
+            let snap = ctx
+                .snapshots
+                .clone()
+                .unwrap_or_else(|| Arc::new(SnapshotManager::new(ctx.cwd())));
+            let label = if rest.len() > 1 {
+                rest[1..].join(" ")
             } else {
-                format!(
-                    "  Failed: {}\n\n",
-                    result.error.unwrap_or_else(|| "unknown".into())
-                )
-            }
-        }
-        "json" | "html" | "markdown" | "md" => {
-            let fmt = match rest[0] {
-                "json" => ShareFormat::Json,
-                "html" => ShareFormat::Html,
-                _ => ShareFormat::Markdown,
+                "manual".to_string()
             };
-            let ts = chrono::Utc::now().timestamp_millis();
-            let out_path = ctx
-                .cwd()
-                .join(format!("itsy-session-{}.{}", ts, fmt.extension()));
-            match export_to_file(&session, &out_path, fmt) {
-                Ok(p) => format!("  ✓ Exported to {}\n\n", p.display()),
-                Err(e) => format!("  ✗ {e}\n\n"),
+            match snap.begin_with(&label) {
+                Some(id) => format!("  ✓ Saved snapshot {id} ({label})\n\n"),
+                None => "  Snapshots disabled (ITSY_SNAPSHOT=false).\n\n".into(),
             }
         }
-        "" => {
-            let out_path = ctx
-                .cwd()
-                .join(format!("itsy-session-{}.md", chrono::Utc::now().timestamp_millis()));
-            let body = export(&session, ShareFormat::Markdown);
-            match std::fs::write(&out_path, body) {
-                Ok(_) => format!("  ✓ Exported to {}\n\n", out_path.display()),
-                Err(e) => format!("  ✗ {e}\n\n"),
+        _ => {
+            let snap = match &ctx.snapshots {
+                Some(s) => s.clone(),
+                None => return "  Snapshot manager not wired up.\n\n".into(),
+            };
+            let reason = if rest.is_empty() {
+                "manual undo".to_string()
+            } else {
+                rest.join(" ")
+            };
+            let summary = snap.rollback_with(&reason);
+            if summary.checkpoint_id.is_empty() {
+                return "  No active snapshot to restore.\n\n".into();
             }
-        }
-        path => {
-            // Treat as output path; pick format by extension.
-            let out_path = ctx.cwd().join(path);
-            let fmt = ShareFormat::from_path(&out_path);
-            match export_to_file(&session, &out_path, fmt) {
-                Ok(p) => format!("  ✓ Exported to {}\n\n", p.display()),
-                Err(e) => format!("  ✗ {e}\n\n"),
+            let mut out = format!(
+                "  ✓ Restored snapshot {} ({}): restored {}, deleted {}\n",
+                summary.checkpoint_id, summary.label, summary.restored, summary.deleted
+            );
+            if !summary.errors.is_empty() {
+                out.push_str(&format!("  Errors: {}\n", summary.errors.len()));
             }
+            if !summary.skipped.is_empty() {
+                out.push_str(&format!("  Skipped: {}\n", summary.skipped.len()));
+            }
+            out.push('\n');
+            out
         }
     }
 }
@@ -811,7 +461,6 @@ fn cmd_skill(ctx: &CommandCtx, rest: &[&str]) -> String {
                 Some(n) => *n,
                 None => return "  Usage: /skill disable <name>\n\n".into(),
             };
-            // Drop any system message we injected for this skill.
             let tag = format!("[Skill: {name}]");
             let mut hist = ctx.history.lock();
             let before = hist.len();
@@ -861,46 +510,6 @@ fn cmd_skill(ctx: &CommandCtx, rest: &[&str]) -> String {
     }
 }
 
-fn cmd_plugin(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let pl = match &ctx.plugins {
-        Some(p) => p.clone(),
-        None => {
-            let mut loader = PluginLoader::new();
-            loader.load_all(&ctx.cwd());
-            Arc::new(Mutex::new(loader))
-        }
-    };
-    let sub = rest.first().copied().unwrap_or("list");
-    match sub {
-        "list" | "" => {
-            let plugins = pl.lock().list();
-            if plugins.is_empty() {
-                "  No plugins installed.\n  Drop manifests into .itsy/plugins/ to activate.\n\n".into()
-            } else {
-                let mut out = format!("  Plugins ({}):\n", plugins.len());
-                for p in &plugins {
-                    out.push_str(&format!(
-                        "    {} v{} — {}\n",
-                        p.name, p.version, p.description
-                    ));
-                    if !p.tools.is_empty() {
-                        out.push_str(&format!("      Tools: {}\n", p.tools.join(", ")));
-                    }
-                    if !p.commands.is_empty() {
-                        out.push_str(&format!("      Commands: {}\n", p.commands.join(", ")));
-                    }
-                }
-                out.push('\n');
-                out
-            }
-        }
-        "install" | "remove" => {
-            format!("  /plugin {sub} is unsupported in the Rust port — drop manifests directly into .itsy/plugins/\n\n")
-        }
-        _ => "  /plugin list   Show installed plugins\n\n".into(),
-    }
-}
-
 async fn cmd_update(rest: &[&str]) -> String {
     let current = env!("CARGO_PKG_VERSION");
     let install = rest.first().copied() == Some("install");
@@ -936,115 +545,28 @@ async fn cmd_update(rest: &[&str]) -> String {
     }
 }
 
-fn cmd_web(rest: &[&str]) -> String {
-    match rest.first().copied() {
-        Some("on") | Some("enable") => {
-            crate::settings::update(|s| s.web_browse = true);
-            "  ✓ Web browsing enabled.\n\n".into()
-        }
-        Some("off") | Some("disable") => {
-            crate::settings::update(|s| s.web_browse = false);
-            "  ✓ Web browsing disabled.\n\n".into()
-        }
-        _ => {
-            let current = crate::settings::get().web_browse;
-            format!("  Web browsing: {current}\n  /web on | /web off\n\n")
-        }
-    }
-}
-
-fn cmd_auto_approve(rest: &[&str]) -> String {
-    match rest.first().copied() {
-        Some("on") | Some("enable") => {
-            crate::settings::update(|s| s.auto_approve = true);
-            "  ✓ Auto-approve enabled.\n\n".into()
-        }
-        Some("off") | Some("disable") => {
-            crate::settings::update(|s| s.auto_approve = false);
-            "  ✓ Auto-approve disabled.\n\n".into()
-        }
-        _ => {
-            let current = crate::settings::get().auto_approve;
-            format!("  Auto-approve: {current}\n  /auto-approve on | /auto-approve off\n\n")
-        }
-    }
-}
-
-fn cmd_checkpoint(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let snap = match &ctx.snapshots {
-        Some(s) => s.clone(),
-        None => {
-            // Construct an ad-hoc manager rooted at cwd if none was wired up.
-            Arc::new(SnapshotManager::new(ctx.cwd()))
-        }
-    };
-    let label = if rest.is_empty() { "manual".to_string() } else { rest.join(" ") };
-    match snap.begin_with(&label) {
-        Some(id) => format!("  ✓ Checkpoint {id} ({label})\n\n"),
-        None => "  Snapshots disabled (ITSY_SNAPSHOT=false).\n\n".into(),
-    }
-}
-
-fn cmd_rollback(ctx: &CommandCtx, rest: &[&str]) -> String {
-    let snap = match &ctx.snapshots {
-        Some(s) => s.clone(),
-        None => return "  Snapshot manager not wired up.\n\n".into(),
-    };
-    let reason = if rest.is_empty() { "manual rollback".to_string() } else { rest.join(" ") };
-    let summary = snap.rollback_with(&reason);
-    if summary.checkpoint_id.is_empty() {
-        return "  No active checkpoint to roll back.\n\n".into();
-    }
-    let mut out = format!(
-        "  ✓ Rolled back checkpoint {} ({}): restored {}, deleted {}\n",
-        summary.checkpoint_id, summary.label, summary.restored, summary.deleted
-    );
-    if !summary.errors.is_empty() {
-        out.push_str(&format!("  Errors: {}\n", summary.errors.len()));
-    }
-    if !summary.skipped.is_empty() {
-        out.push_str(&format!("  Skipped: {}\n", summary.skipped.len()));
-    }
-    out.push('\n');
-    out
-}
-
 fn help_text() -> String {
-    "
-  Commands
+    format!(
+        "
+  itsy v{} · Commands
   ─────────────────────────────────────
-  /config              Open settings & provider panel (Ctrl+, in TUI)
-  /model [name]        Show or switch model (no arg → fetch list from endpoint)
-  /endpoint [preset|url]  Show or switch provider preset / API endpoint
-  /stats               Session stats (model, history, tokens)
-  /tokens              Detailed token usage report
-  /budget              Show context window budget
-  /memory [list|clear|stats]
-  /memory remember <type> <title> <content>
-  /memory forget <id>
-  /compact             Trim conversation history
-  /profile             Show resolved model profile
-  /trace [list|start|stop|replay <id>|test <id>]
-  /eval <suite>        Run an evaluation suite (offline: classify_accuracy)
-  /diff                Git diff summary
-  /git <cmd...>        Run a git command
-  /files               List project files
-  /undo [id|list|all]  Per-edit undo stack
-  /share [gist|json|html|md|<path>]
+  /config              Open settings & provider panel (Ctrl+, / Alt+, / F2)
+  /model [name]        List available models or switch active model
+  /status              Version, model, context usage, and session stats
+  /clear               Reset conversation history
+  /compact             Trim conversation history to free context
   /sessions [list|resume <id>|new]
-  /skill / /skills [list|enable <name>|disable <name>|add <name>|remove <name>]
-  /plugin / /plugins [list]
-  /web [on|off]        Toggle web browsing
-  /auto-approve [on|off]   Toggle auto-approve
-  /checkpoint [label]  Manual snapshot
-  /rollback [reason]   Restore last snapshot
-  /update [install]    Check for or install updates
-  /clear               Reset entire session
-  /version             Show itsy version
+  /undo [save [label]|all]  Restore or save a file snapshot
+  /diff                Show git diff summary
+  /memory [list|remember|forget|clear|stats]
+  /skill [list|enable|disable|add|remove]
+  /record [start|stop|note|status|list]  Record session for bug reports
+  /update [install]    Check for or install updates (Ctrl+U)
+  /help                Show this help
   /quit                Exit itsy
-  /help                This screen
-"
-    .into()
+",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 #[cfg(test)]
@@ -1056,18 +578,47 @@ mod tests {
             ContextConfig, GitConfig, ModelConfig, ToolsConfig, TuiConfig,
         };
         Config {
-            model: ModelConfig { provider: "openai".into(), name: "test-model".into(), base_url: "http://localhost:1234/v1".into(), timeout: 60, api_key: None },
-            context: ContextConfig { max_budget_pct: 70, detected_window: 32_768, working_memory_tokens: 8192, summary_threshold: 8000 },
-            tools: ToolsConfig { bash_timeout: 30, tool_routing: "direct".into(), web_browse: false, shell_persist: true, shell_contain: false, rtk: true },
-            tui: TuiConfig { show_token_usage: false, auto_approve: false, theme: "dark".into(), classic: false },
+            model: ModelConfig {
+                provider: "ollama".into(),
+                name: "test-model".into(),
+                base_url: "http://localhost:1234/v1".into(),
+                timeout: 60,
+                api_key: None,
+            },
+            context: ContextConfig {
+                max_budget_pct: 70,
+                detected_window: 32_768,
+                working_memory_tokens: 8192,
+                summary_threshold: 8000,
+            },
+            tools: ToolsConfig {
+                bash_timeout: 30,
+                tool_routing: "direct".into(),
+                web_browse: false,
+                shell_persist: true,
+                shell_contain: false,
+                rtk: true,
+            },
+            tui: TuiConfig {
+                show_token_usage: false,
+                auto_approve: false,
+                theme: "adaptive".into(),
+                classic: false,
+            },
             git: GitConfig { auto_commit: false },
-            features: Default::default(), models: None,
-            limits: Default::default(), security: Default::default(),
-            diff: Default::default(), filetree: Default::default(),
-            snapshots: Default::default(), code_graph: Default::default(),
-            tests: Default::default(), traces: Default::default(),
+            features: Default::default(),
+            models: None,
+            limits: Default::default(),
+            security: Default::default(),
+            diff: Default::default(),
+            filetree: Default::default(),
+            snapshots: Default::default(),
+            code_graph: Default::default(),
+            tests: Default::default(),
+            traces: Default::default(),
             dedup: Default::default(),
-            plugins: Default::default(), diag: Default::default(),
+            plugins: Default::default(),
+            diag: Default::default(),
             updates: Default::default(),
             second_opinion: Default::default(),
         }
@@ -1084,14 +635,11 @@ mod tests {
             token_monitor: None,
             sessions: None,
             snapshots: None,
-            trace: None,
             skills: None,
-            plugins: None,
         };
         (ctx, dir)
     }
 
-    /// Quit aliases all map to CommandResult::Quit.
     #[tokio::test]
     async fn quit_aliases_terminate() {
         let (ctx, _d) = min_ctx();
@@ -1101,7 +649,6 @@ mod tests {
         }
     }
 
-    /// /clear empties the history.
     #[tokio::test]
     async fn clear_empties_history() {
         let (ctx, _d) = min_ctx();
@@ -1109,33 +656,32 @@ mod tests {
         ctx.history.lock().push(serde_json::json!({"role":"assistant","content":"ok"}));
         let r = handle_command("/clear", &ctx).await.unwrap();
         assert!(matches!(r, CommandResult::Print(_)));
-        assert!(ctx.history.lock().is_empty(), "history must be empty after /clear");
+        assert!(ctx.history.lock().is_empty());
     }
 
-    /// /help returns the help screen with known commands listed.
     #[tokio::test]
-    async fn help_lists_commands() {
+    async fn help_lists_core_commands() {
         let (ctx, _d) = min_ctx();
         let r = handle_command("/help", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!("/help should print"); };
-        for cmd in ["/model", "/endpoint", "/stats", "/tokens", "/budget", "/memory",
-                    "/compact", "/profile", "/trace", "/diff", "/git", "/files",
-                    "/undo", "/sessions", "/help", "/quit"] {
+        for cmd in [
+            "/config", "/model", "/status", "/clear", "/compact",
+            "/sessions", "/undo", "/diff", "/memory", "/skill",
+            "/record", "/update", "/help", "/quit",
+        ] {
             assert!(text.contains(cmd), "/help must mention {cmd}");
         }
     }
 
-    /// Unknown commands give a helpful error pointing to /help.
     #[tokio::test]
     async fn unknown_command_steers_to_help() {
         let (ctx, _d) = min_ctx();
         let r = handle_command("/banana", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
         assert!(text.to_lowercase().contains("unknown"));
-        assert!(text.contains("/help"), "must steer the user to /help");
+        assert!(text.contains("/help"));
     }
 
-    /// Empty input falls through (no head matches).
     #[tokio::test]
     async fn empty_input_does_not_panic() {
         let (ctx, _d) = min_ctx();
@@ -1143,270 +689,67 @@ mod tests {
         assert!(matches!(r, CommandResult::Print(_)));
     }
 
-    /// `/endpoint` with no args shows current.
     #[tokio::test]
-    async fn endpoint_shows_current_when_no_arg() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/endpoint", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("Current:"));
-        assert!(text.contains("http://localhost:1234/v1"));
-    }
-
-    /// `/endpoint <url>` sets the new endpoint.
-    #[tokio::test]
-    async fn endpoint_with_arg_updates_config() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/endpoint http://example.com/v2", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("http://example.com/v2"));
-        assert_eq!(ctx.config.lock().model.base_url, "http://example.com/v2",
-            "config must be updated in place");
-    }
-
-    /// `/stats` reports model, endpoint, and history length.
-    #[tokio::test]
-    async fn stats_reports_session_state() {
+    async fn status_reports_version_model_context_and_history() {
         let (ctx, _d) = min_ctx();
         ctx.history.lock().push(serde_json::json!({"role":"user","content":"hi"}));
-        let r = handle_command("/stats", &ctx).await.unwrap();
+        let r = handle_command("/status", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
+        assert!(text.contains(env!("CARGO_PKG_VERSION")));
         assert!(text.contains("test-model"));
         assert!(text.contains("localhost:1234"));
-        assert!(text.contains("1 messages") || text.contains("1\n"));
+        assert!(text.contains("1 messages"));
+        assert!(text.contains("█") || text.contains("░"));
     }
 
-    /// `/budget` produces a visual bar showing context utilisation.
     #[tokio::test]
-    async fn budget_shows_token_bar() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/budget", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("Window:"));
-        assert!(text.contains("Budget:"));
-        assert!(text.contains("Used:"));
-        // Bar uses block chars.
-        assert!(text.contains("█") || text.contains("░"),
-            "must include a progress bar; got {text:?}");
-    }
-
-    /// `/memory list` with empty store reports no entries.
-    #[tokio::test]
-    async fn memory_list_on_empty_store() {
+    async fn memory_list_stats_and_remember() {
         let (ctx, _d) = min_ctx();
         let r = handle_command("/memory list", &ctx).await.unwrap();
+        assert!(matches!(r, CommandResult::Print(s) if !s.is_empty()));
+
+        let r = handle_command("/memory remember decision rust_port we_chose_rust", &ctx)
+            .await
+            .unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
-        // Either reports empty or shows headers — just no panic.
-        assert!(!text.is_empty());
+        assert!(text.contains("Remembered"));
+
+        let r = handle_command("/memory stats", &ctx).await.unwrap();
+        assert!(matches!(r, CommandResult::Print(s) if s.contains("1 objects")));
     }
 
-    /// `/web on` and `/web off` flip the setting.
     #[tokio::test]
-    async fn web_toggle_flips_setting() {
-        let (ctx, _d) = min_ctx();
-        let _ = handle_command("/web off", &ctx).await.unwrap();
-        let _ = handle_command("/web on", &ctx).await.unwrap();
-        // Hard to assert exact setting without exposing it; just no panic + non-empty result.
-        let r = handle_command("/web", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(!text.is_empty());
-    }
-
-    // ── /compact ──────────────────────────────────────────────────────────
-
-    /// `/compact` is a no-op on short histories.
-    #[tokio::test]
-    async fn compact_noop_on_short_history() {
+    async fn compact_noop_on_short_and_trims_long_history() {
         let (ctx, _d) = min_ctx();
         for i in 0..5 {
             ctx.history.lock().push(serde_json::json!({"role":"user","content":format!("msg{i}")}));
         }
         let r = handle_command("/compact", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("nothing to compact") || text.contains("5"));
-        // History unchanged.
+        assert!(text.contains("nothing to compact"));
         assert_eq!(ctx.history.lock().len(), 5);
-    }
 
-    /// `/compact` trims to last 6 when history exceeds threshold.
-    #[tokio::test]
-    async fn compact_trims_long_history() {
-        let (ctx, _d) = min_ctx();
-        for i in 0..20 {
+        for i in 5..20 {
             ctx.history.lock().push(serde_json::json!({"role":"user","content":format!("msg{i}")}));
         }
         let r = handle_command("/compact", &ctx).await.unwrap();
         let CommandResult::Print(text) = r else { panic!(); };
         assert!(text.contains("Removed"));
-        assert_eq!(ctx.history.lock().len(), 6, "must keep exactly the last 6");
-        // The kept ones should be the LAST 6 (msg14..msg19).
-        let kept = ctx.history.lock();
-        let last_content = kept.last().unwrap()["content"].as_str().unwrap().to_string();
-        assert_eq!(last_content, "msg19");
+        assert_eq!(ctx.history.lock().len(), 6);
+        assert_eq!(ctx.history.lock().last().unwrap()["content"], "msg19");
     }
 
-    // ── /profile ───────────────────────────────────────────────────────────
-
-    /// `/profile` shows the model + context window.
     #[tokio::test]
-    async fn profile_shows_model_info() {
+    async fn skill_list_and_alias_work() {
         let (ctx, _d) = min_ctx();
-        let r = handle_command("/profile", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("Model Profile") || text.contains("Model:"));
-        assert!(text.contains("test-model"));
-        assert!(text.contains("Context:") || text.contains("tokens"));
+        assert!(matches!(handle_command("/skill list", &ctx).await.unwrap(), CommandResult::Print(_)));
+        assert!(matches!(handle_command("/skills", &ctx).await.unwrap(), CommandResult::Print(_)));
     }
 
-    // ── /trace ─────────────────────────────────────────────────────────────
-
-    /// `/trace list` on empty trace recorder shows the no-trace message.
     #[tokio::test]
-    async fn trace_list_empty_is_helpful() {
+    async fn sessions_and_diff_handle_empty_state() {
         let (ctx, _d) = min_ctx();
-        let r = handle_command("/trace list", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        // Either no traces yet, or some are listed — both OK; just no panic + non-empty.
-        assert!(!text.is_empty());
-    }
-
-    /// `/trace replay` without an id prompts for usage.
-    #[tokio::test]
-    async fn trace_replay_without_id_shows_usage() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/trace replay", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("Usage") || text.contains("<id>"));
-    }
-
-    // ── /memory ────────────────────────────────────────────────────────────
-
-    /// `/memory stats` returns the current state.
-    #[tokio::test]
-    async fn memory_stats_returns_state() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/memory stats", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(!text.is_empty());
-    }
-
-    /// `/memory remember` requires arguments.
-    #[tokio::test]
-    async fn memory_remember_requires_args() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/memory remember", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        // Must give the user some kind of usage hint or accept-and-fail; non-empty.
-        assert!(!text.is_empty());
-    }
-
-    /// `/memory remember decision <title> <content>` adds an entry.
-    #[tokio::test]
-    async fn memory_remember_adds_entry() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/memory remember decision rust_port we_chose_rust",
-            &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(text.contains("✓") || text.to_lowercase().contains("remembered")
-                || text.to_lowercase().contains("saved"),
-            "expected success-ish text; got {text:?}");
-    }
-
-    // ── /skill ─────────────────────────────────────────────────────────────
-
-    /// `/skill list` works even with no skills loaded.
-    #[tokio::test]
-    async fn skill_list_works_empty() {
-        let (ctx, _d) = min_ctx();
-        // skills field is None in min_ctx; the handler should still print something.
-        let r = handle_command("/skill list", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(!text.is_empty());
-    }
-
-    /// `/skills` alias produces the same result as `/skill`.
-    #[tokio::test]
-    async fn skills_alias_works() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/skills", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    // ── /plugin ────────────────────────────────────────────────────────────
-
-    /// `/plugin list` works with no plugins loaded.
-    #[tokio::test]
-    async fn plugin_list_works_empty() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/plugin list", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(!text.is_empty());
-    }
-
-    /// `/plugins` alias dispatches to the same handler.
-    #[tokio::test]
-    async fn plugins_alias_works() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/plugins", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    // ── /auto-approve ──────────────────────────────────────────────────────
-
-    /// `/auto-approve on` and `/auto-approve off` accept toggles.
-    #[tokio::test]
-    async fn auto_approve_toggle_responds() {
-        let (ctx, _d) = min_ctx();
-        for cmd in ["/auto-approve on", "/auto-approve off", "/auto-approve"] {
-            let r = handle_command(cmd, &ctx).await.unwrap();
-            assert!(matches!(r, CommandResult::Print(_)),
-                "{cmd} must respond, not Quit");
-        }
-    }
-
-    // ── /tokens ────────────────────────────────────────────────────────────
-
-    /// `/tokens` reports token state even when zero.
-    #[tokio::test]
-    async fn tokens_reports_zero_state() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/tokens", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        // Mentions tokens/calls/cost in some form.
-        assert!(text.contains("token") || text.contains("call") || text.contains("cost")
-                || text.contains("prompt"),
-            "must report token state; got {text:?}");
-    }
-
-    // ── /sessions ──────────────────────────────────────────────────────────
-
-    /// `/sessions list` with no session store still produces output (no panic).
-    #[tokio::test]
-    async fn sessions_list_handles_no_store() {
-        let (ctx, _d) = min_ctx();
-        // ctx.sessions is None.
-        let r = handle_command("/sessions list", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
-    }
-
-    // ── /files ─────────────────────────────────────────────────────────────
-
-    /// `/files` produces a non-empty listing.
-    #[tokio::test]
-    async fn files_lists_directory() {
-        let (ctx, dir) = min_ctx();
-        std::fs::write(dir.path().join("a.txt"), "hi").unwrap();
-        std::fs::write(dir.path().join("b.rs"), "fn main(){}").unwrap();
-        let r = handle_command("/files", &ctx).await.unwrap();
-        let CommandResult::Print(text) = r else { panic!(); };
-        assert!(!text.is_empty());
-    }
-
-    /// `/diff` works in a non-git directory (just no diff to show).
-    #[tokio::test]
-    async fn diff_in_non_git_dir_does_not_panic() {
-        let (ctx, _d) = min_ctx();
-        let r = handle_command("/diff", &ctx).await.unwrap();
-        assert!(matches!(r, CommandResult::Print(_)));
+        assert!(matches!(handle_command("/sessions list", &ctx).await.unwrap(), CommandResult::Print(_)));
+        assert!(matches!(handle_command("/diff", &ctx).await.unwrap(), CommandResult::Print(_)));
     }
 }

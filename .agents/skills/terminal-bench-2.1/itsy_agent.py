@@ -179,15 +179,14 @@ class ItsyAgent(BaseInstalledAgent):
             f"--model={shlex.quote(model)}",
             f"--endpoint={shlex.quote(base_url)}",
             "--provider=ollama",
-            f"--context-window={shlex.quote(context_window)}",
             "--auto-approve",
             "--classic",
-            "--non-interactive",
-            "--bash-timeout=60",
-            "--request-timeout-ms=150000",
-            f"--thinking-budget={shlex.quote(thinking_budget)}",
+            f"--set=detected_window={shlex.quote(context_window)}",
+            "--set=bash_timeout=60",
+            "--set=request_timeout_ms=150000",
+            f"--set=thinking_budget={shlex.quote(thinking_budget)}",
             "--set=features.clarifier=false",
-            f"--max-tool-calls-per-turn={shlex.quote(max_tool_calls)}",
+            f"--set=max_tool_calls_per_turn={shlex.quote(max_tool_calls)}",
         ]
         timeout_prefix = (
             f"timeout -k 10 {trial_timeout} " if trial_timeout > 0 else ""

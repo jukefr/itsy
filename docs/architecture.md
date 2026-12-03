@@ -34,7 +34,7 @@ crates/itsy/src/
 - **KV-cache friendly prompts**: Static instructions stay in the invariant system prompt while dynamic memory, skills, and git context attach to the outgoing user turn so local inference engines keep prompt-cache hits high.
 - **Fast zero-LLM verification**: `verification.rs` detects native project test/build commands (`cargo test`, `pytest`, `go test`, `npm test`, `make`) automatically without spending extra LLM round-trips on heavyweight multi-agent contract loops.
 - **Loop and spiral protection**: Duplicate tool calls, stale re-reads, repeated identical responses, and failing patch/bash spirals are caught early and steered toward recovery.
-- **Read-before-write safety and snapshots**: Edits require reading the target file first, and pre-edit snapshots allow instant rollback with `/undo` or `/rollback`.
+- **Read-before-write safety and snapshots**: Edits require reading the target file first, and pre-edit snapshots allow instant rollback with `/undo`.
 
 ## Origin and attribution
 

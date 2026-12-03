@@ -32,32 +32,21 @@
 
 ## Slash commands
 
+Provider/endpoint switching, context window, themes, web browse, auto-approve, and thinking budget live in `Ctrl+,` (`/config`).
+
 | Command | Description |
 | --- | --- |
-| `/config` (`/settings`) | Open the interactive Settings & Provider panel |
+| `/config` (`/settings`) | Open the interactive Settings & Provider panel (`Ctrl+,`) |
 | `/model [name]` | List available models from the active endpoint, or switch models |
-| `/endpoint [preset\|url]` | Switch to a provider preset (`ollama`, `lmstudio`, `llamacpp`, `vllm`, ...) or custom URL |
+| `/status` | Show version, model/provider, context window usage bar, and session stats |
 | `/clear` | Clear current conversation history |
 | `/compact` | Compact conversation history to free context budget |
-| `/undo` | Restore the previous file snapshot |
-| `/checkpoint [label]` | Create a manual file snapshot |
-| `/rollback [reason]` | Restore the latest snapshot |
+| `/sessions [list\|resume\|new]` | List or resume saved conversations |
+| `/undo [save [label]\|all]` | Restore the previous file snapshot, save a checkpoint, or revert git changes |
 | `/diff` | Show a git diff summary for the repository |
-| `/git <args...>` | Run a git subcommand |
-| `/files` | List files in the working directory |
 | `/memory [list\|clear\|stats\|remember\|forget]` | Inspect or manage persistent project memory |
 | `/skill [list\|enable\|disable\|add\|remove]` | Manage reusable markdown skills |
-| `/plugin [list]` | Show loaded plugins |
-| `/sessions [list\|resume\|new]` | List or resume saved conversations |
-| `/stats`, `/tokens`, `/budget` | Inspect token counts, context window usage, and session stats |
-| `/profile` | Show resolved model capability profile |
-| `/trace [list\|start\|stop\|replay]` | Inspect execution traces |
-| `/eval <suite>` | Run built-in evaluation suites |
-| `/share [json\|html\|md\|<path>]` | Export the current conversation |
-| `/web [on\|off]` | Toggle `web_search` and `web_fetch` tools |
-| `/auto-approve [on\|off]` | Toggle automatic tool approval |
-| `/update [install]` | Check GitHub Releases or open update confirmation popup |
 | `/record [start\|stop\|note\|status\|list]` | Record session trace (`● REC`) for bug reports |
-| `/version` | Print the installed version |
-| `/help` (`/?`) | Show all slash commands |
+| `/update [install]` | Check GitHub Releases or open update confirmation popup |
+| `/help` (`/?`) | Show commands and shortcuts |
 | `/quit` (`/q`) | Exit `itsy` |

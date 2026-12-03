@@ -27,17 +27,17 @@ Ollama's `/api/show` reports the model's theoretical GGUF architecture ceiling (
 
 1. On startup, `itsy` probes Ollama's `/api/ps` endpoint to read the active runtime `context_length` of the loaded model (for example `32768`).
 2. If the model is not yet loaded, `itsy` checks explicit `num_ctx` overrides in `/api/show`, checks `OLLAMA_CONTEXT_LENGTH` in the environment, and falls back to `32768` for Ollama endpoints instead of assuming 128k.
-3. You can always pin an exact context size via `--context-window 32768` or inside `Ctrl+,` (`/config`).
+3. You can always pin an exact context size inside `Ctrl+,` (`/config`) or via `--set detected_window=32768`.
 
 Quick start with Ollama:
 
 ```bash
-itsy --provider ollama --model mimo-v2.6:latest --context-window 32768
+itsy --provider ollama --model mimo-v2.6:latest
 ```
 
 ## LM Studio, llama.cpp, and vLLM
 
-Switch providers from the CLI or inside the TUI using preset names:
+Switch providers from the CLI or inside the TUI via `Ctrl+,` (`/config`):
 
 ```bash
 # CLI
@@ -46,10 +46,7 @@ itsy --provider llamacpp --model local-model
 itsy --provider vllm --model Qwen/Qwen3-32B
 
 # Inside the TUI
-/endpoint ollama
-/endpoint lmstudio
-/endpoint llamacpp
-/model
+# Press Ctrl+, (or run /config) to pick a preset, or run /model to switch models
 ```
 
 ## Cloud providers

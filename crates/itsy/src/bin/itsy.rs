@@ -19,7 +19,6 @@ use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
 use itsy::runtime::agent_loop::{AgentSession, AgentSessionReadOnly, AgentSessionShared, AgentSessionMutable, GuardAction};
 use itsy::commands::{handle_command, CommandCtx, CommandResult};
 use itsy::config::{check_endpoint, load_config, load_dotenv, Config, Flags};
-use itsy::eval_runner::{format_results, known_suite, EvalRunner};
 use itsy::executor::{execute_tool, ExecCtx};
 use itsy::governor::{
     classify_task, pick_decompose_strategy, ToolScorer, VerificationHistory,
@@ -29,8 +28,7 @@ use itsy::governor::early_stop::EarlyStopDetector;
 use itsy::mcp_bridge::McpBridge;
 use itsy::memory::MemoryStore;
 use itsy::model_client::{
-    build_system_prompt, chat_completion, run_validation, stream_final_response,
-    ChatContext,
+    chat_completion, run_validation, stream_final_response, ChatContext,
 };
 use itsy::plugins::loader::PluginLoader;
 use itsy::plugins::skills::SkillManager;
@@ -100,105 +98,44 @@ struct PendingRecordStart {
 #[command(
     name = "itsy",
     version,
-    about = "Rust terminal coding agent with a fullscreen TUI for local LLMs"
+    about = "Rust terminal coding agent with a fullscreen TUI for local LLMs",
+    after_help = "Subcommands:\n  itsy record [list | inspect <file>]  Record a redacted session trace for GitHub bug reports\n\nConfigure providers, models, context window, and themes inside the TUI with Ctrl+, (or `itsy --init`)."
 )]
 struct Cli {
-    /// Model name
+    /// Model name (overrides config)
     #[arg(long)]
     model: Option<String>,
-    /// Provider (openai-compatible by default)
+    /// Provider preset (ollama, lmstudio, llamacpp, vllm, jan, openrouter, openai, anthropic, deepseek)
     #[arg(long)]
     provider: Option<String>,
-    /// Endpoint base URL (or preset: ollama, lmstudio, llamacpp, vllm, openrouter, openai, anthropic, deepseek)
+    /// API endpoint URL or provider preset (overrides config)
     #[arg(long)]
     endpoint: Option<String>,
-    /// Override detected context window in tokens (e.g. 32768 for Ollama 32k)
-    #[arg(long, value_name = "TOKENS")]
-    context_window: Option<u32>,
-    /// Single prompt for non-interactive mode
+    /// Run a single prompt non-interactively and exit
     #[arg(short = 'p', long)]
     prompt: Option<String>,
-    /// Use the classic line-based TUI
-    #[arg(long)]
-    classic: bool,
-    /// Verbose tool output
-    #[arg(short = 'v', long)]
-    verbose: bool,
-    /// Print system prompt and exit
-    #[arg(long)]
-    print_system_prompt: bool,
-    /// Run interactive setup wizard
-    #[arg(long)]
-    init: bool,
-    /// Check GitHub Releases for a newer version of itsy and exit
-    #[arg(long)]
-    check_update: bool,
-    /// Download and install the latest release of itsy and exit
-    #[arg(long)]
-    update: bool,
-    /// Run an eval suite (classify_accuracy, tool_selection, response_quality)
-    #[arg(long, value_name = "SUITE")]
-    eval: Option<String>,
-    /// Start in MCP server mode (JSON-RPC over stdio)
-    #[arg(long)]
-    mcp: bool,
-    /// Treat as non-interactive: read prompt from stdin if not given via -p
-    #[arg(long = "non-interactive", short = 'n')]
-    non_interactive: bool,
-    /// Resume the most recent session, if any
+    /// Resume the most recent session for this directory
     #[arg(long)]
     resume: bool,
-
-    // ── runtime knobs (override the persisted config) ────────────────
-    /// Auto-approve every tool call (skip the y/n prompt).
+    /// Auto-approve tool calls without prompting
     #[arg(long)]
     auto_approve: bool,
-    /// Hard cap on tool calls in a single turn. Default 250.
-    #[arg(long, value_name = "N")]
-    max_tool_calls_per_turn: Option<u32>,
-    /// Max output tokens passed to the chat-completion request.
-    /// 0 = auto (thinking_budget + 4k). Default 0.
-    #[arg(long, value_name = "N")]
-    max_output_tokens: Option<u32>,
-    /// Reasoning-token budget per turn. 0 = per-task heuristic.
-    #[arg(long, value_name = "N")]
-    thinking_budget: Option<u32>,
-    /// Per-request chat-completion timeout in ms. Default 120000.
-    #[arg(long, value_name = "MS")]
-    request_timeout_ms: Option<u64>,
-    /// Bash command timeout in seconds. Default 30.
-    #[arg(long, value_name = "SECS")]
-    bash_timeout: Option<u32>,
-    /// Tool routing mode (direct, two_stage, auto). Default direct.
-    #[arg(long, value_name = "MODE")]
-    tool_routing: Option<String>,
-    /// Allow read/write tools to touch absolute paths outside the
-    /// project root. Sensitive paths are still blocked.
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    allow_outside_paths: Option<bool>,
-    /// Enable web_search / web_fetch tools.
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    web_browse: Option<bool>,
-    /// Use a persistent shell so `cd` etc. stick across calls.
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    shell_persist: Option<bool>,
-    /// Pick a built-in model profile by name.
-    #[arg(long, value_name = "NAME")]
-    profile: Option<String>,
-    /// Override an arbitrary setting in `key=value` form. Repeatable.
-    /// Keys are dotted paths into the [`crate::settings`] struct
-    /// (e.g. `--set dedup.enabled=false`, `--set features.reviewer=true`).
+    /// Use the line-based REPL instead of the fullscreen TUI
+    #[arg(long)]
+    classic: bool,
+    /// Open the first-run Quick Setup wizard
+    #[arg(long)]
+    init: bool,
+    /// Check GitHub Releases and install the latest version
+    #[arg(long)]
+    update: bool,
+    /// Run as an MCP JSON-RPC 2.0 server over stdio
+    #[arg(long)]
+    mcp: bool,
+    /// Override any setting for this run in `key=value` form (repeatable)
     #[arg(long = "set", value_name = "KEY=VALUE")]
     set_overrides: Vec<String>,
-
-    /// Model name for second-opinion calls (evaluator, future analysis). Defaults to main model.
-    #[arg(long, value_name = "MODEL")]
-    second_opinion_model: Option<String>,
-    /// Endpoint URL for second-opinion calls. Defaults to main endpoint.
-    #[arg(long, value_name = "URL")]
-    second_opinion_endpoint: Option<String>,
-
-    /// Positional prompt (anything not consumed by --prompt/-p)
+    /// Positional prompt (runs non-interactively)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     positional: Vec<String>,
 }
@@ -1732,84 +1669,6 @@ async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentS
     build_tool_text_result(id, &result_text)
 }
 
-// ── Eval mode ────────────────────────────────────────────────────────────────
-
-async fn run_eval(config: &Config, suite_name: &str) -> i32 {
-    let name = match known_suite(suite_name) {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("  \x1b[31m✗ {e}\x1b[0m");
-            return 2;
-        }
-    };
-    println!("\n  Running evaluation: {name}\n");
-    let mut runner = EvalRunner::new(config);
-    let result = match name {
-        "classify_accuracy" => runner.run_classify(),
-        "tool_selection" => {
-            runner
-                .run_tool_selection(|cfg, input| {
-                    let cfg = cfg.clone();
-                    let input = input.to_string();
-                    async move {
-                        let conv = vec![json!({"role": "user", "content": input})];
-                        let chat_ctx = ChatContext {
-                            model_name: &cfg.model.name,
-                            base_url: &cfg.model.base_url,
-                            api_key: cfg.model.api_key.clone(),
-                            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
-                            temp_adapt: cfg.features.temp_adapt,
-                            conversation: &conv,
-                            tools: get_all_tools(&cfg, None, &ToolDeps::default()),
-                            current_task_type: None,
-                            system_prompt: build_system_prompt(&cfg, "", "", "", None),
-                            force_disable_thinking: false,
-                        };
-                        let data = chat_completion(&chat_ctx).await?;
-                        let calls = data.pointer("/choices/0/message/tool_calls")?.as_array()?;
-                        let first = calls.first()?;
-                        first
-                            .pointer("/function/name")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    }
-                })
-                .await
-        }
-        "response_quality" => {
-            runner
-                .run_response_quality(|cfg, input| {
-                    let cfg = cfg.clone();
-                    let input = input.to_string();
-                    async move {
-                        let conv = vec![json!({"role": "user", "content": input})];
-                        let chat_ctx = ChatContext {
-                            model_name: &cfg.model.name,
-                            base_url: &cfg.model.base_url,
-                            api_key: cfg.model.api_key.clone(),
-                            timeout: Duration::from_millis(itsy::settings::get().request_timeout_ms),
-                            temp_adapt: cfg.features.temp_adapt,
-                            conversation: &conv,
-                            tools: Vec::new(),
-                            current_task_type: None,
-                            system_prompt: build_system_prompt(&cfg, "", "", "", None),
-                            force_disable_thinking: false,
-                        };
-                        let data = chat_completion(&chat_ctx).await?;
-                        data.pointer("/choices/0/message/content")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    }
-                })
-                .await
-        }
-        _ => unreachable!(),
-    };
-    println!("{}", format_results(&result));
-    println!();
-    if result.failed > 0 { 1 } else { 0 }
-}
-
 // ── Boot helpers ─────────────────────────────────────────────────────────────
 
 /// Probe the server for the active runtime context window using
@@ -1878,11 +1737,11 @@ fn build_session(
 }
 
 /// Dispatch a slash command against live `AgentSession` state and sync any
-/// mutations (`config`, `history`, `settings`, `sessions`, `skills`, `trace`)
+/// mutations (`config`, `history`, `settings`, `sessions`, `skills`)
 /// back without holding session locks across `.await`.
 async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandResult> {
     let cwd = session.ro.cwd.clone();
-    let (cfg_arc, mem_arc, tokens_arc, tm_arc, sessions_arc, skills_arc, plugins_arc) = {
+    let (cfg_arc, mem_arc, tokens_arc, tm_arc, sessions_arc, skills_arc) = {
         let mut shared = session.shared.write();
         (
             Arc::new(parking_lot::Mutex::new(shared.config.clone())),
@@ -1894,18 +1753,13 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
                 SessionStore::new(cwd.clone()),
             ))),
             Arc::new(parking_lot::Mutex::new(std::mem::take(&mut shared.skills))),
-            Arc::new(parking_lot::Mutex::new(std::mem::take(&mut shared.plugins))),
         )
     };
-    let (hist_arc, snaps_arc, trace_arc) = {
+    let (hist_arc, snaps_arc) = {
         let mut locked = session.mutable.lock();
         (
             Arc::new(parking_lot::Mutex::new(std::mem::take(&mut locked.history))),
             Some(locked.snapshot_manager.clone()),
-            Arc::new(parking_lot::Mutex::new(std::mem::replace(
-                &mut locked.trace,
-                TraceRecorder::new(cwd.clone()),
-            ))),
         )
     };
 
@@ -1918,29 +1772,29 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         token_monitor: Some(tm_arc.clone()),
         sessions: Some(sessions_arc.clone()),
         snapshots: snaps_arc,
-        trace: Some(trace_arc.clone()),
         skills: Some(skills_arc.clone()),
-        plugins: Some(plugins_arc.clone()),
     };
 
     let res = handle_command(cmd, &ctx).await;
     drop(ctx);
 
-    // Move live state back into `session` and keep global `settings` in sync.
-    {
-        let updated_cfg = cfg_arc.lock().clone();
+    // Move live state back into `session` and keep global `settings` + TUI footer in sync.
+    let updated_cfg = cfg_arc.lock().clone();
+    let model_changed = {
         let mut shared = session.shared.write();
-        if updated_cfg.model.name != shared.config.model.name
+        let changed = updated_cfg.model.name != shared.config.model.name
             || updated_cfg.model.base_url != shared.config.model.base_url
             || updated_cfg.model.provider != shared.config.model.provider
-        {
+            || updated_cfg.context.detected_window != shared.config.context.detected_window;
+        if changed {
             itsy::settings::update(|s| {
                 s.model_name = updated_cfg.model.name.clone();
                 s.provider = updated_cfg.model.provider.clone();
                 s.base_url = updated_cfg.model.base_url.clone();
+                s.detected_window = updated_cfg.context.detected_window;
             });
         }
-        shared.config = updated_cfg;
+        shared.config = updated_cfg.clone();
         if let Ok(m) = Arc::try_unwrap(tm_arc) {
             shared.token_monitor = m.into_inner();
         }
@@ -1950,20 +1804,19 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         if let Ok(m) = Arc::try_unwrap(skills_arc) {
             shared.skills = m.into_inner();
         }
-        if let Ok(m) = Arc::try_unwrap(plugins_arc) {
-            shared.plugins = m.into_inner();
-        }
-    }
+        changed
+    };
     {
         let mut locked = session.mutable.lock();
         if let Ok(m) = Arc::try_unwrap(hist_arc) {
             locked.history = m.into_inner();
         }
-        if let Ok(m) = Arc::try_unwrap(trace_arc) {
-            locked.trace = m.into_inner();
-        }
-        if locked.history.is_empty() {
-            if let Some(fs) = locked.fullscreen.clone() {
+        if let Some(fs) = locked.fullscreen.clone() {
+            if model_changed {
+                fs.set_model(updated_cfg.model.name.clone());
+                fs.set_context_window(updated_cfg.context.detected_window);
+            }
+            if locked.history.is_empty() {
                 fs.set_token_count(0, 0);
             }
         }
@@ -2365,8 +2218,9 @@ async fn run_fullscreen_repl(
 }
 
 /// Build [`Config`] and [`Flags`] from CLI args, then merge everything into
-/// global [`Settings`]. Exits the process on errors (missing model, bad --set).
-fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Flags) {
+/// global [`Settings`]. Returns `(config, flags, context_window_pinned)`.
+/// Exits the process on errors (missing model, bad `--set`).
+fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Flags, bool) {
     let mut endpoint_override = cli.endpoint.clone();
     // Allow `--provider ollama|lmstudio|llamacpp|vllm|...` (or `--endpoint ollama`)
     // to resolve to the preset's default endpoint automatically.
@@ -2397,19 +2251,10 @@ fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Fla
         endpoint: endpoint_override.clone(),
         base_url: endpoint_override,
         classic: cli.classic,
-        verbose: cli.verbose,
+        verbose: false,
     };
     let mut config = load_config(&flags);
-    if let Some(win) = cli.context_window {
-        config.context.detected_window = win;
-    }
-
-    if let Some(m) = cli.second_opinion_model.clone() {
-        config.second_opinion.model = Some(m);
-    }
-    if let Some(e) = cli.second_opinion_endpoint.clone() {
-        config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(&e));
-    } else if let Some(ref e) = config.second_opinion.endpoint {
+    if let Some(ref e) = config.second_opinion.endpoint {
         config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(e));
     }
 
@@ -2425,52 +2270,29 @@ fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Fla
     if cli.auto_approve {
         s.auto_approve = true;
     }
-    if let Some(v) = cli.max_tool_calls_per_turn {
-        s.max_tool_calls_per_turn = v;
-    }
-    if let Some(v) = cli.max_output_tokens {
-        s.max_output_tokens = v;
-    }
-    if let Some(v) = cli.thinking_budget {
-        s.thinking_budget = v;
-    }
-    if let Some(v) = cli.request_timeout_ms {
-        s.request_timeout_ms = v;
-    }
-    if let Some(v) = cli.bash_timeout {
-        s.bash_timeout = v;
-    }
-    if let Some(v) = cli.tool_routing.clone() {
-        s.tool_routing = v;
-    }
-    if let Some(v) = cli.allow_outside_paths {
-        s.allow_outside_paths = v;
-    }
-    if let Some(v) = cli.web_browse {
-        s.web_browse = v;
-    }
-    if let Some(v) = cli.shell_persist {
-        s.shell_persist = v;
-    }
-    if let Some(v) = cli.profile.clone() {
-        s.profile = Some(v);
-    }
-    if cli.verbose {
-        s.verbose = true;
-    }
+    let mut context_window_pinned = false;
     // Generic `--set key=value` overrides.
     for entry in &cli.set_overrides {
         let Some((k, v)) = entry.split_once('=') else {
             eprintln!("  ✗ --set expects `key=value`, got `{entry}`");
             std::process::exit(1);
         };
-        if let Err(e) = s.apply_set_override(k.trim(), v.trim()) {
+        let key = k.trim();
+        if matches!(key, "context.detected_window" | "detected_window") {
+            context_window_pinned = true;
+        }
+        if let Err(e) = s.apply_set_override(key, v.trim()) {
             eprintln!("  ✗ --set {entry}: {e}");
             std::process::exit(1);
         }
     }
+    // Reflect `--set` overrides for core fields back onto `config`.
+    config.context.detected_window = s.detected_window;
+    config.model.name = s.model_name.clone();
+    config.model.provider = s.provider.clone();
+    config.model.base_url = s.base_url.clone();
     itsy::settings::init(s);
-    (config, flags)
+    (config, flags, context_window_pinned)
 }
 
 // ── Main dispatcher ──────────────────────────────────────────────────────────
@@ -2711,8 +2533,8 @@ async fn main() -> Result<()> {
     // for local runs.
     itsy::session_log::init();
 
-    // Self-update / update check short-circuits before config or TUI boot.
-    if cli.check_update || cli.update {
+    // Self-update short-circuits before config or TUI boot.
+    if cli.update {
         let current = env!("CARGO_PKG_VERSION");
         match itsy::updater::check_github_releases(current).await {
             Ok(Some(info)) => {
@@ -2723,13 +2545,9 @@ async fn main() -> Result<()> {
                 for note in info.notes.iter().take(6) {
                     println!("  - {note}");
                 }
-                if cli.update {
-                    let exe = std::env::current_exe()?;
-                    let dest = itsy::updater::download_and_install_update(&info, &exe).await?;
-                    println!("Updated itsy to v{} at {}", info.latest_version, dest.display());
-                } else {
-                    println!("Run `itsy --update` to install.");
-                }
+                let exe = std::env::current_exe()?;
+                let dest = itsy::updater::download_and_install_update(&info, &exe).await?;
+                println!("Updated itsy to v{} at {}", info.latest_version, dest.display());
                 return Ok(());
             }
             Ok(None) => {
@@ -2743,13 +2561,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Non-interactive modes never run the wizard: CI, `-p "..."`, `--eval`,
-    // `--mcp`, and `--print-system-prompt` all need to be scriptable.
+    let has_positional_prompt = cli.positional.iter().any(|s| !s.trim().is_empty());
+    // Non-interactive modes never run the wizard: `-p "..."`, positional
+    // prompts, piped stdin, and `--mcp` all stay scriptable.
     let non_interactive = cli.prompt.is_some()
-        || cli.eval.is_some()
+        || has_positional_prompt
         || cli.mcp
-        || cli.print_system_prompt
-        || cli.non_interactive
         || !std::io::IsTerminal::is_terminal(&std::io::stdin());
 
     // Mirror stdout/stderr lines into the timestamped session log in
@@ -2763,7 +2580,6 @@ async fn main() -> Result<()> {
 
     let wants_fullscreen = !cli.classic
         && !non_interactive
-        && cli.positional.iter().all(|s| s.trim().is_empty())
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
 
@@ -2788,17 +2604,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (mut config, flags) = build_config_and_settings(&cli, wants_fullscreen);
-
-    if cli.print_system_prompt {
-        println!("{}", build_system_prompt(&config, "", "", "", None));
-        return Ok(());
-    }
-
-    if let Some(suite) = cli.eval.as_deref() {
-        let code = run_eval(&config, suite).await;
-        std::process::exit(code);
-    }
+    let (mut config, flags, context_window_pinned) =
+        build_config_and_settings(&cli, wants_fullscreen);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -2821,8 +2628,8 @@ async fn main() -> Result<()> {
     }
 
     // Auto-detect active runtime context window from the server unless
-    // explicitly pinned via `--context-window` or opening first-run setup.
-    if cli.context_window.is_none() && !needs_tui_setup {
+    // explicitly pinned via `--set detected_window=...` or opening first-run setup.
+    if !context_window_pinned && !needs_tui_setup {
         if let Some(n_ctx) = probe_context_window(&config).await {
             config.context.detected_window = n_ctx;
         } else if (itsy::providers_detect::is_ollama_url(&config.model.base_url)
@@ -2847,9 +2654,7 @@ async fn main() -> Result<()> {
 
     let use_fullscreen = !cli.classic
         && !itsy::settings::get().tui_classic
-        && !cli.non_interactive
-        && cli.prompt.is_none()
-        && cli.positional.iter().all(|s| s.trim().is_empty())
+        && !non_interactive
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
 
@@ -2872,11 +2677,11 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Non-interactive: single prompt + exit.
+    // Non-interactive: single prompt (or piped stdin) + exit.
     let positional = cli.positional.join(" ");
     let positional = if positional.trim().is_empty() { None } else { Some(positional) };
     let prompt = cli.prompt.or(positional);
-    if cli.non_interactive || prompt.is_some() {
+    if non_interactive {
         run_non_interactive(&session, prompt).await;
         mcp_bridge.kill();
         return Ok(());

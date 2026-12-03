@@ -61,22 +61,22 @@ Switch themes live in `Ctrl+,` (`/config`) or set `tui.theme` in `config.toml`:
 
 ## CLI flags
 
+Most settings live in `~/.config/itsy/config.toml` and `Ctrl+,` (`/config`). Any config key can still be overridden for a single run via `--set key=value`.
+
 | Flag | Description |
 | --- | --- |
+| `-p, --prompt <text>` | Run one prompt non-interactively and exit (positional prompts and piped stdin also run non-interactively) |
+| `--model <name>` | Override model identifier |
 | `--provider <preset>` | Provider preset (`ollama`, `lmstudio`, `llamacpp`, `vllm`, `jan`, `openrouter`, `openai`, `anthropic`, `deepseek`, `custom`) |
-| `--endpoint <url\|preset>` | Endpoint URL or preset name |
-| `--model <name>` | Model identifier |
-| `--context-window <tokens>` | Override detected context window (for example `32768`) |
-| `-p, --prompt <text>` | Run one prompt non-interactively and exit |
+| `--endpoint <url\|preset>` | Override endpoint URL or preset name |
+| `--resume` | Resume the most recent saved session for the current directory |
 | `--auto-approve` | Approve all tool calls without prompting |
 | `--classic` | Use the line-based REPL instead of the fullscreen TUI |
-| `--resume` | Resume the most recent saved session for the current directory |
-| `--thinking-budget <tokens>` | Cap reasoning tokens per turn (`0` = per-task heuristic) |
-| `--max-tool-calls-per-turn <n>` | Hard ceiling on tool calls per turn (default `250`) |
-| `--set <key=value>` | Override any nested setting for a single run (repeatable) |
-| `--check-update` | Check GitHub Releases for a newer version and exit |
-| `--update` | Download, verify SHA-256, and install the latest release |
+| `--init` | Reopen the first-run Quick Setup wizard |
+| `--update` | Check GitHub Releases, verify SHA-256, and install the latest version |
 | `--mcp` | Run as a JSON-RPC 2.0 MCP server over stdio |
+| `--set <key=value>` | Override any nested setting for a single run (repeatable, e.g. `--set detected_window=32768`) |
+| `itsy record [list\|inspect]` | Record, list, or inspect redacted session reports for GitHub bug reports |
 
 ## Auto-updates
 

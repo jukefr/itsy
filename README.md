@@ -28,7 +28,7 @@ cargo install --git https://github.com/jukefr/itsy.git --root ~/.local
 
 - First-run Quick Setup popup inside the fullscreen TUI (`itsy --init` anytime) that scans for running local Ollama, LM Studio, llama.cpp, vLLM, and Jan servers and reads active context windows such as Ollama's 32k runtime cap from `/api/ps`.
 - Interactive Settings panel (`Ctrl+,` or `/config`), inline `/` slash-command palette (`Ctrl+P`), syntax-highlighted diffs, Markdown output, and 8 built-in themes (`tokyo-night`, `catppuccin-mocha`, `dracula`, `gruvbox-dark`, `rose-pine`, `adaptive`, `light`, `minimal`).
-- Agent loop tuned for 8B to 35B local models: KV-cache friendly prompts, read-before-edit write protection, pre-edit file snapshots (`/undo`, `/rollback`), loop and duplicate-call guards, and automatic native test discovery (`cargo test`, `pytest`, `go test`, `npm test`, `make`).
+- Agent loop tuned for 8B to 35B local models: KV-cache friendly prompts, read-before-edit write protection, pre-edit file snapshots (`/undo`), loop and duplicate-call guards, and automatic native test discovery (`cargo test`, `pytest`, `go test`, `npm test`, `make`).
 - Bundled SQLite FTS5 per-project memory and tree-sitter code graph (Rust, TypeScript, JavaScript, Python, Go, Java) stored under `~/.config/itsy/` so nothing is written into your repository.
 - Built-in GitHub release checker and self-updater (`itsy --update`, `/update install`, or `Ctrl+U` in the TUI) with SHA-256 verification and atomic binary replacement.
 
