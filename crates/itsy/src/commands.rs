@@ -72,7 +72,6 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/compact" => Ok(CommandResult::Print(cmd_compact(ctx))),
         "/resume" | "/sessions" => Ok(CommandResult::Print(cmd_resume(ctx, &rest))),
         "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
-        "/diff" => Ok(CommandResult::Print(cmd_diff(ctx))),
         "/memory" => Ok(CommandResult::Print(cmd_memory(ctx, &rest))),
         "/skill" | "/skills" => Ok(CommandResult::Print(cmd_skill(ctx, &rest))),
         "/update" => Ok(CommandResult::Print(cmd_update(&rest).await)),
@@ -263,28 +262,6 @@ fn cmd_compact(ctx: &CommandCtx) -> String {
             "  Short history ({} msgs), nothing to compact.\n\n",
             hist.len()
         ),
-    }
-}
-
-fn cmd_diff(ctx: &CommandCtx) -> String {
-    let cwd = ctx.cwd();
-    let output = Command::new("git").args(["diff", "--stat"]).current_dir(&cwd).output();
-    match output {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                "  No uncommitted changes.\n\n".into()
-            } else {
-                let mut out = String::from("  Changes:\n");
-                for line in trimmed.lines() {
-                    out.push_str(&format!("  {line}\n"));
-                }
-                out.push('\n');
-                out
-            }
-        }
-        _ => "  Not a git repo.\n\n".into(),
     }
 }
 
@@ -563,7 +540,6 @@ fn help_text() -> String {
   /compact             Compress older history into a summary
   /resume [<id>|new]   Browse and resume saved chats
   /undo [save [label]|all]  Restore or save a file snapshot
-  /diff                Show git diff summary
   /memory [list|remember|forget|clear|stats]
   /skill [list|enable|disable|add|remove]
   /record [start|stop|note|status|list]  Record session for bug reports
@@ -672,7 +648,7 @@ mod tests {
         let CommandResult::Print(text) = r else { panic!("/help should print"); };
         for cmd in [
             "/config", "/model", "/status", "/clear", "/compact",
-            "/resume", "/undo", "/diff", "/memory", "/skill",
+            "/resume", "/undo", "/memory", "/skill",
             "/record", "/update", "/help", "/quit",
         ] {
             assert!(text.contains(cmd), "/help must mention {cmd}");
@@ -753,10 +729,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_and_diff_handle_empty_state() {
+    async fn resume_handles_empty_state() {
         let (ctx, _d) = min_ctx();
         assert!(matches!(handle_command("/resume", &ctx).await.unwrap(), CommandResult::Print(_)));
         assert!(matches!(handle_command("/sessions", &ctx).await.unwrap(), CommandResult::Print(_)));
-        assert!(matches!(handle_command("/diff", &ctx).await.unwrap(), CommandResult::Print(_)));
     }
 }

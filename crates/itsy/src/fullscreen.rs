@@ -181,7 +181,6 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec { cmd: "/compact", alias: None, desc: "Trim conversation history" },
     CommandSpec { cmd: "/resume", alias: Some("/sessions"), desc: "Browse and resume saved chats" },
     CommandSpec { cmd: "/undo", alias: None, desc: "Restore or save a file snapshot" },
-    CommandSpec { cmd: "/diff", alias: None, desc: "Git diff summary" },
     CommandSpec { cmd: "/memory", alias: None, desc: "View or manage project memory" },
     CommandSpec { cmd: "/skill", alias: Some("/skills"), desc: "Manage reusable skills" },
     CommandSpec { cmd: "/record", alias: None, desc: "Record session for bug report (● REC)" },
