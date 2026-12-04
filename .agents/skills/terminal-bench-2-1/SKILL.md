@@ -1,9 +1,9 @@
 ---
-name: terminal-bench-2.1
+name: terminal-bench-2-1
 description: Run, profile, or debug itsy against Harbor's Terminal-Bench 2.1 dataset using local Ollama (mimo-v2.6:latest, 32k context) with a <=5 min fast regression suite and a <20 min release suite, both strictly sequential.
 ---
 
-# terminal-bench-2.1
+# terminal-bench-2-1
 
 Two-tier, VRAM-safe benchmark workflow for `itsy` on **Terminal-Bench 2.1** (`NovitaAI/tb21-code-debug`) using local Ollama (`mimo-v2.6:latest`, `32768` context) and rootless Podman (`--env podman`).
 
@@ -53,13 +53,13 @@ All tasks overlap with `smallcode`'s published Terminal-Bench scoreboard for dir
 ### Fast regression baseline (<= 5 min)
 
 ```bash
-./.agents/skills/terminal-bench-2.1/run_fast_bench.sh tb21-fast-baseline
+./.agents/skills/terminal-bench-2-1/run_fast_bench.sh tb21-fast-baseline
 ```
 
 ### Release / full-iteration suite (< 20 min)
 
 ```bash
-./.agents/skills/terminal-bench-2.1/run_release_bench.sh tb21-release-v0.2.0
+./.agents/skills/terminal-bench-2-1/run_release_bench.sh tb21-release-v0.2.0
 ```
 
 ### Single-task smoke check (~30-60s)
@@ -70,7 +70,7 @@ ITSY_BASE_URL="http://127.0.0.1:11434/v1" \
 ITSY_MODEL="mimo-v2.6:latest" \
 ITSY_CONTEXT_WINDOW=32768 \
 ITSY_TRIAL_TIMEOUT_SECS=120 \
-PYTHONPATH="$PWD/.agents/skills/terminal-bench-2.1" \
+PYTHONPATH="$PWD/.agents/skills/terminal-bench-2-1" \
 uv run --with harbor harbor run \
     --dataset NovitaAI/tb21-code-debug \
     --env podman \

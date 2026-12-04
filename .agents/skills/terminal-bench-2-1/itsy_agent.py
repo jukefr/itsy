@@ -11,7 +11,7 @@ any host systemd configuration.
 
 Quick usage (fast 5-task x 2-attempt sequential tier, <15 min):
 
-    ./.agents/skills/terminal-bench-2.1/run_fast_bench.sh
+    ./.agents/skills/terminal-bench-2-1/run_fast_bench.sh
 """
 
 from __future__ import annotations
@@ -143,7 +143,7 @@ class ItsyAgent(BaseInstalledAgent):
         if not binary.exists():
             raise RuntimeError(
                 f"ITSY_BINARY not found at {binary}. Build the static binary first "
-                "(see .agents/skills/terminal-bench-2.1/SKILL.md)."
+                "(see .agents/skills/terminal-bench-2-1/SKILL.md)."
             )
 
         await environment.upload_file(binary, self._BINARY_TARGET)

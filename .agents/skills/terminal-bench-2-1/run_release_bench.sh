@@ -6,7 +6,7 @@ set -euo pipefail
 # with higher per-trial timeout (210s) on local Ollama (mimo-v2.6:latest, 32k context).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SKILL_DIR="${REPO_ROOT}/.agents/skills/terminal-bench-2.1"
+SKILL_DIR="${REPO_ROOT}/.agents/skills/terminal-bench-2-1"
 
 MODEL="${ITSY_MODEL:-mimo-v2.6:latest}"
 BASE_URL="${ITSY_BASE_URL:-http://127.0.0.1:11434/v1}"

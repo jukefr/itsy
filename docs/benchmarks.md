@@ -69,10 +69,10 @@ podman run --rm \
   sh -c 'apk add --no-cache musl-dev gcc && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-musl'
 
 # 2. Fast regression suite (<= 5 min)
-./.agents/skills/terminal-bench-2.1/run_fast_bench.sh
+./.agents/skills/terminal-bench-2-1/run_fast_bench.sh
 
 # 3. Release suite (5 tiers x 2 attempts)
-./.agents/skills/terminal-bench-2.1/run_release_bench.sh
+./.agents/skills/terminal-bench-2-1/run_release_bench.sh
 ```
 
 Note for Ollama users on 16 GB RAM hosts: set `LLAMA_ARG_CACHE_RAM=0` in `/etc/systemd/system/ollama.service.d/override.conf` so `llama-server` does not cache gigabytes of old prompt KV snapshots in host RAM between benchmark tasks.

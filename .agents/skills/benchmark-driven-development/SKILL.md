@@ -19,18 +19,18 @@ Keep everyday iteration fast with two strictly sequential (`--n-concurrent 1`) s
 1. **Pin a baseline commit** (`git rev-parse --short HEAD`).
 2. **Run the fast regression baseline** (`<= 5 min`):
    ```bash
-   ./.agents/skills/terminal-bench-2.1/run_fast_bench.sh baseline-<sha>
+   ./.agents/skills/terminal-bench-2-1/run_fast_bench.sh baseline-<sha>
    ```
    Snapshot `jobs/baseline-<sha>/` into `.agents/skills/benchmark-driven-development/baselines/`.
 3. **Make your change and rebuild the static binary.**
 4. **Re-run the fast regression suite** and compare with `./diff.py`:
    ```bash
-   ./.agents/skills/terminal-bench-2.1/run_fast_bench.sh feat-<name>
+   ./.agents/skills/terminal-bench-2-1/run_fast_bench.sh feat-<name>
    ./.agents/skills/benchmark-driven-development/diff.py \
        .agents/skills/benchmark-driven-development/baselines/baseline-<sha> \
        jobs/feat-<name>
    ```
-5. **Before cutting a release**, run `./.agents/skills/terminal-bench-2.1/run_release_bench.sh release-vX.Y.Z` (< 20 min) to verify Medium-Hard and Hard tasks too.
+5. **Before cutting a release**, run `./.agents/skills/terminal-bench-2-1/run_release_bench.sh release-vX.Y.Z` (< 20 min) to verify Medium-Hard and Hard tasks too.
 
 ## Non-negotiable rule: DO NOT OVERFIT TO THE BENCHMARK
 
