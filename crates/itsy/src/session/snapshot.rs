@@ -40,7 +40,9 @@ use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const DIR_MODE: u32 = 0o700;
 const DEFAULT_MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MiB
 
@@ -151,11 +153,16 @@ impl SnapshotManager {
             return;
         };
 
-        // Resolve to absolute path inside workdir.
-        let abs = if file_path.is_absolute() {
+        // Resolve to absolute path inside workdir, normalizing workdir aliases
+        // and rejecting escaping symlinks in any parent or leaf component.
+        let raw_abs = if file_path.is_absolute() {
             file_path.to_path_buf()
         } else {
             self.workdir.join(file_path)
+        };
+        let lex_abs = lexical_normalize(&raw_abs);
+        let Ok(abs) = crate::security::resolve_with_symlinks(&lex_abs) else {
+            return;
         };
 
         // Containment — only snapshot files inside the workspace root.
@@ -235,10 +242,14 @@ impl SnapshotManager {
                     skipped.push((abs.clone(), "snapshot read failed"));
                 }
                 FileSnap::Absent => {
-                    if fs::symlink_metadata(abs).is_ok() {
-                        if !path_contained(&self.workdir, abs) {
-                            errors.push((abs.clone(), "refused rollback outside workdir".into()));
-                        } else if let Err(e) = fs::remove_file(abs) {
+                    let parent_ok = abs
+                        .parent()
+                        .is_some_and(|p| path_contained(&self.workdir, p));
+                    let leaf_lex_ok = lexical_normalize(abs).starts_with(&self.workdir);
+                    if !parent_ok || !leaf_lex_ok {
+                        errors.push((abs.clone(), "refused rollback outside workdir".into()));
+                    } else if fs::symlink_metadata(abs).is_ok() {
+                        if let Err(e) = fs::remove_file(abs) {
                             errors.push((abs.clone(), e.to_string()));
                         } else {
                             deleted.push(abs.clone());
@@ -399,49 +410,85 @@ impl SnapshotManager {
         let pretty = serde_json::to_string_pretty(&summary)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = std::process::id();
-        let tmp = self.snapshot_dir.join(format!("{id_clean}.json.tmp.{pid}"));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.snapshot_dir.join(format!("{id_clean}.json.tmp.{pid}.{seq}"));
 
         {
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             opts.mode(FILE_MODE);
             use std::io::Write;
             let mut f = opts.open(&tmp)?;
-            f.write_all(pretty.as_bytes())?;
+            if let Err(e) = f.write_all(pretty.as_bytes()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             f.sync_all().ok();
         }
-        fs::rename(&tmp, &file_path)?;
+        if let Err(e) = fs::rename(&tmp, &file_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(())
     }
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
+fn lexical_normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn path_contained(root: &Path, candidate: &Path) -> bool {
-    // Use canonical-free containment: candidate must start with root and
-    // must not escape via "..". We rely on the fact that callers pass
-    // pre-resolved absolute paths.
-    let mut comps_root = root.components();
-    let mut comps_cand = candidate.components();
-    loop {
-        match (comps_root.next(), comps_cand.next()) {
-            (Some(r), Some(c)) => {
-                if r != c {
-                    return false;
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| lexical_normalize(root));
+    let lex_cand = lexical_normalize(candidate);
+    let Ok(resolved) = crate::security::resolve_with_symlinks(&lex_cand) else {
+        return false;
+    };
+    if !resolved.starts_with(&canon_root) {
+        return false;
+    }
+
+    // Walk every ancestor component strictly under `canon_root` (in both
+    // `lex_cand` when rooted at `canon_root` and `resolved`) so neither an
+    // escaping symlinked parent nor a dangling symlinked parent can bypass
+    // containment on rollback or write.
+    for path_to_walk in [&lex_cand, &resolved] {
+        let Ok(rel) = path_to_walk.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let mut cur = canon_root.clone();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::ParentDir => return false,
+                std::path::Component::CurDir => continue,
+                other => cur.push(other.as_os_str()),
+            }
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    match fs::canonicalize(&cur) {
+                        Ok(target) if target.starts_with(&canon_root) => {}
+                        _ => return false,
+                    }
                 }
             }
-            (None, _) => break,
-            (Some(_), None) => return false,
         }
     }
-    // Remaining components on candidate must not include "..".
-    for comp in comps_cand {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return false;
-        }
-    }
+
     true
 }
 
@@ -469,10 +516,11 @@ fn ms_to_iso(ms: u128) -> String {
 static INSTANCE: OnceCell<Mutex<Arc<SnapshotManager>>> = OnceCell::new();
 
 pub fn get_snapshot_manager(workdir: PathBuf) -> Arc<SnapshotManager> {
-    let cell = INSTANCE.get_or_init(|| Mutex::new(Arc::new(SnapshotManager::new(workdir.clone()))));
+    let canon = fs::canonicalize(&workdir).unwrap_or_else(|_| lexical_normalize(&workdir));
+    let cell = INSTANCE.get_or_init(|| Mutex::new(Arc::new(SnapshotManager::new(canon.clone()))));
     let mut guard = cell.lock();
-    if guard.workdir() != workdir.as_path() {
-        *guard = Arc::new(SnapshotManager::new(workdir));
+    if guard.workdir() != canon.as_path() {
+        *guard = Arc::new(SnapshotManager::new(canon));
     }
     Arc::clone(&guard)
 }
@@ -571,5 +619,84 @@ mod tests {
         sm.note(&p2, Some(String::new()));
         let paths = sm.paths_in_flight();
         assert_eq!(paths.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_snapshot_manager_preserves_checkpoint_across_symlinked_workdir() {
+        let dir = tempdir().unwrap();
+        let alias_parent = tempdir().unwrap();
+        let alias = alias_parent.path().join("workdir_link");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+
+        let sm1 = get_snapshot_manager(dir.path().to_path_buf());
+        let cp_id = sm1.begin().expect("checkpoint must open");
+        let f = dir.path().join("kept.txt");
+        sm1.note(&f, Some("orig".into()));
+
+        // Calling with the symlinked alias must return the same manager without wiping checkpoints.
+        let sm2 = get_snapshot_manager(alias);
+        assert!(Arc::ptr_eq(&sm1, &sm2), "same canonical workdir must reuse manager");
+        assert!(sm2.is_open(), "active checkpoint {cp_id} must not be wiped");
+        assert_eq!(sm2.size(), 1);
+        sm2.reset();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_refuses_symlinked_parent_dir_escaping_workdir() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "do-not-touch").unwrap();
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let tracked = sub.join("victim.txt");
+        fs::write(&tracked, "original").unwrap();
+
+        let sm = SnapshotManager::new(dir.path().to_path_buf());
+        sm.begin();
+        sm.note(&tracked, Some("original".into()));
+        let absent_file = sub.join("created_later.txt");
+        sm.note(&absent_file, None);
+
+        // Replace `sub` with a symlink pointing outside `workdir` before rollback!
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &sub).unwrap();
+        let outside_created = outside.path().join("created_later.txt");
+        fs::write(&outside_created, "outside-precious").unwrap();
+
+        let summary = sm.rollback();
+        assert_eq!(summary.restored, 0, "must not overwrite through symlinked parent");
+        assert_eq!(summary.deleted, 0, "must not delete through symlinked parent");
+        assert_eq!(summary.errors.len(), 2, "both entries must report containment errors");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch");
+        assert_eq!(fs::read_to_string(&outside_created).unwrap(), "outside-precious");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_refuses_dangling_symlinked_parent_dir() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let missing_outside = outside.path().join("nonexistent_dir");
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let tracked = sub.join("a.txt");
+        fs::write(&tracked, "original").unwrap();
+
+        let sm = SnapshotManager::new(dir.path().to_path_buf());
+        sm.begin();
+        sm.note(&tracked, Some("original".into()));
+
+        fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&missing_outside, &sub).unwrap();
+
+        let summary = sm.rollback();
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.errors.len(), 1);
+        assert!(!missing_outside.exists());
     }
 }

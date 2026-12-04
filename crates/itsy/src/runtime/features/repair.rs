@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::prompts::{call_prompt, truncate};
+use super::prompts::{call_prompt, strip_fences, truncate};
 
 #[derive(Debug, Clone)]
 pub struct RepairResult {
@@ -24,7 +24,7 @@ pub async fn repair_tool_call(original_call: &str, error: &str, tool_schema: &st
     )
     .await;
     match result {
-        Ok(s) => RepairResult { ok: true, repaired_call: Some(s), error: None },
+        Ok(s) => RepairResult { ok: true, repaired_call: Some(strip_fences(&s)), error: None },
         Err(e) => RepairResult { ok: false, repaired_call: None, error: Some(e.to_string()) },
     }
 }

@@ -302,6 +302,18 @@ mod tests {
 
         assert!(graph.explain_symbol("alpha").unwrap().is_none());
         assert!(graph.explain_symbol("beta").unwrap().is_some());
+        assert!(
+            graph.search_graph("alpha", 4000).unwrap().is_empty(),
+            "stale symbol must not remain in FTS index after reindex"
+        );
+        graph
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')",
+                [],
+            )
+            .expect("symbols_fts integrity-check must pass after reindex");
 
         let repos = graph.list_repos().unwrap();
         assert_eq!(repos.len(), 1, "should not duplicate repo row");

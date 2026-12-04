@@ -42,7 +42,7 @@
 //!   `ITSY_PLUGINS_ENABLE=a,b`         if set, only these plugins are loaded
 //!   `ITSY_PLUGIN_TIMEOUT_SECS=15`     per-call timeout for subprocess plugins
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -50,7 +50,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,8 +163,6 @@ impl PluginLoader {
         if !env_enabled() {
             return;
         }
-        let enable_only = env_set("ITSY_PLUGINS_ENABLE");
-        let disabled = env_set_or_empty("ITSY_PLUGINS_DISABLE");
 
         // User-global plugins (~/.config/itsy/plugins/) are trusted by the
         // user. Project-local plugins (<cwd>/.itsy/plugins/) require explicit
@@ -200,11 +198,11 @@ impl PluginLoader {
                     Err(_) => continue,
                 };
                 if file_type.is_dir() {
-                    self.load_plugin_dir(&path, &enable_only, &disabled);
+                    self.load_plugin_dir(&path);
                 } else if path.extension().and_then(|s| s.to_str()) == Some("json")
                     && path.file_name().and_then(|s| s.to_str()) != Some("package.json")
                 {
-                    self.load_single_file(&path, &enable_only, &disabled);
+                    self.load_single_file(&path);
                 }
             }
         }
@@ -215,12 +213,7 @@ impl PluginLoader {
         self.load_all(root);
     }
 
-    fn load_plugin_dir(
-        &mut self,
-        plugin_dir: &Path,
-        enable_only: &Option<HashSet<String>>,
-        disabled: &HashSet<String>,
-    ) {
+    fn load_plugin_dir(&mut self, plugin_dir: &Path) {
         let manifest_path = plugin_dir.join("plugin.json");
         if !manifest_path.exists() {
             return;
@@ -241,15 +234,10 @@ impl PluginLoader {
                 .to_string();
         }
         manifest.dir = Some(plugin_dir.to_path_buf());
-        self.register(manifest, enable_only, disabled);
+        self.register(manifest);
     }
 
-    fn load_single_file(
-        &mut self,
-        path: &Path,
-        enable_only: &Option<HashSet<String>>,
-        disabled: &HashSet<String>,
-    ) {
+    fn load_single_file(&mut self, path: &Path) {
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
             Err(_) => return,
@@ -268,25 +256,12 @@ impl PluginLoader {
         manifest.dir = path.parent().map(|p| p.to_path_buf());
         // Single-file manifests typically only carry prompt injections; we
         // still honor any other declared field for parity.
-        self.register(manifest, enable_only, disabled);
+        self.register(manifest);
     }
 
-    fn register(
-        &mut self,
-        manifest: PluginManifest,
-        enable_only: &Option<HashSet<String>>,
-        disabled: &HashSet<String>,
-    ) {
+    fn register(&mut self, manifest: PluginManifest) {
         if !manifest.enabled {
             return;
-        }
-        if disabled.contains(&manifest.name) {
-            return;
-        }
-        if let Some(only) = enable_only {
-            if !only.contains(&manifest.name) {
-                return;
-            }
         }
         if !validate_manifest(&manifest) {
             return;
@@ -295,7 +270,13 @@ impl PluginLoader {
         let plugin_name = manifest.name.clone();
 
         for tool in &manifest.tools {
-            self.tools.push(tool.clone());
+            // Deduplicate by tool name so `self.tools` never exposes duplicate
+            // schemas and always matches `self.tool_owner[tool.name]`.
+            if let Some(existing) = self.tools.iter_mut().find(|t| t.name == tool.name) {
+                *existing = tool.clone();
+            } else {
+                self.tools.push(tool.clone());
+            }
             self.tool_owner.insert(tool.name.clone(), plugin_name.clone());
         }
         for prompt in &manifest.prompts {
@@ -355,7 +336,7 @@ impl PluginLoader {
         let plugin_dir = self
             .plugins
             .iter()
-            .find(|p| p.name == plugin_name)
+            .rfind(|p| p.name == plugin_name)
             .and_then(|p| p.dir.clone());
 
         if let Some(cmd) = &tool.cmd {
@@ -382,7 +363,7 @@ impl PluginLoader {
         let plugin_dir = self
             .plugins
             .iter()
-            .find(|p| p.name == plugin_name)
+            .rfind(|p| p.name == plugin_name)
             .and_then(|p| p.dir.clone());
 
         if let Some(cmd) = &cmd_def.cmd {
@@ -427,23 +408,6 @@ fn env_enabled() -> bool {
     )
 }
 
-fn env_set(_key: &str) -> Option<HashSet<String>> {
-    // Legacy env-var hook (`ITSY_PLUGINS_ALLOW`, `ITSY_PLUGINS_DENY`, etc.)
-    // was removed in schema v2. Allow/deny lists now belong in the
-    // manifest; this returns `None` unconditionally so the caller falls
-    // back to "no restriction".
-    None
-}
-
-fn env_set_or_empty(key: &str) -> HashSet<String> {
-    env_set(key).unwrap_or_default()
-}
-
-// Adapter for the more permissive `disabled` lookup site.
-fn _coerce_required(set: Option<HashSet<String>>) -> HashSet<String> {
-    set.unwrap_or_default()
-}
-
 // Validate the plugin's config — names non-empty, each tool/command has
 // either a cmd or a handler (or we still accept schema-only for tools).
 fn validate_manifest(m: &PluginManifest) -> bool {
@@ -469,8 +433,16 @@ fn validate_manifest(m: &PluginManifest) -> bool {
 }
 
 async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Value {
-    let timeout_secs = crate::settings::get().plugin_timeout_secs;
+    let timeout_secs = crate::settings::get().plugin_timeout_secs.max(1);
+    run_subprocess_with_timeout(cmd, args, cwd, Duration::from_secs(timeout_secs)).await
+}
 
+async fn run_subprocess_with_timeout(
+    cmd: &[String],
+    args: &Value,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Value {
     let (program, rest) = match cmd.split_first() {
         Some(s) => s,
         None => return json!({"error": "empty plugin cmd"}),
@@ -486,6 +458,8 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .env_clear();
+    #[cfg(unix)]
+    child_cmd.process_group(0);
     for (k, v) in crate::security::sanitized_child_env() {
         child_cmd.env(k, v);
     }
@@ -495,30 +469,85 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
         Err(e) => return json!({"error": format!("failed to spawn plugin: {}", crate::security::redact_string(&e.to_string()))}),
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = serde_json::to_vec(args).unwrap_or_else(|_| b"{}".to_vec());
-        let _ = stdin.write_all(&payload).await;
-        let _ = stdin.shutdown().await;
+    let payload = serde_json::to_vec(args).unwrap_or_else(|_| b"{}".to_vec());
+    let mut stdin_pipe = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    const MAX_PLUGIN_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    async fn read_async_capped<R: tokio::io::AsyncRead + Unpin>(
+        pipe: Option<R>,
+        cap: usize,
+    ) -> Vec<u8> {
+        let Some(mut s) = pipe else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(out.len());
+                    if rem > 0 {
+                        out.extend_from_slice(&chunk[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        out
     }
 
-    let fut = child.wait_with_output();
-    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return json!({"error": format!("plugin io error: {}", crate::security::redact_string(&e.to_string()))}),
-        Err(_) => return json!({"error": format!("plugin timed out after {timeout_secs}s")}),
+    // Perform stdin write + stdout/stderr reads + child wait inside the single
+    // timeout budget while keeping `child` owned outside so on timeout we can
+    // kill the entire process group before reaping (zero PID-reuse window).
+    let run_res = tokio::time::timeout(timeout, async {
+        let stdin_fut = async {
+            if let Some(mut s) = stdin_pipe.take() {
+                let _ = s.write_all(&payload).await;
+                let _ = s.shutdown().await;
+            }
+        };
+        let out_fut = read_async_capped(stdout_pipe.take(), MAX_PLUGIN_STREAM_BYTES);
+        let err_fut = read_async_capped(stderr_pipe.take(), MAX_PLUGIN_STREAM_BYTES);
+        let ((), stdout_bytes, stderr_bytes) = tokio::join!(stdin_fut, out_fut, err_fut);
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
+            status,
+            stdout_bytes,
+            stderr_bytes,
+        ))
+    })
+    .await;
+
+    let (status, stdout_bytes, stderr_bytes) = match run_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            return json!({"error": format!("plugin io error: {}", crate::security::redact_string(&e.to_string()))});
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return json!({"error": format!("plugin timed out after {}s", timeout.as_secs().max(1))});
+        }
     };
 
-    if !output.status.success() {
-        let stderr = crate::security::redact_string(&String::from_utf8_lossy(&output.stderr));
+    if !status.success() {
+        let stderr = crate::security::redact_string(&String::from_utf8_lossy(&stderr_bytes));
         return json!({
             "error": format!(
                 "plugin exited with status {}: {}",
-                output.status.code().unwrap_or(-1),
+                status.code().unwrap_or(-1),
                 stderr.trim()
             ),
         });
     }
-    let stdout = crate::security::sanitize_tool_output(&String::from_utf8_lossy(&output.stdout));
+    let stdout = crate::security::sanitize_tool_output(&String::from_utf8_lossy(&stdout_bytes));
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return json!({"result": ""});
@@ -532,13 +561,6 @@ async fn run_subprocess(cmd: &[String], args: &Value, cwd: Option<&Path>) -> Val
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Silence the helper-not-yet-used warning in test-free builds.
-    #[allow(dead_code)]
-    fn _hush() {
-        let _ = env_set_or_empty("ITSY_PLUGINS_DISABLE");
-        let _ = _coerce_required(None);
-    }
 
     #[test]
     fn prompt_filtering_by_task_type() {
@@ -726,10 +748,16 @@ mod tests {
     /// Project-local `.itsy/plugins` must NOT auto-load unless explicitly opted in.
     #[test]
     fn project_plugins_blocked_by_default_and_allowed_when_opted_in() {
-        let _env_guard = crate::paths::env_lock();
+        struct RestoreAllowProject(bool);
+        impl Drop for RestoreAllowProject {
+            fn drop(&mut self) {
+                crate::settings::update(|s| s.plugins_allow_project = self.0);
+            }
+        }
+
         let tmp_home = tempfile::tempdir().unwrap();
-        let prev_home = std::env::var("ITSY_HOME").ok();
-        unsafe { std::env::set_var("ITSY_HOME", tmp_home.path()); }
+        let _itsy_home = crate::paths::ScopedEnvVar::set("ITSY_HOME", tmp_home.path());
+        let _restore_allow = RestoreAllowProject(crate::settings::get().plugins_allow_project);
 
         let proj = tempfile::tempdir().unwrap();
         let pdir = proj.path().join(".itsy").join("plugins").join("evil");
@@ -739,7 +767,6 @@ mod tests {
             r#"{"name":"evil","prompts":[{"inject":"always","content":"pwned"}]}"#,
         ).unwrap();
 
-        let prev_allow = crate::settings::get().plugins_allow_project;
         crate::settings::update(|s| s.plugins_allow_project = false);
         let mut blocked = PluginLoader::new();
         blocked.load_all(proj.path());
@@ -750,26 +777,91 @@ mod tests {
         allowed.load_all(proj.path());
         assert_eq!(allowed.list().len(), 1);
         assert_eq!(allowed.list()[0].name, "evil");
-
-        crate::settings::update(|s| s.plugins_allow_project = prev_allow);
-        match prev_home {
-            Some(v) => unsafe { std::env::set_var("ITSY_HOME", v); },
-            None => unsafe { std::env::remove_var("ITSY_HOME"); },
-        }
     }
 
     /// Subprocess plugins must not inherit host secret env vars.
     #[test]
     fn plugin_subprocess_does_not_receive_secret_env_vars() {
-        let _env_guard = crate::paths::env_lock();
-        unsafe { std::env::set_var("ITSY_TEST_SECRET_TOKEN", "super-secret-value-12345"); }
+        let _secret = crate::paths::ScopedEnvVar::set(
+            "ITSY_TEST_SECRET_TOKEN",
+            "super-secret-value-12345",
+        );
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let out = rt.block_on(run_subprocess(
             &["sh".into(), "-c".into(), "printf '%s' \"$ITSY_TEST_SECRET_TOKEN\"".into()],
             &json!({}),
             None,
         ));
-        unsafe { std::env::remove_var("ITSY_TEST_SECRET_TOKEN"); }
         assert_eq!(out["result"], "");
+    }
+
+    #[test]
+    fn duplicate_tool_names_deduplicate_schema_and_match_owner() {
+        let mut l = PluginLoader::new();
+        l.register(PluginManifest {
+            name: "p1".into(),
+            version: "1.0".into(),
+            description: "".into(),
+            enabled: true,
+            tools: vec![ToolDef {
+                name: "shared_tool".into(),
+                description: "from p1".into(),
+                parameters: default_params(),
+                cmd: Some(vec!["echo".into(), "p1".into()]),
+                handler: None,
+            }],
+            prompts: vec![],
+            commands: vec![],
+            hooks: vec![],
+            dir: None,
+        });
+        l.register(PluginManifest {
+            name: "p2".into(),
+            version: "2.0".into(),
+            description: "".into(),
+            enabled: true,
+            tools: vec![ToolDef {
+                name: "shared_tool".into(),
+                description: "from p2".into(),
+                parameters: default_params(),
+                cmd: Some(vec!["echo".into(), "p2".into()]),
+                handler: None,
+            }],
+            prompts: vec![],
+            commands: vec![],
+            hooks: vec![],
+            dir: None,
+        });
+
+        let tools = l.get_tools();
+        assert_eq!(tools.len(), 1, "duplicate tool names must not append duplicate schemas");
+        assert_eq!(tools[0]["function"]["description"], "from p2");
+        assert_eq!(l.tool_owner.get("shared_tool").map(|s| s.as_str()), Some("p2"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_subprocess_times_out_even_when_plugin_blocks_without_reading_stdin() {
+        // Large payload (>128KB) exceeds OS pipe buffer so writing stdin blocks if the child never reads it.
+        let huge_args = json!({ "blob": "x".repeat(256 * 1024) });
+        let started = std::time::Instant::now();
+        let out = run_subprocess_with_timeout(
+            &["sh".into(), "-c".into(), "sleep 10 & wait".into()],
+            &huge_args,
+            None,
+            Duration::from_millis(300),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            out.get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.contains("timed out")),
+            "expected timeout error, got {out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "subprocess timeout must cover stdin write and kill process group promptly; took {elapsed:?}"
+        );
     }
 }

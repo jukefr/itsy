@@ -209,6 +209,20 @@ fn detect_package_manager(root: &Path) -> &'static str {
     }
 }
 
+const SKIP_PY_SCAN_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+];
+
 fn directory_contains_py_tests(dir: &Path) -> bool {
     directory_contains_py_tests_inner(dir, 0)
 }
@@ -221,13 +235,22 @@ fn directory_contains_py_tests_inner(dir: &Path, depth: usize) -> bool {
         return false;
     };
     entries.filter_map(Result::ok).any(|entry| {
-        let path = entry.path();
-        if path.is_dir() {
-            return directory_contains_py_tests_inner(&path, depth + 1);
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        let Ok(ft) = entry.file_type() else {
             return false;
         };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            return false;
+        };
+        if ft.is_dir() {
+            if SKIP_PY_SCAN_DIRS.contains(&name) {
+                return false;
+            }
+            return directory_contains_py_tests_inner(&entry.path(), depth + 1);
+        }
+        if !ft.is_file() {
+            return false;
+        }
         name.ends_with("_test.py") || (name.starts_with("test") && name.ends_with(".py"))
     })
 }
@@ -236,14 +259,50 @@ fn file_contains_target(path: &Path, target: &str) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    text.lines().any(|line| line.trim_start().starts_with(&format!("{target}:")))
+    text.lines().any(|line| {
+        if line.starts_with(char::is_whitespace) || line.starts_with('#') {
+            return false;
+        }
+        let Some(rest) = line.strip_prefix(target) else {
+            return false;
+        };
+        let rest = rest.trim_start_matches([' ', '\t']);
+        let Some(after_colon) = rest.strip_prefix(':') else {
+            return false;
+        };
+        // Reject Make variable assignments (`:=`, `::=`, `:::=`) while allowing
+        // single-colon (`test: deps`) and double-colon (`test:: deps`) rules.
+        let after = after_colon.strip_prefix(':').unwrap_or(after_colon);
+        !after.starts_with('=') && !after.starts_with(":=")
+    })
 }
 
 fn file_contains_recipe(path: &Path, recipe: &str) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    text.lines().any(|line| line.trim_start().starts_with(&format!("{recipe}:")))
+    text.lines().any(|line| {
+        if line.starts_with(char::is_whitespace) || line.starts_with('#') {
+            return false;
+        }
+        let l = line.strip_prefix('@').unwrap_or(line);
+        let Some(rest) = l.strip_prefix(recipe) else {
+            return false;
+        };
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            // Reject justfile variable assignments (`test := ...`).
+            return !after_colon.starts_with('=');
+        }
+        // Recipe with parameters (`test *args:` or `test target='all':`).
+        if !rest.starts_with([' ', '\t']) {
+            return false;
+        }
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with(":=") {
+            return false;
+        }
+        trimmed.contains(':') && !trimmed.contains(":=")
+    })
 }
 
 fn pyproject_mentions_pytest(path: &Path) -> bool {
@@ -298,41 +357,36 @@ fn matches_any_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn tmp_dir() -> PathBuf {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("itsy-verification-{uniq}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tmp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     #[test]
     fn detects_cargo_and_pytest_targets() {
         let dir = tmp_dir();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\n").unwrap();
-        fs::create_dir_all(dir.join("tests")).unwrap();
-        fs::write(dir.join("tests/test_outputs.py"), "print('ok')\n").unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\n").unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_outputs.py"), "print('ok')\n").unwrap();
 
-        let targets = discover(&dir);
+        let targets = discover(root);
         assert!(targets.has_authoritative_commands());
         let commands = targets.recommended_commands();
         assert!(commands.iter().any(|c| c == "cargo test"));
-        assert!(commands.iter().any(|c| c == &format!("python3 {}/tests/test_outputs.py", dir.display())));
+        assert!(commands.iter().any(|c| c == &format!("python3 {}/tests/test_outputs.py", root.display())));
         assert!(targets.matches_command("cargo test -- --nocapture"));
-        assert!(targets.matches_command(&format!("python3 {}/tests/test_outputs.py", dir.display())));
+        assert!(targets.matches_command(&format!("python3 {}/tests/test_outputs.py", root.display())));
     }
 
     #[test]
     fn detects_package_manager_test_command() {
         let dir = tmp_dir();
-        fs::write(dir.join("package.json"), "{\"scripts\":{\"test\":\"vitest\"}}\n").unwrap();
-        fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        let root = dir.path();
+        fs::write(root.join("package.json"), "{\"scripts\":{\"test\":\"vitest\"}}\n").unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
 
-        let targets = discover(&dir);
+        let targets = discover(root);
         assert!(targets.recommended_commands().iter().any(|c| c == "pnpm test"));
         assert!(targets.matches_command("pnpm test -- --runInBand"));
         assert!(!targets.matches_command("vitest run"));
@@ -341,20 +395,22 @@ mod tests {
     #[test]
     fn detects_nested_pytest_layout() {
         let dir = tmp_dir();
-        fs::create_dir_all(dir.join("tests/unit")).unwrap();
-        fs::write(dir.join("tests/unit/test_api.py"), "def test_ok():\n    assert True\n").unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/unit")).unwrap();
+        fs::write(root.join("tests/unit/test_api.py"), "def test_ok():\n    assert True\n").unwrap();
 
-        let targets = discover(&dir);
+        let targets = discover(root);
         assert!(targets.recommended_commands().iter().any(|c| c == "pytest -q"));
     }
 
     #[test]
     fn prompt_block_mentions_assets_and_commands() {
         let dir = tmp_dir();
-        fs::create_dir_all(dir.join("tests")).unwrap();
-        fs::write(dir.join("tests/test_outputs.py"), "print('ok')\n").unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_outputs.py"), "print('ok')\n").unwrap();
 
-        let block = discover(&dir).prompt_block().unwrap();
+        let block = discover(root).prompt_block().unwrap();
         assert!(block.contains("verification assets"));
         assert!(block.contains("preferred commands"));
     }
@@ -365,7 +421,7 @@ mod tests {
     #[test]
     fn empty_directory_yields_no_targets() {
         let dir = tmp_dir();
-        let targets = discover(&dir);
+        let targets = discover(dir.path());
         assert!(!targets.has_authoritative_commands(),
             "empty dir must have no commands, got: {:?}", targets.recommended_commands());
         assert!(targets.prompt_block().is_none(),
@@ -381,11 +437,11 @@ mod tests {
         let scope = tmp_dir();
         // A sibling dir containing test files — discover should NOT see these.
         let sibling = tmp_dir();
-        fs::create_dir_all(sibling.join("tests")).unwrap();
-        fs::write(sibling.join("tests/test_x.py"), "def test():\n    pass\n").unwrap();
-        fs::write(sibling.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        fs::create_dir_all(sibling.path().join("tests")).unwrap();
+        fs::write(sibling.path().join("tests/test_x.py"), "def test():\n    pass\n").unwrap();
+        fs::write(sibling.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
 
-        let targets = discover(&scope);
+        let targets = discover(scope.path());
         assert!(!targets.has_authoritative_commands(),
             "scope dir is empty — discover must not pick up sibling tempdir contents; got {:?}",
             targets.recommended_commands());
@@ -396,8 +452,8 @@ mod tests {
     #[test]
     fn detects_go_module() {
         let dir = tmp_dir();
-        fs::write(dir.join("go.mod"), "module example.com/x\n").unwrap();
-        let targets = discover(&dir);
+        fs::write(dir.path().join("go.mod"), "module example.com/x\n").unwrap();
+        let targets = discover(dir.path());
         assert!(targets.recommended_commands().iter().any(|c| c == "go test ./..."),
             "go.mod must yield `go test ./...`, got {:?}", targets.recommended_commands());
         assert!(targets.matches_command("go test ./..."));
@@ -409,18 +465,18 @@ mod tests {
     #[test]
     fn detects_makefile_targets() {
         let dir = tmp_dir();
-        fs::write(dir.join("Makefile"), "test:\n\techo ok\n").unwrap();
-        let targets = discover(&dir);
+        fs::write(dir.path().join("Makefile"), "test:\n\techo ok\n").unwrap();
+        let targets = discover(dir.path());
         assert!(targets.recommended_commands().iter().any(|c| c == "make test"));
 
         let dir2 = tmp_dir();
-        fs::write(dir2.join("Makefile"), "check:\n\techo ok\n").unwrap();
-        let targets2 = discover(&dir2);
+        fs::write(dir2.path().join("Makefile"), "check:\n\techo ok\n").unwrap();
+        let targets2 = discover(dir2.path());
         assert!(targets2.recommended_commands().iter().any(|c| c == "make check"));
 
         let dir3 = tmp_dir();
-        fs::write(dir3.join("Makefile"), "build:\n\techo ok\n").unwrap();
-        let targets3 = discover(&dir3);
+        fs::write(dir3.path().join("Makefile"), "build:\n\techo ok\n").unwrap();
+        let targets3 = discover(dir3.path());
         assert!(!targets3.has_authoritative_commands(),
             "Makefile with neither test nor check must yield nothing");
     }
@@ -430,8 +486,8 @@ mod tests {
     #[test]
     fn package_json_without_test_script_yields_nothing() {
         let dir = tmp_dir();
-        fs::write(dir.join("package.json"), "{\"name\":\"x\"}").unwrap();
-        let targets = discover(&dir);
+        fs::write(dir.path().join("package.json"), "{\"name\":\"x\"}").unwrap();
+        let targets = discover(dir.path());
         assert!(!targets.recommended_commands().iter().any(|c| c.ends_with(" test")),
             "package.json without test script must not advertise *test; got {:?}",
             targets.recommended_commands());
@@ -443,8 +499,8 @@ mod tests {
     #[test]
     fn matches_command_respects_word_boundary() {
         let dir = tmp_dir();
-        fs::write(dir.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
-        let targets = discover(&dir);
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        let targets = discover(dir.path());
         assert!(targets.matches_command("cargo test"));
         assert!(targets.matches_command("cargo test --release"));
         assert!(!targets.matches_command("cargo testify"),
@@ -452,5 +508,51 @@ mod tests {
         assert!(!targets.matches_command("cargo testbed --foo"),
             "cargo testbed should NOT match cargo test");
         assert!(!targets.matches_command("cargo build"));
+    }
+
+    #[test]
+    fn py_test_scan_skips_ignored_directories() {
+        let dir = tmp_dir();
+        for skipped in [".git", "node_modules", "target", ".venv", "venv", "__pycache__"] {
+            let sub = dir.path().join(skipped);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("test_hidden.py"), "def test_x(): pass\n").unwrap();
+        }
+        let targets = discover(dir.path());
+        assert!(
+            !targets.recommended_commands().iter().any(|c| c.contains("pytest")),
+            "py test scan must ignore build/vcs/venv directories; got {:?}",
+            targets.recommended_commands()
+        );
+    }
+
+    #[test]
+    fn makefile_and_justfile_ignore_variable_assignments() {
+        let dir = tmp_dir();
+        fs::write(
+            dir.path().join("Makefile"),
+            "test := foo\ntest ::= bar\ntest :::= baz\nbuild:\n\ttest: echo hi\n",
+        )
+        .unwrap();
+        let targets = discover(dir.path());
+        assert!(
+            !targets.has_authoritative_commands(),
+            "Makefile variable assignments must not match as `make test`; got {:?}",
+            targets.recommended_commands()
+        );
+
+        let dir_just = tmp_dir();
+        fs::write(dir_just.path().join("justfile"), "test := \"cargo test\"\nbuild:\n  echo ok\n").unwrap();
+        let targets_just = discover(dir_just.path());
+        assert!(
+            !targets_just.has_authoritative_commands(),
+            "justfile variable assignment must not match as `just test`; got {:?}",
+            targets_just.recommended_commands()
+        );
+
+        let dir_just_ok = tmp_dir();
+        fs::write(dir_just_ok.path().join("justfile"), "@test *args:\n  cargo test {{args}}\n").unwrap();
+        let targets_just_ok = discover(dir_just_ok.path());
+        assert!(targets_just_ok.recommended_commands().iter().any(|c| c == "just test"));
     }
 }

@@ -16,7 +16,7 @@ pub fn render_markdown_lines(text: &str, theme: &Theme, indent: &str) -> Vec<Lin
     let mut in_code = false;
     let mut code_lang = String::new();
 
-    for raw in text.split('\n') {
+    for raw in text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
         let trimmed = raw.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             if !in_code {
@@ -228,5 +228,19 @@ mod tests {
             .join("\n");
         assert!(text.contains("print('hi')"));
         assert!(text.contains("streaming"));
+    }
+
+    #[test]
+    fn handles_crlf_horizontal_rules_and_headings() {
+        let t = Theme::tokyo_night();
+        let lines = render_markdown_lines("# Heading\r\n---\r\nbody\r\n", &t, "  ");
+        let text: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Heading"));
+        assert!(text.contains("───"), "CRLF horizontal rule must render as rule, got: {text:?}");
+        assert!(!text.contains('\r'), "CRLF carriage returns must be stripped");
     }
 }

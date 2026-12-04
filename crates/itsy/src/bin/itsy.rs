@@ -6,7 +6,6 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -14,7 +13,7 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader as TokioBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader as TokioBufReader};
 
 use itsy::runtime::agent_loop::{AgentSession, AgentSessionReadOnly, AgentSessionShared, AgentSessionMutable, GuardAction};
 use itsy::commands::{handle_command, CommandCtx, CommandResult};
@@ -28,7 +27,7 @@ use itsy::governor::early_stop::EarlyStopDetector;
 use itsy::mcp_bridge::McpBridge;
 use itsy::memory::MemoryStore;
 use itsy::model_client::{
-    chat_completion, run_validation, stream_final_response, ChatContext,
+    chat_completion, run_validation_in, stream_final_response, ChatContext,
 };
 use itsy::plugins::loader::PluginLoader;
 use itsy::plugins::skills::SkillManager;
@@ -144,9 +143,20 @@ struct Cli {
 
 // ── Helpers: estimation & history compaction ─────────────────────────────────
 
+fn parse_shell_exit_code(err: &str) -> Option<i32> {
+    err.strip_prefix("Exit code ")
+        .or_else(|| err.strip_prefix("Exit "))
+        .and_then(|n| n.trim().parse::<i32>().ok())
+}
+
+fn is_informational_shell_exit_one(tool_name: &str, err: &str) -> bool {
+    (tool_name == "bash" || tool_name == "run") && parse_shell_exit_code(err) == Some(1)
+}
+
 /// Emit an informational line: routes cleanly into the fullscreen TUI chat
 /// log when active (stripping raw ANSI escape codes so the alternate screen is
-/// never corrupted), or prints to stdout in classic / non-interactive mode.
+/// never corrupted), logs silently in `--mcp` server mode so JSON-RPC stdout is
+/// never corrupted, or prints to stdout in classic / non-interactive mode.
 fn emit_line(session: &AgentSession, msg: &str) {
     let fs = session.mutable.lock().fullscreen.clone();
     if let Some(fs) = fs {
@@ -154,6 +164,12 @@ fn emit_line(session: &AgentSession, msg: &str) {
         let trimmed = clean.trim();
         if !trimmed.is_empty() {
             fs.add_chat(itsy::fullscreen::ChatRole::System, trimmed.to_string());
+        }
+    } else if itsy::tools_impl::mcp_client::is_mcp_server_mode() {
+        let clean = itsy::security::strip_ansi(msg);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            itsy::session_log::log(trimmed);
         }
     } else {
         println!("{msg}");
@@ -176,7 +192,7 @@ fn emit_err(session: &AgentSession, msg: &str) {
 
 /// Execute one user turn: build prompt, loop chatCompletion + tool calls,
 /// run guards / validation / contract hooks, and surface output to stdout or TUI.
-async fn handle_turn(prompt_in: &str, session: &AgentSession) {
+async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> {
     // Reset early-stop bookkeeping for a fresh turn.
     session.mutable.lock().early_stop.new_turn();
 
@@ -276,23 +292,26 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     }
                 }
             }
+            let mut clarifier_reply: Option<String> = None;
             if let Some(data) = response {
                 record_usage(&data, session, false);
                 if let Some(msg) = data.pointer("/choices/0/message") {
                     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                        clarifier_reply = Some(content.to_string());
                         session.mutable.lock().history
                             .push(json!({"role": "assistant", "content": content}));
                         let fs_handle = session.mutable.lock().fullscreen.clone();
                         if let Some(fs) = fs_handle {
                             fs.add_chat(itsy::fullscreen::ChatRole::Assistant, content.to_string());
-                        } else {
+                        } else if !itsy::tools_impl::mcp_client::is_mcp_server_mode() {
                             println!("{}", tui::render_markdown(content));
                         }
                     }
                 }
             }
+            let _ = session.mutable.lock().trace.stop();
             // Wait for the user to clarify on the next REPL iteration.
-            return;
+            return clarifier_reply;
         }
     }
 
@@ -304,7 +323,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
         format!("{}{}", user_msg, format_references_for_prompt(&refs))
     };
     if should_inject_git_context(&user_msg) {
-        if let Some(ctx) = get_git_diff_context(&session.ro.cwd) {
+        let cwd_for_git = session.ro.cwd.clone();
+        if let Ok(Some(ctx)) = tokio::task::spawn_blocking(move || get_git_diff_context(&cwd_for_git)).await {
             augmented.push_str(&ctx);
         }
     }
@@ -383,6 +403,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
     // Reset any pending Ctrl+C presses from earlier turns; the user starts
     // each turn with a clean slate.
     itsy::interrupt::reset();
+
+    let mut final_reply: Option<String> = None;
 
     // 7) Main while-loop.
     loop {
@@ -675,12 +697,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
 
             // Buffer any mid-batch `role: "user"` steering messages so they are
             // always appended AFTER every `role: "tool"` reply in this batch.
-            // Also track which `tool_call_id`s received a reply so an early
-            // `break` never leaves orphaned tool calls in history.
+            // Track replies by batch index (not just `tool_call_id`) so missing
+            // or duplicate IDs still receive 1-to-1 `[SKIPPED]` replies on early break.
             let mut deferred_user_msgs: Vec<Value> = Vec::new();
-            let mut replied_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut replied: Vec<bool> = vec![false; tool_calls.len()];
 
-            for tc in &tool_calls {
+            for (tc_idx, tc) in tool_calls.iter().enumerate() {
                 state.tool_calls_this_turn += 1;
                 let name = tc
                     .pointer("/function/name")
@@ -733,7 +755,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                         emit_line(session, &format!("  \x1b[33m⚠ {message}\x1b[0m"));
                     }
                     state.recovery_temp = Some(0.55);
-                    replied_ids.insert(id.clone());
+                    replied[tc_idx] = true;
                     state.consecutive_blocks += 1;
                     if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
                         break;
@@ -758,7 +780,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                                     "result": signal.injection
                                 })).unwrap_or_default()
                             }));
-                            replied_ids.insert(id.clone());
+                            replied[tc_idx] = true;
                             state.consecutive_blocks += 1;
                             if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
                                 break;
@@ -772,7 +794,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 if state.check_idempotent_write(
                     &name, &args, &id, &mut session.mutable.lock().history,
                 ).is_some() {
-                    replied_ids.insert(id.clone());
+                    replied[tc_idx] = true;
                     continue;
                 }
 
@@ -780,7 +802,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 let fs_handle = session.mutable.lock().fullscreen.clone();
                 if let Some(fs) = &fs_handle {
                     fs.add_tool(&name, "running", "");
-                } else {
+                } else if !itsy::tools_impl::mcp_client::is_mcp_server_mode() {
                     println!("{}", tui::tool_start(&name));
                 }
 
@@ -833,7 +855,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 // Track edited files and reset readonly-turn counter on any mutating call.
                 const MUTATING_TOOLS: &[&str] = &[
                     "write_file", "patch", "read_and_patch", "create_file",
-                    "move_file", "delete_file", "append_file",
+                    "move_file", "delete_file", "append_file", "create_and_run",
                 ];
                 if MUTATING_TOOLS.contains(&name.as_str()) {
                     // Even a failed edit attempt (e.g. patch mismatch) is an
@@ -972,7 +994,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             "tool_call_id": id,
                             "content": err_text,
                         }));
-                        replied_ids.insert(id.clone());
+                        replied[tc_idx] = true;
                         deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
@@ -1000,7 +1022,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     "tool_call_id": id,
                     "content": capped,
                 }));
-                replied_ids.insert(id.clone());
+                replied[tc_idx] = true;
 
                 // Recency-weighted tool guidance: when the same tool fails
                 // ≥2 times consecutively, inject a brief actionable hint.
@@ -1011,7 +1033,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     // failure if the exit code is > 1 or it's a non-exit-code error.
                     let had_error = result.get("error").map(|e| {
                         let msg = e.as_str().unwrap_or("");
-                        !((name == "bash" || name == "run") && msg == "Exit code 1")
+                        !is_informational_shell_exit_one(&name, msg)
                     }).unwrap_or(false);
                     if had_error {
                         let n = state.recent_tool_failures
@@ -1041,9 +1063,24 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     };
                     let file_path = file_path.to_string();
 
-                    // Verification governor: routes to Accept / Retry / Decompose.
+                    // Verification governor: run syntax check off the async
+                    // runtime without holding `session.mutable.lock()`, then
+                    // record the result and route to Accept / Retry / Decompose.
+                    let fp_verify = file_path.clone();
+                    let cwd_verify = session.ro.cwd.clone();
+                    let verify_res = tokio::task::spawn_blocking(move || {
+                        itsy::governor::verify_code_in(&fp_verify, &cwd_verify)
+                    })
+                    .await
+                    .unwrap_or(itsy::governor::VerifyResult {
+                        passed: true,
+                        confidence: 0.0,
+                        compiled: false,
+                        executed: false,
+                        errors: Vec::new(),
+                    });
                     let action = session.mutable.lock().verification
-                        .check_and_enforce(&file_path);
+                        .record_and_enforce(&file_path, &session.ro.cwd, verify_res);
                     match action {
                         HardFailAction::Accept { .. } => {
                             if state.improvement_attempts
@@ -1065,7 +1102,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                             // what the user wanted?" Cheap to wire, costs
                             // one LLM call per accepted edit when enabled.
                             if itsy::settings::get().validate_edits {
-                                if let Ok(content) = std::fs::read_to_string(&file_path) {
+                                let target_path = session.ro.cwd.join(&file_path);
+                                if let Ok(content) = tokio::fs::read_to_string(&target_path).await {
                                     let cfg_snapshot = session.shared.read().config.clone();
                                     let result = itsy::runtime::features::verify_and_fix::validate_edit_with_config(
                                         &file_path,
@@ -1175,8 +1213,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                     }
 
                     // Also run the inline runValidation (lint/compile/etc.)
-                    // as a quick sanity check — surfaces in trace recorder.
-                    if let Some(v) = run_validation(&file_path) {
+                    // off the async worker thread with bounded timeout.
+                    let fp_val = file_path.clone();
+                    let cwd_val = session.ro.cwd.clone();
+                    if let Ok(Some(v)) = tokio::task::spawn_blocking(move || {
+                        run_validation_in(&fp_val, &cwd_val)
+                    })
+                    .await
+                    {
                         session.mutable.lock().trace.record_validation(
                             &file_path,
                             v.passed,
@@ -1191,7 +1235,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 // false AUTO-FIX/DECOMPOSE loops.
                 let is_hard_bash_error = result.get("error").map(|e| {
                     let msg = e.as_str().unwrap_or("");
-                    !((name == "bash" || name == "run") && msg == "Exit code 1")
+                    !is_informational_shell_exit_one(&name, msg)
                 }).unwrap_or(false);
                 if (name == "bash" || name == "run" || name == "create_and_run")
                     && is_hard_bash_error
@@ -1269,12 +1313,14 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 // Exit code 1 is informational for many programs (pdflatex, diff,
                 // test, grep) — only count exit codes > 1 as hard failures.
                 if name == "bash" || name == "run" {
-                    let exit_code = result.get("error")
-                        .and_then(|e| e.as_str())
-                        .and_then(|msg| msg.strip_prefix("Exit code "))
-                        .and_then(|n| n.parse::<i32>().ok())
-                        .filter(|&c| c != 1)   // exit 1 = informational, not a hard failure
-                        .unwrap_or_else(|| if result.get("error").is_none() { 0 } else { 2 });
+                    let exit_code = match result.get("error").and_then(|e| e.as_str()) {
+                        None => 0,
+                        Some(msg) => match parse_shell_exit_code(msg) {
+                            Some(1) => 0, // exit 1 = informational, not a hard failure
+                            Some(c) => c,
+                            None => 2,
+                        },
+                    };
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let bash_signal = {
                         session.mutable.lock().early_stop.record_bash_result(exit_code, command)
@@ -1291,9 +1337,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             // messages are appended (prevents HTTP 400 orphaned-tool-call errors).
             {
                 let mut locked = session.mutable.lock();
-                for tc in &tool_calls {
-                    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    if !replied_ids.contains(id) {
+                for (tc_idx, tc) in tool_calls.iter().enumerate() {
+                    if !replied[tc_idx] {
+                        let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         locked.history.push(json!({
                             "role": "tool",
                             "tool_call_id": id,
@@ -1360,13 +1406,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 "role": "assistant",
                 "content": "(no response from model after multiple retries)",
             }));
+            final_reply = Some("(no response from model after multiple retries)".into());
             break;
         }
         state.force_disable_thinking = false;
 
         // Badger: action-task gave no-tool short response. Skip when the
         // router pinned us to `respond` (no tools available — badgering
-        // would spin the loop), and only fire when there's actual content.
+        // would spin the loop), cap retries to prevent infinite loops, and
+        // only fire when there's actual content.
         if state.tool_calls_this_turn == 0
             && state.current_category.as_deref() != Some("respond")
             && matches!(task_type, "coding" | "editing" | "backend")
@@ -1375,14 +1423,22 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 .map(|c| !c.contains('?') && c.len() < 200 && !c.is_empty())
                 .unwrap_or(false)
         {
-            if let Some(content) = &content_opt {
-                let mut locked = session.mutable.lock();
-                locked.history.push(json!({"role": "assistant", "content": content}));
-                locked.history.push(json!({
-                    "role": "user",
-                    "content": "[SYSTEM] You responded without using any tools. This task requires file operations. Use the appropriate tools (read_file, write_file, patch, etc.) — actually do it.",
-                }));
-                continue;
+            const MAX_BADGER_RETRIES: u32 = 2;
+            let n = *state
+                .per_turn_repeats
+                .entry("__badger".into())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            if n <= MAX_BADGER_RETRIES {
+                if let Some(content) = &content_opt {
+                    let mut locked = session.mutable.lock();
+                    locked.history.push(json!({"role": "assistant", "content": content}));
+                    locked.history.push(json!({
+                        "role": "user",
+                        "content": "[SYSTEM] You responded without using any tools. This task requires file operations. Use the appropriate tools (read_file, write_file, patch, etc.) — actually do it.",
+                    }));
+                    continue;
+                }
             }
         }
 
@@ -1398,6 +1454,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
 
         // Stream/print the final response.
         if let Some(content) = &content_opt {
+            final_reply = Some(content.clone());
             session.mutable.lock().history
                 .push(json!({"role": "assistant", "content": content}));
 
@@ -1408,7 +1465,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
             let fs_assist = session.mutable.lock().fullscreen.clone();
             if let Some(fs) = &fs_assist {
                 fs.end_stream();
-            } else {
+            } else if !itsy::tools_impl::mcp_client::is_mcp_server_mode() {
                 println!("{}", tui::render_markdown(content));
             }
         } else if state.tool_calls_this_turn == 0 {
@@ -1422,7 +1479,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 fs.set_streaming(true);
             }
             let timeout_secs = itsy::settings::get().request_timeout_ms.div_ceil(1000).max(1);
-            if let Some(out) = stream_final_response(
+            let mcp_quiet = itsy::tools_impl::mcp_client::is_mcp_server_mode();
+            let streamed = stream_final_response(
                 &cfg.model.name,
                 &cfg.model.base_url,
                 cfg.model.api_key.as_deref(),
@@ -1432,21 +1490,24 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
                 |tok| {
                     if let Some(ref fs) = fs_handle {
                         fs.stream_token(tok);
-                    } else {
+                    } else if !mcp_quiet {
                         print!("{tok}");
                         io::stdout().lock().flush().ok();
                     }
                 },
             )
-            .await
+            .await;
             {
-                let _ = early;
-                session.mutable.lock().history
-                    .push(json!({"role": "assistant", "content": out}));
+                let mut locked = session.mutable.lock();
+                locked.early_stop = early;
+                if let Some(out) = streamed {
+                    final_reply = Some(out.clone());
+                    locked.history.push(json!({"role": "assistant", "content": out}));
+                }
             }
             if let Some(ref fs) = fs_handle {
                 fs.end_stream();
-            } else {
+            } else if !mcp_quiet {
                 println!();
             }
         }
@@ -1476,6 +1537,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) {
 
     // Stop the trace recorder for this turn.
     let _ = session.mutable.lock().trace.stop();
+    final_reply
 }
 
 fn record_usage(data: &Value, session: &AgentSession, is_tool_call: bool) {
@@ -1535,6 +1597,9 @@ fn tool_result_summary(name: &str, result: &Value, elapsed_ms: u64) -> (&'static
 }
 
 fn print_tool_result(name: &str, result: &Value, elapsed_ms: u64, verbose: bool) {
+    if itsy::tools_impl::mcp_client::is_mcp_server_mode() {
+        return;
+    }
     if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
         println!("  {}", tui::tool_error(err));
     } else if let Some(action) = result.get("action").and_then(|v| v.as_str()) {
@@ -1564,25 +1629,46 @@ fn print_tool_result(name: &str, result: &Value, elapsed_ms: u64, verbose: bool)
 }
 
 async fn try_auto_commit(session: &AgentSession, cwd: &Path, task: &str, edited: &[String]) {
-    let status = Command::new("git")
+    let mut status_cmd = tokio::process::Command::new("git");
+    status_cmd
         .args(["status", "--porcelain"])
         .current_dir(cwd)
-        .output();
-    let Ok(out) = status else { return };
-    if out.stdout.is_empty() {
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), status_cmd.output()).await else {
+        return;
+    };
+    if !out.status.success() || out.stdout.is_empty() {
         return;
     }
     let edited_vec: Vec<String> = edited.to_vec();
     let msg = itsy::runtime::features::commit_message::generate_commit_message(task, &edited_vec).await;
-    let _ = Command::new("git")
+    let mut add_cmd = tokio::process::Command::new("git");
+    add_cmd
         .args(["add", "-A"])
         .current_dir(cwd)
-        .status();
-    if Command::new("git")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let add_ok = tokio::time::timeout(Duration::from_secs(15), add_cmd.output())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !add_ok {
+        return;
+    }
+    let mut commit_cmd = tokio::process::Command::new("git");
+    commit_cmd
         .args(["commit", "-m", &msg])
         .current_dir(cwd)
-        .status()
-        .map(|s| s.success())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if tokio::time::timeout(Duration::from_secs(15), commit_cmd.output())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|o| o.status.success())
         .unwrap_or(false)
     {
         emit_line(
@@ -1594,7 +1680,7 @@ async fn try_auto_commit(session: &AgentSession, cwd: &Path, task: &str, edited:
 
 // ── Non-interactive entrypoint ───────────────────────────────────────────────
 
-async fn run_non_interactive(session: &AgentSession, prompt: Option<String>) {
+async fn run_non_interactive(session: &Arc<AgentSession>, prompt: Option<String>) -> bool {
     let prompt = match prompt {
         Some(p) if !p.is_empty() => p,
         _ => {
@@ -1605,9 +1691,11 @@ async fn run_non_interactive(session: &AgentSession, prompt: Option<String>) {
     };
     if prompt.is_empty() {
         eprintln!("No prompt provided.");
-        std::process::exit(1);
+        return false;
     }
-    handle_turn(&prompt, session).await;
+    let _ = handle_turn(&prompt, session).await;
+    persist_session_after_turn(session, false);
+    true
 }
 
 // std::io::Read import for read_to_string above.
@@ -1687,18 +1775,74 @@ async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentS
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.args(["-c", command])
                     .current_dir(&cwd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
                     .kill_on_drop(true);
-                match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
-                    Ok(Ok(o)) => {
-                        let combined = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                        sanitize_tool_output(&combined).chars().take(4000).collect()
+                #[cfg(unix)]
+                cmd.process_group(0);
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        let mut stdout_pipe = child.stdout.take();
+                        let mut stderr_pipe = child.stderr.take();
+                        // Keep `child` owned outside the timeout future and reap only
+                        // after both pipes drain so on timeout `child` is still unreaped
+                        // (zero PID-reuse window when signalling the process group).
+                        // Cap buffered bytes per stream to avoid OOM on runaway output.
+                        const MAX_MCP_BASH_STREAM_BYTES: usize = 256 * 1024;
+                        async fn read_async_capped<R: tokio::io::AsyncRead + Unpin>(
+                            pipe: Option<R>,
+                            cap: usize,
+                        ) -> Vec<u8> {
+                            let Some(mut s) = pipe else { return Vec::new() };
+                            let mut out = Vec::new();
+                            let mut chunk = [0u8; 8192];
+                            loop {
+                                match s.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let rem = cap.saturating_sub(out.len());
+                                        if rem > 0 {
+                                            out.extend_from_slice(&chunk[..n.min(rem)]);
+                                        }
+                                    }
+                                }
+                            }
+                            out
+                        }
+                        let run_res = tokio::time::timeout(Duration::from_secs(secs), async {
+                            let out_fut = read_async_capped(stdout_pipe.take(), MAX_MCP_BASH_STREAM_BYTES);
+                            let err_fut = read_async_capped(stderr_pipe.take(), MAX_MCP_BASH_STREAM_BYTES);
+                            let (out_bytes, err_bytes) = tokio::join!(out_fut, err_fut);
+                            let _ = child.wait().await?;
+                            Ok::<(Vec<u8>, Vec<u8>), std::io::Error>((out_bytes, err_bytes))
+                        })
+                        .await;
+                        match run_res {
+                            Ok(Ok((out_bytes, err_bytes))) => {
+                                let combined = format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&out_bytes),
+                                    String::from_utf8_lossy(&err_bytes)
+                                );
+                                sanitize_tool_output(&combined).chars().take(4000).collect()
+                            }
+                            Ok(Err(e)) => format!("Error: {e}"),
+                            Err(_) => {
+                                #[cfg(unix)]
+                                if let Some(pid) = child.id() {
+                                    let _ = nix::sys::signal::killpg(
+                                        nix::unistd::Pid::from_raw(pid as i32),
+                                        nix::sys::signal::Signal::SIGKILL,
+                                    );
+                                }
+                                let _ = child.start_kill();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                                format!("Error: timed out after {secs}s")
+                            }
+                        }
                     }
-                    Ok(Err(e)) => format!("Error: {e}"),
-                    Err(_) => format!("Error: timed out after {secs}s"),
+                    Err(e) => format!("Error: {e}"),
                 }
             }
         }
@@ -1769,8 +1913,11 @@ async fn handle_mcp_tool_call(id: Value, params: Option<Value>, session: &AgentS
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            handle_turn(&message, session).await;
-            "Agent finished.".into()
+            handle_turn(&message, session)
+                .await
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Agent finished.".into())
         }
         other => format!("Unknown tool: {other}"),
     };
@@ -1845,10 +1992,40 @@ fn build_session(
     }
 }
 
+/// Reset per-conversation file/loop tracking state (preserving `history`).
+fn reset_session_trackers(session: &AgentSession) {
+    {
+        let shared = session.shared.read();
+        shared.read_tracker.reset();
+        shared.file_state.reset();
+    }
+    let mut locked = session.mutable.lock();
+    locked.current_tool_category = None;
+    locked.tool_repeat_counts.clear();
+    locked.mutated_paths.clear();
+    locked.bash_loop_keys.clear();
+    locked.readonly_turn_count = 0;
+    locked.total_mutating_calls = 0;
+    locked.early_stop.new_turn();
+}
+
+/// Reset per-conversation history and loop/file tracking state when clearing
+/// or switching to a brand-new chat.
+fn reset_session_conversation_state(session: &AgentSession) {
+    reset_session_trackers(session);
+    session.mutable.lock().history.clear();
+}
+
 /// Dispatch a slash command against live `AgentSession` state and sync any
 /// mutations (`config`, `history`, `settings`, `sessions`, `skills`)
 /// back without holding session locks across `.await`.
 async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandResult> {
+    let mut parts = cmd.split_whitespace();
+    let head = parts.next().unwrap_or("");
+    let sub = parts.next();
+    let is_clear = head == "/clear";
+    let is_session_switch =
+        matches!(head, "/resume" | "/sessions") && !matches!(sub, None | Some("list"));
     let cwd = session.ro.cwd.clone();
     let (cfg_arc, mem_arc, tokens_arc, tm_arc, sessions_arc, skills_arc) = {
         let mut shared = session.shared.write();
@@ -1920,18 +2097,31 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
         if let Ok(m) = Arc::try_unwrap(hist_arc) {
             locked.history = m.into_inner();
         }
-        if let Some(fs) = locked.fullscreen.clone() {
+        let fs_opt = locked.fullscreen.clone();
+        let history_empty = locked.history.is_empty();
+        let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
+        let est = itsy::session::tokens::estimate_history_tokens(&locked.history) as u32;
+        drop(locked);
+
+        if is_clear || is_session_switch {
+            reset_session_trackers(session);
+        }
+        if let Some(fs) = fs_opt {
             if model_changed {
+                fs.set_provider(itsy::providers_detect::resolve_provider_label(
+                    &updated_cfg.model.provider,
+                    &updated_cfg.model.base_url,
+                ));
                 fs.set_model(updated_cfg.model.name.clone());
                 fs.set_context_window(updated_cfg.context.detected_window);
             }
-            let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
-            fs.set_compressed_tokens(comp);
-            if locked.history.is_empty() {
-                fs.set_token_count(0, 0);
+            if is_clear {
+                fs.clear_chat();
             } else {
-                let est = itsy::session::tokens::estimate_history_tokens(&locked.history) as u32;
-                if comp > 0 {
+                fs.set_compressed_tokens(comp);
+                if history_empty {
+                    fs.set_token_count(0, 0);
+                } else if comp > 0 {
                     fs.set_token_count(est, 0);
                 }
             }
@@ -2189,7 +2379,7 @@ async fn run_repl(session: &Arc<AgentSession>) -> Result<()> {
             println!("\n  bye");
             break;
         }
-        let line = input.trim_end_matches('\n').to_string();
+        let line = input.trim_end_matches(['\r', '\n']).to_string();
         if line.is_empty() {
             continue;
         }
@@ -2227,10 +2417,10 @@ async fn run_fullscreen_repl(
     let fs = Arc::new(Fullscreen::with_theme_name(&theme_name));
     {
         let cfg = session.shared.read().config.clone();
-        let provider_label = itsy::providers_detect::preset_by_id(&cfg.model.provider)
-            .or_else(|| itsy::providers_detect::preset_for_url(&cfg.model.base_url))
-            .map(|p| p.id.to_string())
-            .unwrap_or_else(|| cfg.model.provider.clone());
+        let provider_label = itsy::providers_detect::resolve_provider_label(
+            &cfg.model.provider,
+            &cfg.model.base_url,
+        );
         fs.set_provider(provider_label);
         fs.set_model(cfg.model.name.clone());
         let ctx_window = if cfg.context.detected_window > 0 {
@@ -2242,12 +2432,17 @@ async fn run_fullscreen_repl(
         if ctx_window > 0 {
             fs.set_context_window(ctx_window);
         }
-        // Best-effort git branch detection for the header bar.
-        let branch = Command::new("git")
+        // Best-effort git branch detection for the header bar (non-blocking).
+        let mut branch_cmd = tokio::process::Command::new("git");
+        branch_cmd
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(&session.ro.cwd)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let branch = tokio::time::timeout(Duration::from_secs(3), branch_cmd.output())
+            .await
             .ok()
+            .and_then(|r| r.ok())
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty() && s != "HEAD");
@@ -2318,8 +2513,8 @@ async fn run_fullscreen_repl(
     // Watch our own binary on disk (inode + mtime): if the user upgrades `itsy`
     // externally via `install.sh` or `itsy --update` in another terminal while
     // this TUI is idle, hot-reload seamlessly into the new binary (just like `paneo`).
+    #[cfg(unix)]
     if let Ok(exe_path) = std::env::current_exe() {
-        #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if let Ok(meta0) = std::fs::metadata(&exe_path) {
@@ -2418,31 +2613,8 @@ async fn run_fullscreen_repl(
                     fs_models.set_config_models(models);
                 });
             }
-            UiEvent::SaveConfig(vals) => {
-                let updated_cfg = {
-                    let mut shared = session.shared.write();
-                    vals.apply_to_config(&mut shared.config);
-                    shared.config.clone()
-                };
-                // Sync global settings immediately.
-                let new_settings = itsy::settings::from_full_config(&updated_cfg);
-                itsy::settings::init(new_settings);
-                fs.set_provider(updated_cfg.model.provider.clone());
-                fs.set_model(updated_cfg.model.name.clone());
-                fs.set_context_window(updated_cfg.context.detected_window);
-                fs.set_theme_name(&updated_cfg.tui.theme);
-                // Persist to ~/.config/itsy/config.toml.
-                let file = itsy::config::ConfigFile::from(&updated_cfg);
-                if let Err(e) = file.save_to_path(&itsy::paths::config_file()) {
-                    fs.set_status(format!("Save failed: {e}"));
-                } else {
-                    fs.set_status(format!(
-                        "Saved · {} · {} ({}k)",
-                        updated_cfg.model.provider,
-                        updated_cfg.model.name,
-                        updated_cfg.context.detected_window / 1024
-                    ));
-                }
+            UiEvent::SaveConfig(save) => {
+                apply_and_save_config(&session, &fs, &save, &itsy::paths::config_file());
             }
             UiEvent::InstallUpdate(info) => {
                 fs.set_update_installing();
@@ -2481,6 +2653,7 @@ async fn run_fullscreen_repl(
                 if let Some(rec) = loaded {
                     let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
                     let msgs = rec.messages.clone();
+                    reset_session_conversation_state(&session);
                     session.mutable.lock().history = msgs.clone();
                     replay_history_to_fullscreen(&fs, Some(&title), &msgs);
                     fs.set_status(format!("Resumed · {title}"));
@@ -2490,7 +2663,7 @@ async fn run_fullscreen_repl(
             }
             UiEvent::NewSession => {
                 session.shared.write().sessions.create();
-                session.mutable.lock().history.clear();
+                reset_session_conversation_state(&session);
                 fs.clear_chat();
                 fs.set_session_title("main");
                 fs.set_status("Started new chat");
@@ -2503,7 +2676,7 @@ async fn run_fullscreen_repl(
                     active_now
                 };
                 if was_active {
-                    session.mutable.lock().history.clear();
+                    reset_session_conversation_state(&session);
                     fs.clear_chat();
                     fs.set_session_title("main");
                 }
@@ -2512,6 +2685,15 @@ async fn run_fullscreen_repl(
             }
             UiEvent::Command(payload) => {
                 let trimmed = payload.trim();
+                let head = trimmed.split_whitespace().next().unwrap_or("");
+                if head == "/clear" {
+                    session.shared.write().sessions.current = None;
+                    reset_session_conversation_state(&session);
+                    fs.clear_chat();
+                    fs.set_session_title("main");
+                    fs.set_status("Session cleared");
+                    continue;
+                }
                 if trimmed == "/resume"
                     || trimmed == "/sessions"
                     || trimmed.starts_with("/resume ")
@@ -2529,7 +2711,7 @@ async fn run_fullscreen_repl(
                         }
                         Some("new") => {
                             session.shared.write().sessions.create();
-                            session.mutable.lock().history.clear();
+                            reset_session_conversation_state(&session);
                             fs.clear_chat();
                             fs.set_session_title("main");
                             fs.set_status("Started new chat");
@@ -2540,6 +2722,7 @@ async fn run_fullscreen_repl(
                                 if let Some(rec) = loaded {
                                     let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
                                     let msgs = rec.messages.clone();
+                                    reset_session_conversation_state(&session);
                                     session.mutable.lock().history = msgs.clone();
                                     replay_history_to_fullscreen(&fs, Some(&title), &msgs);
                                     fs.set_status(format!("Resumed · {title}"));
@@ -2555,6 +2738,7 @@ async fn run_fullscreen_repl(
                             if let Some(rec) = loaded {
                                 let title = rec.title.clone().unwrap_or_else(|| "Untitled chat".into());
                                 let msgs = rec.messages.clone();
+                                reset_session_conversation_state(&session);
                                 session.mutable.lock().history = msgs.clone();
                                 replay_history_to_fullscreen(&fs, Some(&title), &msgs);
                                 fs.set_status(format!("Resumed · {title}"));
@@ -2646,10 +2830,94 @@ async fn run_fullscreen_repl(
     Ok(relaunch_exe)
 }
 
-/// Build [`Config`] and [`Flags`] from CLI args, then merge everything into
-/// global [`Settings`]. Returns `(config, flags, context_window_pinned)`.
-/// Exits the process on errors (missing model, bad `--set`).
-fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Flags, bool) {
+/// Apply `/config` edits to the live session, global [`itsy::settings`], and
+/// fullscreen chrome, then persist ONLY the edited `/config` fields onto the
+/// clean on-disk config at `config_path` so transient CLI flags and `--set`
+/// overrides (including panel-visible ones like `--auto-approve`, `--model`,
+/// `--set tools.web_browse=true`, or `--set model.api_key=...`) are never
+/// leaked into `config.toml`.
+fn apply_and_save_config(
+    session: &AgentSession,
+    fs: &itsy::fullscreen::Fullscreen,
+    save: &itsy::fullscreen_widgets::config_panel::ConfigSave,
+    config_path: &Path,
+) {
+    let updated_cfg = {
+        let mut shared = session.shared.write();
+        save.apply_to_live_config(&mut shared.config);
+        shared.config.clone()
+    };
+    // Sync only `/config`-managed fields into global `itsy::settings` so
+    // non-panel live overrides (such as `--set limits.request_timeout_ms=120000`,
+    // `git.auto_commit`, `tools.bash_timeout`, etc.) remain untouched.
+    itsy::settings::update(|s| {
+        s.provider = updated_cfg.model.provider.clone();
+        s.base_url = updated_cfg.model.base_url.clone();
+        s.model_name = updated_cfg.model.name.clone();
+        s.api_key = updated_cfg.model.api_key.clone();
+        s.detected_window = updated_cfg.context.detected_window;
+        s.auto_approve = updated_cfg.tui.auto_approve;
+        s.thinking_budget = updated_cfg.features.thinking_budget;
+        s.web_browse = updated_cfg.tools.web_browse;
+        s.shell_persist = updated_cfg.tools.shell_persist;
+        s.allow_outside_paths = updated_cfg.security.allow_outside_paths;
+        s.check_updates = updated_cfg.updates.check;
+    });
+    let live_provider_label = itsy::providers_detect::resolve_provider_label(
+        &updated_cfg.model.provider,
+        &updated_cfg.model.base_url,
+    );
+    fs.set_provider(live_provider_label);
+    fs.set_model(updated_cfg.model.name.clone());
+    fs.set_context_window(updated_cfg.context.detected_window);
+    fs.set_theme_name(&updated_cfg.tui.theme);
+    // Persist to `config_path` from the persisted on-disk base (never
+    // `session.shared.config`), overlaying only edited fields so transient
+    // CLI flags and `--set` overrides stay session-only.
+    let persist_res = itsy::config::load_persisted_config_state(config_path).and_then(
+        |(mut persisted, existed)| {
+            save.apply_to_persisted_config(&mut persisted, existed);
+            let file = itsy::config::ConfigFile::from(&persisted);
+            file.save_to_path(config_path)?;
+            Ok(persisted)
+        },
+    );
+    match persist_res {
+        Err(e) => {
+            fs.set_status(format!("Save failed: {e}"));
+        }
+        Ok(saved_cfg) => {
+            let saved_provider = itsy::providers_detect::resolve_provider_label(
+                &saved_cfg.model.provider,
+                &saved_cfg.model.base_url,
+            );
+            let display_provider = if saved_provider.is_empty() {
+                "custom"
+            } else {
+                saved_provider.as_str()
+            };
+            let display_model = if saved_cfg.model.name.is_empty() {
+                "(no model)"
+            } else {
+                saved_cfg.model.name.as_str()
+            };
+            fs.set_status(format!(
+                "Saved · {} · {} ({}k)",
+                display_provider,
+                display_model,
+                saved_cfg.context.detected_window / 1024
+            ));
+        }
+    }
+}
+
+/// Load [`Config`] + [`Flags`] and merge CLI `--set` overrides into [`Settings`],
+/// reflecting every override back onto `config`. Does not exit or mutate global
+/// settings so callers can inspect `settings.tui_classic` before first-run setup
+/// and validate `config.model.name` after `--set` overrides are applied.
+fn resolve_config_and_settings(
+    cli: &Cli,
+) -> std::result::Result<(Config, Flags, itsy::settings::Settings, bool), String> {
     let mut endpoint_override = cli.endpoint.clone();
     // Allow `--provider ollama|lmstudio|llamacpp|vllm|...` (or `--endpoint ollama`)
     // to resolve to the preset's default endpoint automatically.
@@ -2687,41 +2955,28 @@ fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Fla
         config.second_opinion.endpoint = Some(itsy::config::normalize_base_url(e));
     }
 
-    if config.model.name.is_empty() && !allow_empty_model {
-        eprintln!("\n  ✗ No model configured.");
-        eprintln!("  Edit {}", itsy::paths::config_file().display());
-        eprintln!("  Run `itsy --init` to configure a provider and model.\n");
-        std::process::exit(1);
-    }
-
-    // Build the merged Settings (config + CLI) and install globally.
+    // Build merged Settings (config + CLI + `--set`) before checking model emptiness
+    // so `itsy --set model=... -p ...` works cleanly even without a config file.
     let mut s = itsy::settings::from_full_config(&config);
     if cli.auto_approve {
         s.auto_approve = true;
     }
     let mut context_window_pinned = false;
-    // Generic `--set key=value` overrides.
     for entry in &cli.set_overrides {
         let Some((k, v)) = entry.split_once('=') else {
-            eprintln!("  ✗ --set expects `key=value`, got `{entry}`");
-            std::process::exit(1);
+            return Err(format!("--set expects `key=value`, got `{entry}`"));
         };
         let key = k.trim();
         if matches!(key, "context.detected_window" | "detected_window") {
             context_window_pinned = true;
         }
         if let Err(e) = s.apply_set_override(key, v.trim()) {
-            eprintln!("  ✗ --set {entry}: {e}");
-            std::process::exit(1);
+            return Err(format!("--set {entry}: {e}"));
         }
     }
-    // Reflect `--set` overrides for core fields back onto `config`.
-    config.context.detected_window = s.detected_window;
-    config.model.name = s.model_name.clone();
-    config.model.provider = s.provider.clone();
-    config.model.base_url = s.base_url.clone();
-    itsy::settings::init(s);
-    (config, flags, context_window_pinned)
+    // Reflect all `--set` and CLI overrides back onto `config`.
+    s.apply_to_config(&mut config);
+    Ok((config, flags, s, context_window_pinned))
 }
 
 // ── Main dispatcher ──────────────────────────────────────────────────────────
@@ -2738,45 +2993,102 @@ fn build_config_and_settings(cli: &Cli, allow_empty_model: bool) -> (Config, Fla
 ///
 /// Failures during setup degrade gracefully — we keep the original stdout
 /// and warn to stderr rather than crashing the process.
-fn install_timestamped_stdout() {
+#[cfg(unix)]
+struct TimestampedStdioGuard {
+    streams: Vec<(libc::c_int, libc::c_int, std::sync::mpsc::Receiver<()>)>,
+}
+
+#[cfg(unix)]
+impl Drop for TimestampedStdioGuard {
+    fn drop(&mut self) {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        for (fd, saved_orig, done_rx) in self.streams.drain(..) {
+            // SAFETY: `saved_orig` is an owned CLOEXEC duplicate of the original
+            // stdio fd created in `install_timestamped_stdout`. Restoring it via
+            // `dup2` closes the pipe write-end so the reader thread hits EOF.
+            unsafe {
+                libc::dup2(saved_orig, fd);
+                libc::close(saved_orig);
+            }
+            let _ = done_rx.recv_timeout(Duration::from_millis(500));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct TimestampedStdioGuard;
+
+#[cfg(not(unix))]
+fn install_timestamped_stdout() -> TimestampedStdioGuard {
+    TimestampedStdioGuard
+}
+
+#[cfg(unix)]
+fn install_timestamped_stdout() -> TimestampedStdioGuard {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::io::FromRawFd;
 
-    fn redirect(fd: libc::c_int, label: &str) -> Option<(libc::c_int, libc::c_int)> {
+    fn redirect(fd: libc::c_int, label: &str) -> Option<(libc::c_int, libc::c_int, libc::c_int)> {
         // Duplicate the original target fd with CLOEXEC so child processes
         // (including background servers spawned via bash) never inherit the
         // parent's stdout/stderr pipe and hang callers waiting for EOF.
+        // SAFETY: `fd` is 1 or 2; F_DUPFD_CLOEXEC creates a new CLOEXEC fd.
         let original = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
         if original < 0 {
             eprintln!("[timestamp] dup({label}) failed: {}", std::io::Error::last_os_error());
             return None;
         }
-        // Create a pipe with CLOEXEC on both ends; dup2 below clears CLOEXEC
-        // on the target fd (1/2) only, keeping read_fd and original closed on exec.
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            eprintln!("[timestamp] pipe failed: {}", std::io::Error::last_os_error());
+        // Keep a second CLOEXEC duplicate so `TimestampedStdioGuard::drop` can
+        // restore `fd` and close the pipe write-end to drain deterministically.
+        // SAFETY: `original` is a valid open fd returned by `fcntl` above.
+        let saved_orig = unsafe { libc::fcntl(original, libc::F_DUPFD_CLOEXEC, 3) };
+        if saved_orig < 0 {
+            eprintln!("[timestamp] dup2-save({label}) failed: {}", std::io::Error::last_os_error());
+            // SAFETY: `original` is owned here and unused on error path.
             unsafe { libc::close(original) };
             return None;
         }
+        // Create a pipe with CLOEXEC on both ends; dup2 below clears CLOEXEC
+        // on the target fd (1/2) only, keeping read_fd and original closed on exec.
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element buffer for `libc::pipe`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            eprintln!("[timestamp] pipe failed: {}", std::io::Error::last_os_error());
+            // SAFETY: both fds are owned here.
+            unsafe {
+                libc::close(original);
+                libc::close(saved_orig);
+            }
+            return None;
+        }
         let (read_fd, write_fd) = (fds[0], fds[1]);
+        // SAFETY: `read_fd` and `write_fd` are valid pipe descriptors.
         unsafe {
             libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
+        // SAFETY: redirect `fd` (1/2) to `write_fd`.
         if unsafe { libc::dup2(write_fd, fd) } < 0 {
             eprintln!("[timestamp] dup2 failed: {}", std::io::Error::last_os_error());
-            unsafe { libc::close(read_fd) };
-            unsafe { libc::close(write_fd) };
-            unsafe { libc::close(original) };
+            // SAFETY: all fds are owned here on failure.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+                libc::close(original);
+                libc::close(saved_orig);
+            }
             return None;
         }
+        // SAFETY: `write_fd` has been duplicated onto `fd`; close extra copy.
         unsafe { libc::close(write_fd) };
-        Some((read_fd, original))
+        Some((read_fd, original, saved_orig))
     }
 
-    fn spawn_reader(read_fd: libc::c_int, original_fd: libc::c_int) {
+    fn spawn_reader(read_fd: libc::c_int, original_fd: libc::c_int) -> std::sync::mpsc::Receiver<()> {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
+            // SAFETY: `read_fd` and `original_fd` are uniquely owned CLOEXEC fds.
             let read_file = unsafe { std::fs::File::from_raw_fd(read_fd) };
             let mut writer = unsafe { std::fs::File::from_raw_fd(original_fd) };
             let mut reader = BufReader::new(read_file);
@@ -2796,15 +3108,22 @@ fn install_timestamped_stdout() {
                     Err(_) => break,
                 }
             }
+            let _ = writer.flush();
+            let _ = done_tx.send(());
         });
+        done_rx
     }
 
-    if let Some((rfd, ofd)) = redirect(1, "stdout") {
-        spawn_reader(rfd, ofd);
+    let mut streams = Vec::new();
+    if let Some((rfd, ofd, saved)) = redirect(1, "stdout") {
+        let rx = spawn_reader(rfd, ofd);
+        streams.push((1, saved, rx));
     }
-    if let Some((rfd, ofd)) = redirect(2, "stderr") {
-        spawn_reader(rfd, ofd);
+    if let Some((rfd, ofd, saved)) = redirect(2, "stderr") {
+        let rx = spawn_reader(rfd, ofd);
+        streams.push((2, saved, rx));
     }
+    TimestampedStdioGuard { streams }
 }
 
 fn handle_record_slash_command(arg: &str, session: &AgentSession) -> String {
@@ -2956,13 +3275,7 @@ async fn main() -> Result<()> {
         Cli::parse()
     };
 
-    // Open the always-on session log file before anything else runs. Every
-    // mode (bench, classic, fullscreen TUI) appends to this. Lands at
-    // `/logs/agent/itsy.log` under harbor, or `<traces_dir>/itsy-<ts>.log`
-    // for local runs.
-    itsy::session_log::init();
-
-    // Self-update short-circuits before config or TUI boot.
+    // Self-update short-circuits before config, session logs, or TUI boot.
     if cli.update {
         let current = env!("CARGO_PKG_VERSION");
         match itsy::updater::check_github_releases(current).await {
@@ -2998,16 +3311,20 @@ async fn main() -> Result<()> {
         || cli.mcp
         || !std::io::IsTerminal::is_terminal(&std::io::stdin());
 
-    // Mirror stdout/stderr lines into the timestamped session log in
-    // non-interactive modes (bench, scripts, piped runs). Skipped in MCP mode
-    // (speaks JSON-RPC over stdio), fullscreen TUI (owns raw terminal), and
-    // interactive `--classic` mode (line-buffered redirection hides partial
-    // interactive prompts like `> ` until newline).
-    if non_interactive && !cli.mcp {
-        install_timestamped_stdout();
-    }
+    // Load config + `--set` overrides BEFORE evaluating `wants_fullscreen` so
+    // `[tui].classic = true` and `--set tui.classic=true` govern both classic
+    // first-launch setup and `check_endpoint`.
+    let (mut config, mut flags, mut merged_settings, mut context_window_pinned) =
+        match resolve_config_and_settings(&cli) {
+            Ok(v) => v,
+            Err(msg) => {
+                eprintln!("  ✗ {msg}");
+                std::process::exit(1);
+            }
+        };
 
     let wants_fullscreen = !cli.classic
+        && !merged_settings.tui_classic
         && !non_interactive
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
@@ -3015,9 +3332,9 @@ async fn main() -> Result<()> {
     let first_launch = itsy::init_wizard::is_first_launch();
     let needs_tui_setup = (cli.init || first_launch) && wants_fullscreen;
 
-    // Classic text wizard is only used when `--classic` is explicitly requested.
-    // By default, first-launch and `--init` open straight inside the fullscreen
-    // TUI as an interactive Quick Setup popup with live local-server detection.
+    // Classic text wizard is used when classic mode is requested (via `--classic`,
+    // `[tui].classic = true`, or `--set tui.classic=true`). By default, first-launch
+    // and `--init` open straight inside the fullscreen TUI Quick Setup popup.
     if (cli.init || first_launch) && !non_interactive && !wants_fullscreen {
         match itsy::init_wizard::run() {
             Ok(_) => {
@@ -3025,6 +3342,18 @@ async fn main() -> Result<()> {
                     return Ok(());
                 }
                 println!();
+                match resolve_config_and_settings(&cli) {
+                    Ok(v) => {
+                        config = v.0;
+                        flags = v.1;
+                        merged_settings = v.2;
+                        context_window_pinned = v.3;
+                    }
+                    Err(msg) => {
+                        eprintln!("  ✗ {msg}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("  ✗ Setup failed: {e}");
@@ -3033,8 +3362,30 @@ async fn main() -> Result<()> {
         }
     }
 
-    let (mut config, flags, context_window_pinned) =
-        build_config_and_settings(&cli, wants_fullscreen);
+    if config.model.name.is_empty() && !wants_fullscreen {
+        eprintln!("\n  ✗ No model configured.");
+        eprintln!("  Edit {}", itsy::paths::config_file().display());
+        eprintln!("  Run `itsy --init` to configure a provider and model.\n");
+        std::process::exit(1);
+    }
+
+    itsy::settings::init(merged_settings);
+
+    // Open the session log AFTER settings are loaded so `[traces].disable = true`
+    // and `--set traces.disable=true` suppress log file creation cleanly.
+    itsy::session_log::init();
+    itsy::interrupt::install_sigtstp_debug();
+
+    // Mirror stdout/stderr lines into the timestamped session log in
+    // non-interactive modes (bench, scripts, piped runs) when tracing is
+    // enabled. Installed AFTER `resolve_config_and_settings` so fatal
+    // CLI/config errors write directly to stderr before `exit(1)`, and held
+    // in an RAII guard so every line is deterministically flushed before exit.
+    let _stdio_guard = if non_interactive && !cli.mcp && !itsy::settings::get().traces_disable {
+        Some(install_timestamped_stdout())
+    } else {
+        None
+    };
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -3052,8 +3403,12 @@ async fn main() -> Result<()> {
     // entering the alternate screen (and skip probing unconfigured endpoints on
     // first launch / `--init`, since the in-TUI Quick Setup popup runs live
     // local-server auto-detection immediately).
+    let pinned_window = config.context.detected_window;
     if !wants_fullscreen {
         let _reachable = check_endpoint(&mut config).await;
+    }
+    if context_window_pinned {
+        config.context.detected_window = pinned_window;
     }
 
     // Auto-detect active runtime context window from the server unless
@@ -3093,7 +3448,7 @@ async fn main() -> Result<()> {
         println!("{}", tui::render_welcome(graph_ok));
     }
 
-    let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone(), true));
+    let session = Arc::new(build_session(config, flags, cwd, mcp_bridge.clone(), !cli.resume));
 
     if let Some(rec) = pending_record.take() {
         let cfg = session.shared.read().config.clone();
@@ -3101,8 +3456,11 @@ async fn main() -> Result<()> {
     }
 
     if cli.resume {
-        if let Some(record) = session.shared.write().sessions.resume() {
+        let resumed = session.shared.write().sessions.resume().cloned();
+        if let Some(record) = resumed {
             session.mutable.lock().history.extend(record.messages.iter().cloned());
+        } else {
+            session.shared.write().sessions.create();
         }
     }
 
@@ -3111,8 +3469,12 @@ async fn main() -> Result<()> {
     let positional = if positional.trim().is_empty() { None } else { Some(positional) };
     let prompt = cli.prompt.or(positional);
     if non_interactive {
-        run_non_interactive(&session, prompt).await;
+        let ok = run_non_interactive(&session, prompt).await;
         mcp_bridge.kill();
+        drop(_stdio_guard);
+        if !ok {
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -3168,4 +3530,412 @@ async fn main() -> Result<()> {
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_shell_exit_code_handles_bash_and_run_formats() {
+        assert_eq!(parse_shell_exit_code("Exit code 1"), Some(1));
+        assert_eq!(parse_shell_exit_code("Exit 1"), Some(1));
+        assert_eq!(parse_shell_exit_code("Exit code 127"), Some(127));
+        assert_eq!(parse_shell_exit_code("Exit 2"), Some(2));
+        assert_eq!(parse_shell_exit_code("Timed out (killed after 30s)"), None);
+
+        assert!(is_informational_shell_exit_one("bash", "Exit code 1"));
+        assert!(is_informational_shell_exit_one("run", "Exit 1"));
+        assert!(!is_informational_shell_exit_one("bash", "Exit code 2"));
+        assert!(!is_informational_shell_exit_one("patch", "Exit code 1"));
+    }
+
+    struct ScopedItsyHome {
+        prev_home: Option<std::ffi::OsString>,
+        dir: tempfile::TempDir,
+        // Dropped last so the lock outlives both `ITSY_HOME` restoration and tempdir cleanup.
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ScopedItsyHome {
+        fn new() -> Self {
+            let env_guard = itsy::paths::env_lock();
+            let dir = tempfile::tempdir().unwrap();
+            let prev_home = std::env::var_os("ITSY_HOME");
+            // SAFETY: serialized across tests via `itsy::paths::env_lock()`.
+            unsafe {
+                std::env::set_var("ITSY_HOME", dir.path());
+            }
+            Self {
+                prev_home,
+                dir,
+                _env_guard: env_guard,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    impl Drop for ScopedItsyHome {
+        fn drop(&mut self) {
+            // SAFETY: `_env_guard` is still held until after `Drop::drop` returns.
+            unsafe {
+                match &self.prev_home {
+                    Some(v) => std::env::set_var("ITSY_HOME", v),
+                    None => std::env::remove_var("ITSY_HOME"),
+                }
+            }
+        }
+    }
+
+    struct ScopedSettingsRestore {
+        prev: itsy::settings::Settings,
+    }
+
+    impl ScopedSettingsRestore {
+        fn capture() -> Self {
+            Self {
+                prev: itsy::settings::snapshot(),
+            }
+        }
+    }
+
+    impl Drop for ScopedSettingsRestore {
+        fn drop(&mut self) {
+            itsy::settings::init(self.prev.clone());
+        }
+    }
+
+    #[test]
+    fn resolve_config_and_settings_applies_all_set_overrides_including_model() {
+        let _home = ScopedItsyHome::new();
+
+        let cli = Cli::parse_from([
+            "itsy",
+            "--set",
+            "model=from-set-model",
+            "--set",
+            "git.auto_commit=true",
+            "--set",
+            "features.validate_edits=true",
+            "--set",
+            "tui.classic=true",
+            "--set",
+            "traces.disable=true",
+            "--set",
+            "tools.bash_timeout=42",
+        ]);
+        let (cfg, _flags, settings, pinned) = resolve_config_and_settings(&cli).unwrap();
+        assert!(!pinned);
+        assert_eq!(cfg.model.name, "from-set-model");
+        assert!(cfg.git.auto_commit);
+        assert!(cfg.features.validate_edits);
+        assert!(cfg.tui.classic);
+        assert!(cfg.traces.disable);
+        assert_eq!(cfg.tools.bash_timeout, 42);
+        assert!(settings.tui_classic);
+        assert!(settings.traces_disable);
+    }
+
+    #[test]
+    fn save_config_does_not_persist_transient_set_overrides_and_sets_provider_label() {
+        use itsy::fullscreen_widgets::config_panel::{ConfigField, ConfigSave, ConfigValues};
+
+        let home = ScopedItsyHome::new();
+        let _settings_restore = ScopedSettingsRestore::capture();
+        let config_path = home.path().join("config.toml");
+
+        std::fs::write(
+            &config_path,
+            r#"
+version = "2"
+
+[model]
+provider = ""
+name = "persisted-model"
+baseUrl = "http://localhost:11434/v1"
+timeout = 450
+
+[context]
+detected_window = 32768
+
+[tools]
+bash_timeout = 60
+shell_contain = true
+web_browse = false
+
+[git]
+auto_commit = false
+
+[features]
+validate_edits = false
+thinking_budget = 0
+
+[tui]
+theme = "adaptive"
+auto_approve = false
+classic = false
+
+[traces]
+disable = false
+
+[second_opinion]
+model = "judge-model"
+endpoint = "http://localhost:8080/v1"
+"#,
+        )
+        .unwrap();
+
+        // Launch with BOTH non-panel AND panel-visible transient CLI / `--set` overrides,
+        // plus `--set limits.request_timeout_ms=120000` (which must not be clobbered by
+        // `model.timeout = 450` when `/config` saves).
+        let cli = Cli::parse_from([
+            "itsy",
+            "--auto-approve",
+            "--model",
+            "transient-cli-model",
+            "--set",
+            "git.auto_commit=true",
+            "--set",
+            "tools.bash_timeout=15",
+            "--set",
+            "tools.web_browse=true",
+            "--set",
+            "features.validate_edits=true",
+            "--set",
+            "features.thinking_budget=4096",
+            "--set",
+            "model.api_key=sk-ephemeral-secret",
+            "--set",
+            "limits.request_timeout_ms=120000",
+            "--set",
+            "traces.disable=true",
+            "--set",
+            "tui.classic=true",
+        ]);
+        let (cfg, flags, merged_settings, _) = resolve_config_and_settings(&cli).unwrap();
+        itsy::settings::init(merged_settings);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let session = build_session(
+            cfg,
+            flags,
+            cwd.path().to_path_buf(),
+            Arc::new(McpBridge::new()),
+            false,
+        );
+        let fs = itsy::fullscreen::Fullscreen::with_theme_name("adaptive");
+
+        // User opens `/config` and edits ONLY Theme (untouched CLI/set overrides must not persist).
+        let mut vals = ConfigValues::from_config(&session.shared.read().config);
+        vals.theme = "tokyo-night".into();
+        let save = ConfigSave {
+            values: vals,
+            edited_fields: vec![ConfigField::Theme],
+            first_run: false,
+        };
+
+        apply_and_save_config(&session, &fs, &save, &config_path);
+
+        // 1. On-disk `config.toml` has ONLY the Theme edit + preserved disk values (plus canonical
+        //    provider resolved from URL), and ZERO transient CLI/`--set` overrides (including
+        //    panel-visible ones like auto_approve, web_browse, api_key, model, thinking_budget).
+        let on_disk = itsy::config::load_persisted_config(&config_path).unwrap();
+        assert_eq!(on_disk.model.provider, "ollama");
+        assert_eq!(on_disk.model.name, "persisted-model", "transient --model must not persist");
+        assert_eq!(on_disk.model.api_key, None, "transient --set model.api_key must not leak to disk");
+        assert_eq!(on_disk.model.timeout, 450);
+        assert_eq!(on_disk.context.detected_window, 32_768);
+        assert_eq!(on_disk.tui.theme, "tokyo-night");
+        assert!(!on_disk.tui.auto_approve, "transient --auto-approve must not persist");
+        assert!(!on_disk.git.auto_commit, "transient --set git.auto_commit must not persist");
+        assert_eq!(on_disk.tools.bash_timeout, 60, "transient --set tools.bash_timeout must not persist");
+        assert!(!on_disk.tools.web_browse, "transient --set tools.web_browse must not persist");
+        assert!(on_disk.tools.shell_contain, "existing disk setting must be preserved");
+        assert!(!on_disk.features.validate_edits, "transient --set validate_edits must not persist");
+        assert_eq!(on_disk.features.thinking_budget, 0, "transient --set thinking_budget must not persist");
+        assert!(!on_disk.traces.disable, "transient --set traces.disable must not persist");
+        assert!(!on_disk.tui.classic, "transient --set tui.classic must not persist");
+        assert_eq!(on_disk.second_opinion.model.as_deref(), Some("judge-model"));
+
+        // 2. Live session + global settings keep ALL active overrides including `request_timeout_ms`.
+        let live_cfg = session.shared.read().config.clone();
+        assert_eq!(live_cfg.model.provider, "ollama");
+        assert_eq!(live_cfg.model.name, "transient-cli-model");
+        assert_eq!(live_cfg.model.api_key.as_deref(), Some("sk-ephemeral-secret"));
+        assert_eq!(live_cfg.tui.theme, "tokyo-night");
+        assert!(live_cfg.tui.auto_approve);
+        assert!(live_cfg.tools.web_browse);
+        assert_eq!(live_cfg.features.thinking_budget, 4096);
+        assert!(live_cfg.git.auto_commit);
+        assert_eq!(live_cfg.tools.bash_timeout, 15);
+        assert!(live_cfg.features.validate_edits);
+        assert!(live_cfg.traces.disable);
+        let s = itsy::settings::snapshot();
+        assert_eq!(s.provider, "ollama");
+        assert_eq!(s.model_name, "transient-cli-model");
+        assert_eq!(s.api_key.as_deref(), Some("sk-ephemeral-secret"));
+        assert!(s.auto_approve);
+        assert!(s.web_browse);
+        assert_eq!(s.thinking_budget, 4096);
+        assert_eq!(
+            s.request_timeout_ms, 120_000,
+            "explicit --set limits.request_timeout_ms=120000 must not be clobbered by model.timeout"
+        );
+        assert!(s.auto_commit);
+        assert_eq!(s.bash_timeout, 15);
+        assert!(s.validate_edits);
+        assert!(s.traces_disable);
+
+        // 3. Fullscreen provider chrome uses resolved display label matching startup.
+        let st = fs.state.lock();
+        assert_eq!(st.provider, "ollama");
+        assert_eq!(st.model, "transient-cli-model");
+        assert_eq!(st.context_window, 32_768);
+        assert_eq!(st.status, "Saved · ollama · persisted-model (32k)");
+    }
+
+    #[test]
+    fn save_config_creates_new_file_without_transient_overrides_and_normalizes_provider() {
+        use itsy::fullscreen_widgets::config_panel::{ConfigField, ConfigSave, ConfigValues};
+
+        let home = ScopedItsyHome::new();
+        let _settings_restore = ScopedSettingsRestore::capture();
+        let config_path = home.path().join("config.toml");
+        assert!(!config_path.exists());
+
+        let cli = Cli::parse_from([
+            "itsy",
+            "--auto-approve",
+            "--set",
+            "git.auto_commit=true",
+            "--set",
+            "tools.bash_timeout=11",
+            "--set",
+            "tools.web_browse=true",
+        ]);
+        let (cfg, flags, merged_settings, _) = resolve_config_and_settings(&cli).unwrap();
+        itsy::settings::init(merged_settings);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let session = build_session(
+            cfg,
+            flags,
+            cwd.path().to_path_buf(),
+            Arc::new(McpBridge::new()),
+            false,
+        );
+        let fs = itsy::fullscreen::Fullscreen::with_theme_name("adaptive");
+
+        let mut vals = ConfigValues::from_config(&session.shared.read().config);
+        vals.provider = "OLLAMA".into();
+        vals.base_url = "http://localhost:11434/v1".into();
+        vals.model = "qwen3:8b".into();
+        vals.context_window = 32_768;
+        let save = ConfigSave {
+            values: vals,
+            edited_fields: vec![
+                ConfigField::ProviderPreset,
+                ConfigField::EndpointUrl,
+                ConfigField::Model,
+                ConfigField::ContextWindow,
+            ],
+            first_run: true,
+        };
+
+        apply_and_save_config(&session, &fs, &save, &config_path);
+
+        assert!(config_path.exists());
+        let on_disk = itsy::config::load_persisted_config(&config_path).unwrap();
+        assert_eq!(on_disk.model.provider, "ollama");
+        assert_eq!(on_disk.model.name, "qwen3:8b");
+        assert_eq!(on_disk.context.detected_window, 32_768);
+        assert!(!on_disk.git.auto_commit);
+        assert_eq!(on_disk.tools.bash_timeout, 30);
+        assert!(!on_disk.tui.auto_approve, "untouched --auto-approve must not persist on first-run setup");
+        assert!(!on_disk.tools.web_browse, "untouched --set tools.web_browse must not persist on first-run setup");
+
+        let st = fs.state.lock();
+        assert_eq!(st.provider, "ollama");
+        assert_eq!(st.status, "Saved · ollama · qwen3:8b (32k)");
+    }
+
+    #[test]
+    fn save_config_uses_custom_fallback_label_in_status_when_provider_is_blank() {
+        use itsy::fullscreen_widgets::config_panel::{ConfigField, ConfigSave, ConfigValues};
+
+        let home = ScopedItsyHome::new();
+        let _settings_restore = ScopedSettingsRestore::capture();
+        let config_path = home.path().join("config.toml");
+
+        let cli = Cli::parse_from(["itsy"]);
+        let (cfg, flags, merged_settings, _) = resolve_config_and_settings(&cli).unwrap();
+        itsy::settings::init(merged_settings);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let session = build_session(
+            cfg,
+            flags,
+            cwd.path().to_path_buf(),
+            Arc::new(McpBridge::new()),
+            false,
+        );
+        let fs = itsy::fullscreen::Fullscreen::with_theme_name("adaptive");
+
+        let mut vals = ConfigValues::from_config(&session.shared.read().config);
+        vals.provider = "   ".into();
+        vals.base_url = "https://my-private-gateway.internal/v1".into();
+        vals.model = "my-model".into();
+        vals.context_window = 32_768;
+        let save = ConfigSave {
+            values: vals,
+            edited_fields: vec![
+                ConfigField::EndpointUrl,
+                ConfigField::Model,
+                ConfigField::ContextWindow,
+            ],
+            first_run: true,
+        };
+
+        apply_and_save_config(&session, &fs, &save, &config_path);
+        assert_eq!(fs.state.lock().status, "Saved · custom · my-model (32k)");
+    }
+
+    #[test]
+    fn save_config_reports_error_on_corrupt_disk_config_without_clobbering() {
+        use itsy::fullscreen_widgets::config_panel::{ConfigSave, ConfigValues};
+
+        let home = ScopedItsyHome::new();
+        let _settings_restore = ScopedSettingsRestore::capture();
+        let config_path = home.path().join("config.toml");
+        let corrupt = "[[[broken toml";
+        std::fs::write(&config_path, corrupt).unwrap();
+
+        let cli = Cli::parse_from(["itsy"]);
+        let (cfg, flags, merged_settings, _) = resolve_config_and_settings(&cli).unwrap();
+        itsy::settings::init(merged_settings);
+
+        let cwd = tempfile::tempdir().unwrap();
+        let session = build_session(
+            cfg,
+            flags,
+            cwd.path().to_path_buf(),
+            Arc::new(McpBridge::new()),
+            false,
+        );
+        let fs = itsy::fullscreen::Fullscreen::with_theme_name("adaptive");
+        let vals = ConfigValues::from_config(&session.shared.read().config);
+        let save = ConfigSave::all(vals);
+
+        apply_and_save_config(&session, &fs, &save, &config_path);
+
+        assert!(
+            fs.state.lock().status.starts_with("Save failed:"),
+            "unexpected status: {}",
+            fs.state.lock().status
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), corrupt);
+    }
 }

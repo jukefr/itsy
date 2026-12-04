@@ -14,12 +14,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::governor::{verify_code, VerifyResult};
-use super::prompts::{call_prompt, call_prompt_with_endpoint, truncate};
+use super::prompts::{call_prompt, call_prompt_with_endpoint_and_key, truncate};
 
 // ─── Validate-edit prompts (compiled self-critique) ─────────────────────────
 
@@ -63,7 +66,15 @@ pub async fn validate_edit_with_config(
     });
     let model = config.second_opinion.resolved_model(config);
     let base_url = config.second_opinion.resolved_endpoint(config);
-    let r = match call_prompt_with_endpoint("validate_edit", input, model, base_url).await {
+    let r = match call_prompt_with_endpoint_and_key(
+        "validate_edit",
+        input,
+        model,
+        base_url,
+        config.second_opinion.resolved_api_key(config),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(_) => return ValidateEditResult { ok: true, issues: Vec::new() },
     };
@@ -71,16 +82,36 @@ pub async fn validate_edit_with_config(
 }
 
 fn interpret_validate_response(r: &str) -> ValidateEditResult {
-    let lc = r.to_lowercase();
-    let passed = lc.contains("ok")
-        || lc.contains("correct")
-        || lc.contains("looks good")
-        || lc.contains("valid")
-        || lc.contains("pass")
-        || !lc.contains("error");
+    static NO_ISSUES_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:no|zero|0|without)\s+(?:obvious\s+|remaining\s+|significant\s+|major\s+|syntax\s+|type\s+|compile\s+|runtime\s+|logical\s+|apparent\s+)?(?:issues?|errors?|bugs?|problems?|mistakes?|flaws?)\b")
+            .expect("valid regex literal")
+    });
+    static NEGATED_POSITIVE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:not|isn't|is\s+not|aren't|are\s+not|doesn't|does\s+not|don't|do\s+not|no\s+longer)\s+(?:(?:look|seem|appear|feel)\s+)?(?:(?:quite|really|fully|completely|entirely|totally|strictly|even)\s+)?(?:ok|okay|correct|valid|good|right|pass|passing)\b")
+            .expect("valid regex literal")
+    });
+    static NEGATIVE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:incorrect|invalid|wrong|broken|errors?|issues?|bugs?|fails?|failed|failing|failure|problems?|mistakes?|flaws?|missing|undefined|crash(?:es|ed|ing)?|panics?|syntax|mismatch|typo)\b")
+            .expect("valid regex literal")
+    });
+    static POSITIVE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(?:ok|okay|lgtm|looks\s+good|looks\s+correct|all\s+good|correct|valid|pass|passed|passes)\b")
+            .expect("valid regex literal")
+    });
+
+    let trimmed = r.trim();
+    if trimmed.is_empty() {
+        return ValidateEditResult { ok: true, issues: Vec::new() };
+    }
+
+    let had_no_issues = NO_ISSUES_RE.is_match(trimmed);
+    let cleaned = NO_ISSUES_RE.replace_all(trimmed, " ");
+    let has_negative = NEGATED_POSITIVE_RE.is_match(&cleaned) || NEGATIVE_RE.is_match(&cleaned);
+    let has_positive = POSITIVE_RE.is_match(&cleaned) || had_no_issues;
+    let passed = has_positive && !has_negative;
     ValidateEditResult {
         ok: passed,
-        issues: if passed { Vec::new() } else { vec![truncate(r, 200)] },
+        issues: if passed { Vec::new() } else { vec![truncate(trimmed, 200)] },
     }
 }
 
@@ -132,7 +163,7 @@ where
             }
         }
     }
-    let exhausted = attempts >= max_iterations && !passed;
+    let exhausted = attempts >= limit && !passed;
     BoundedValidationResult {
         passed,
         attempts,
@@ -206,7 +237,7 @@ impl VerifyAndFixLoop {
 
     /// Reset all per-file state.
     pub fn reset(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.attempts.clear();
         g.history.clear();
         g.decompose.clear();
@@ -215,14 +246,14 @@ impl VerifyAndFixLoop {
     /// Reset just the attempt counter for a single file. Mirrors the
     /// `improvementAttempts[filePath] = 0` path on success.
     pub fn reset_file(&self, path: &Path) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         g.attempts.remove(path);
         g.history.remove(path);
     }
 
     /// Returns the current attempt counter for a file.
     pub fn current_attempt(&self, path: &Path) -> u32 {
-        self.inner.lock().unwrap().attempts.get(path).copied().unwrap_or(0)
+        self.inner.lock().attempts.get(path).copied().unwrap_or(0)
     }
 
     /// Build the fix-request prompt for a single failed validation.
@@ -299,7 +330,7 @@ impl VerifyAndFixLoop {
     ) -> Option<String> {
         let cwd = std::env::current_dir().ok()?;
         let full = cwd.join(file_path);
-        let written = std::fs::read_to_string(&full).unwrap_or_default();
+        let written = tokio::fs::read_to_string(&full).await.unwrap_or_default();
         let res = validate_edit_compiled(file_path, &written, user_message).await;
         if !res.ok {
             if let Some(first) = res.issues.first() {
@@ -322,12 +353,21 @@ impl VerifyAndFixLoop {
         let path_buf = PathBuf::from(file_path);
         let critique_notice = self.self_critique(file_path, user_message).await;
 
-        let validation: VerifyResult = verify_code(file_path);
+        let fp_owned = file_path.to_string();
+        let validation: VerifyResult = tokio::task::spawn_blocking(move || verify_code(&fp_owned))
+            .await
+            .unwrap_or_else(|_| VerifyResult {
+                passed: true,
+                confidence: 0.0,
+                compiled: false,
+                executed: false,
+                errors: Vec::new(),
+            });
 
         if validation.passed {
             // Passed — reset counter if we had been retrying.
             let prior = {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock();
                 let p = g.attempts.get(&path_buf).copied().unwrap_or(0);
                 g.attempts.remove(&path_buf);
                 g.history.remove(&path_buf);
@@ -345,7 +385,7 @@ impl VerifyAndFixLoop {
 
         // Validation failed — increment counter and snapshot history.
         let (attempt, history_snapshot) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             let counter = g.attempts.entry(path_buf.clone()).or_insert(0);
             *counter += 1;
             let attempt = *counter;
@@ -361,7 +401,7 @@ impl VerifyAndFixLoop {
         if attempt <= self.max_iterations {
             let file_content = if attempt > 2 {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                std::fs::read_to_string(cwd.join(file_path)).ok()
+                tokio::fs::read_to_string(cwd.join(file_path)).await.ok()
             } else {
                 None
             };
@@ -385,7 +425,7 @@ impl VerifyAndFixLoop {
 
         // Exhausted — emit a DECOMPOSE prompt and reset the counter.
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock();
             g.attempts.insert(path_buf.clone(), 0);
             let dc = g.decompose.entry(path_buf.clone()).or_insert(0);
             *dc += 1;
@@ -406,12 +446,9 @@ impl VerifyAndFixLoop {
         }
     }
 
-    /// Bounded validate → fix loop. Calls `validate_fn` (default:
-    /// [`verify_code`]) up to `max_attempts` times; whenever it fails,
-    /// invokes `fix_fn` with the current error list so the caller can
-    /// regenerate the file. Returns `Ok(())` on success, `Err(errors)`
-    /// when the budget is exhausted. Mirrors the iterative top half of
-    /// `verifyAndFixCompiled`.
+    /// Bounded validate → fix loop. Validates once initially, then alternates
+    /// `fix_fn` → `validate_fn` up to `max_attempts` fix rounds. Returns
+    /// `Ok(())` on success, `Err(errors)` when the budget is exhausted.
     pub async fn run<V, VFut, F, FFut>(
         &self,
         file_path: &str,
@@ -428,23 +465,25 @@ impl VerifyAndFixLoop {
         let path_buf = PathBuf::from(file_path);
         let max = max_attempts.max(1);
 
-        // Run the bounded validation helper (lives in this module).
-        let outcome: BoundedValidationResult =
-            run_bounded_validation(&mut validate_fn, file_path, max).await;
-
+        // Initial validation pass (runs once before attempting any fix).
+        let outcome = run_bounded_validation(&mut validate_fn, file_path, 1).await;
         if outcome.passed {
             self.reset_file(&path_buf);
             return Ok(());
         }
 
-        // Replay attempts so the caller can fix once per failure.
-        // We call fix_fn for each failed attempt up to the budget, then
-        // give the validator one more chance on each subsequent loop turn.
-        let mut current_errors = outcome.last_errors.clone();
-        for attempt in 1..=max {
-            // Record into our history.
+        let mut current_errors = outcome.last_errors;
+        for completed_fixes in 0..max {
+            let check = FixAttempt {
+                attempt: completed_fixes,
+                errors: current_errors.clone(),
+            };
+            if !should_continue(&check, max) {
+                break;
+            }
+            let attempt = completed_fixes + 1;
             {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock();
                 let counter = g.attempts.entry(path_buf.clone()).or_insert(0);
                 *counter = attempt;
                 let hist = g.history.entry(path_buf.clone()).or_default();
@@ -456,9 +495,6 @@ impl VerifyAndFixLoop {
                 attempt,
                 errors: current_errors.clone(),
             };
-            if !should_continue(&fa, max) {
-                break;
-            }
             fix_fn(fa).await;
 
             // Re-validate after the fix.
@@ -488,11 +524,13 @@ impl Default for VerifyAndFixLoop {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// Validator adapter that runs the local [`verify_code`] governor and
-/// returns it as a [`ValidationOutcome`] suitable for
-/// [`VerifyAndFixLoop::run`].
+/// Validator adapter that runs the local [`verify_code`] governor off the
+/// async runtime via `spawn_blocking` and returns it as a
+/// [`ValidationOutcome`] suitable for [`VerifyAndFixLoop::run`].
 pub async fn local_validator(file_path: String) -> Option<ValidationOutcome> {
-    let r = verify_code(&file_path);
+    let r = tokio::task::spawn_blocking(move || verify_code(&file_path))
+        .await
+        .ok()?;
     Some(ValidationOutcome {
         passed: r.passed,
         errors: r.errors,
@@ -570,7 +608,7 @@ mod tests {
         let l = VerifyAndFixLoop::new(3);
         let path = PathBuf::from("x.rs");
         {
-            let mut g = l.inner.lock().unwrap();
+            let mut g = l.inner.lock();
             g.attempts.insert(path.clone(), 2);
             g.history.insert(path.clone(), vec![FixAttempt { attempt: 1, errors: vec!["e".into()] }]);
         }
@@ -619,5 +657,116 @@ mod tests {
         assert!(res.is_err());
         let errs = res.unwrap_err();
         assert!(errs.iter().any(|e| e.contains("nope")));
+    }
+
+    #[tokio::test]
+    async fn run_invokes_fix_on_first_failure_and_supports_max_attempts_one() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let l = VerifyAndFixLoop::new(1);
+        let validations = Arc::new(AtomicU32::new(0));
+        let fixes = Arc::new(AtomicU32::new(0));
+        let v_clone = validations.clone();
+        let f_clone = fixes.clone();
+
+        let res = l
+            .run(
+                "demo.rs",
+                move |_p| {
+                    let n = v_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            Some(ValidationOutcome {
+                                passed: false,
+                                errors: vec!["broken".into()],
+                            })
+                        } else {
+                            Some(ValidationOutcome {
+                                passed: true,
+                                errors: vec![],
+                            })
+                        }
+                    }
+                },
+                move |fa| {
+                    assert_eq!(fa.attempt, 1);
+                    f_clone.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+                1,
+            )
+            .await;
+        assert!(res.is_ok(), "single fix round must succeed when re-validation passes");
+        assert_eq!(validations.load(Ordering::SeqCst), 2, "must validate once before fix and once after");
+        assert_eq!(fixes.load(Ordering::SeqCst), 1, "fix_fn must run once when max_attempts == 1");
+    }
+
+    #[test]
+    fn interpret_validate_response_rejects_negations_and_substrings() {
+        for neg in [
+            "The logic is incorrect.",
+            "Invalid syntax on line 12",
+            "Not ok: missing null check",
+            "This is not valid",
+            "This is not correct",
+            "Not really ok",
+            "Not quite correct",
+            "Does not seem valid",
+            "Token handling is broken",
+            "Password check bypasses validation",
+            "Looks ok, except there is a bug on line 5",
+            "The function drops the last element of the array.",
+        ] {
+            let res = interpret_validate_response(neg);
+            assert!(!res.ok, "negative critique must fail validation: {neg:?}");
+            assert!(!res.issues.is_empty());
+        }
+
+        for pos in [
+            "ok",
+            "OK.",
+            "Looks good!",
+            "Looks good, no issues found.",
+            "No errors found.",
+            "ok, no syntax errors found.",
+            "The edit is valid and passes cleanly.",
+        ] {
+            let res = interpret_validate_response(pos);
+            assert!(res.ok, "positive critique must pass validation: {pos:?}");
+            assert!(res.issues.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_edit_with_config_does_not_leak_primary_key_cross_origin() {
+        let second = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Not really ok" }
+                }]
+            })))
+            .mount(&second)
+            .await;
+
+        let mut cfg = crate::config::load_config(&crate::config::Flags::default());
+        cfg.model.name = "primary".into();
+        cfg.model.base_url = "https://api.openai.com/v1".into();
+        cfg.model.api_key = Some("sk-primary-do-not-leak".into());
+        cfg.second_opinion.model = Some("reviewer".into());
+        cfg.second_opinion.endpoint = Some(second.uri());
+
+        let res = validate_edit_with_config("src/a.rs", "fn a() {}", "add a", &cfg).await;
+        assert!(!res.ok, "adverb-negated response must fail validation");
+        let reqs = second.received_requests().await.unwrap();
+        let auth = reqs[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_ne!(
+            auth,
+            Some("Bearer sk-primary-do-not-leak"),
+            "cross-origin validate_edit must NOT forward primary api_key"
+        );
     }
 }

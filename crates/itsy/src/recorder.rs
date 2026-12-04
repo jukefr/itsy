@@ -260,6 +260,16 @@ pub fn start(
     path
 }
 
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Stop recording and write the JSON bug report to disk (`0600` on Unix).
 pub fn stop(note: Option<String>) -> Result<Option<SavedReportInfo>> {
     let Some(mut rec) = RECORDER.lock().take() else {
@@ -293,12 +303,23 @@ pub fn stop(note: Option<String>) -> Result<Option<SavedReportInfo>> {
         events: rec.events,
     };
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
+    ensure_parent_dir(&path)?;
     let json = serde_json::to_string_pretty(&report).context("failed to serialize report")?;
-    std::fs::write(&path, json).with_context(|| format!("failed to write {}", path.display()))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        f.write_all(json.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -344,7 +365,7 @@ pub fn record_key(code: String, modifiers: String) {
         // When content redaction is active, keep modifier chords/special keys
         // while redacting plain typed characters so passwords/prompts never leak.
         let safe_code = if !rec.include_content
-            && modifiers == "NONE"
+            && (modifiers == "NONE" || modifiers == "SHIFT")
             && code.starts_with("Char(")
         {
             "Char('*')".to_string()
@@ -637,6 +658,8 @@ mod tests {
 
         start(&cfg, Some(out_path.clone()), None, false);
         record_key("Char('a')".into(), "NONE".into());
+        record_key("Char('A')".into(), "SHIFT".into());
+        record_key("Char('!')".into(), "SHIFT".into());
         record_key("Char(',')".into(), "CONTROL".into());
         record_frame_snapshot(80, 24, 2, 20, vec!["secret line".into()]);
         let _ = stop(None).unwrap();
@@ -644,7 +667,21 @@ mod tests {
         let report = load_report(&out_path).unwrap();
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("secret line"));
+        assert!(!json.contains("Char('a')"));
+        assert!(!json.contains("Char('A')"), "SHIFT-typed uppercase must be redacted: {json}");
+        assert!(!json.contains("Char('!')"), "SHIFT-typed symbols must be redacted: {json}");
         assert!(json.contains("Char('*')"));
         assert!(json.contains("CONTROL"));
+    }
+
+    #[test]
+    fn ensure_parent_dir_handles_relative_filename_without_parent() {
+        // Path::new("report.json").parent() is Some("") which used to fail
+        // std::fs::create_dir_all("") with NotFound.
+        ensure_parent_dir(Path::new("report.json")).expect("empty parent must succeed");
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a/b/report.json");
+        ensure_parent_dir(&nested).expect("nested parent must be created");
+        assert!(dir.path().join("a/b").is_dir());
     }
 }

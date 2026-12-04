@@ -163,8 +163,11 @@ pub fn classify_tool_category(message: &str) -> Classification {
         return Classification { category: FALLBACK.into(), confidence: 0.0, scores: HashMap::new() };
     }
     let trimmed = message.trim();
-    let action_re = Regex::new(r"(?i)\b(run|fix|read|show|find|build|test|git|npm|pip|go|cd|ls|rm|mv|cp)\b").expect("valid regex literal");
-    if trimmed.len() <= SHORT_MSG_THRESHOLD && !action_re.is_match(trimmed) {
+    static ACTION_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(run|fix|read|show|find|build|test|git|npm|pip|go|cd|ls|rm|mv|cp)\b")
+            .expect("valid regex literal")
+    });
+    if trimmed.len() <= SHORT_MSG_THRESHOLD && !ACTION_RE.is_match(trimmed) {
         let mut scores = HashMap::new();
         scores.insert("respond".to_string(), 1.0);
         return Classification { category: SHORT_MSG_DEFAULT.into(), confidence: 1.0, scores };

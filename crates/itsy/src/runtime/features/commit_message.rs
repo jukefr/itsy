@@ -25,18 +25,43 @@ pub async fn generate_commit_message(task: &str, changed_files: &[String]) -> St
         Ok(s) => s,
         Err(_) => return fallback,
     };
-    let cv_re = regex::Regex::new(r"^(feat|fix|docs|refactor|test|chore|style|ci|perf|build|revert)(\(.+\))?:").expect("valid regex literal");
-    let trimmed = r
+    format_commit_message(&r, &fallback)
+}
+
+fn format_commit_message(raw: &str, fallback: &str) -> String {
+    static CV_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"^(feat|fix|docs|refactor|test|chore|style|ci|perf|build|revert)(\(.+\))?:",
+        )
+        .expect("valid regex literal")
+    });
+    let trimmed = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .trim_end_matches('.')
         .chars()
         .take(72)
         .collect::<String>();
-    if cv_re.is_match(&trimmed) {
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    if CV_RE.is_match(&trimmed) {
         trimmed
     } else {
         let short: String = trimmed.chars().take(65).collect();
         format!("chore: {short}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_commit_message_falls_back_on_empty_or_quoted_blank() {
+        assert_eq!(format_commit_message("", "itsy: task"), "itsy: task");
+        assert_eq!(format_commit_message("   \"\"  ", "itsy: task"), "itsy: task");
+        assert_eq!(format_commit_message("\"fix: handle nil.\"", "itsy: task"), "fix: handle nil");
+        assert_eq!(format_commit_message("update docs", "itsy: task"), "chore: update docs");
     }
 }

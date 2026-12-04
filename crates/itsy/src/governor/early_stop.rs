@@ -95,7 +95,9 @@ impl EarlyStopDetector {
             let mut search_from = 0;
             while let Some(idx) = tail[search_from..].find(pattern) {
                 count += 1;
-                search_from += idx + 1;
+                let match_pos = search_from + idx;
+                let step = tail[match_pos..].chars().next().map_or(1, char::len_utf8);
+                search_from = match_pos + step;
                 if count >= self.repetition_threshold {
                     return Some(StopSignal {
                         reason: "repetition_loop",
@@ -398,5 +400,15 @@ mod tests {
         let d = EarlyStopDetector::new();
         let buf = "hello".repeat(5); // ~25 chars, far below the 400-char min
         assert!(d.check_repetition(&buf).is_none());
+    }
+
+    /// Multi-byte UTF-8 text must never panic on byte-index advancing.
+    #[test]
+    fn repetition_detection_is_utf8_safe() {
+        let d = EarlyStopDetector::new();
+        let buf = "café—日本語🚀".repeat(60);
+        let s = d.check_repetition(&buf);
+        assert!(s.is_some(), "repeating multi-byte UTF-8 text must trigger without panicking");
+        assert_eq!(s.unwrap().reason, "repetition_loop");
     }
 }

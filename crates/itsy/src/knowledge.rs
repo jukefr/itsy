@@ -203,9 +203,13 @@ pub fn format_for_prompt(docs: &[&KnowledgeDoc], max_tokens: usize) -> String {
                     .saturating_sub(footer.len())
                     .saturating_sub(100);
                 let fit = safe_slice(&truncated, budget);
-                out.push_str(&header);
-                out.push_str(&fit);
-                out.push_str(footer);
+                if !fit.is_empty() {
+                    out.push_str(&header);
+                    out.push_str(&fit);
+                    out.push_str(footer);
+                    used += header.len() + fit.len() + footer.len();
+                    included += 1;
+                }
             }
             break;
         }
@@ -788,6 +792,8 @@ mod tests {
         let refs: Vec<&KnowledgeDoc> = vec![&doc];
         let out = format_for_prompt(&refs, 50); // 200 chars budget
         assert!(out.len() < 400);
+        assert!(!out.is_empty(), "oversized top hit must be emitted truncated, not discarded");
+        assert!(out.contains("big.md"), "truncated hit must keep header: {out}");
     }
 
     #[test]

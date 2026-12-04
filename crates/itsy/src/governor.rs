@@ -124,6 +124,11 @@ pub struct VerifyResult {
 
 pub fn verify_code(file_path: &str) -> VerifyResult {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    verify_code_in(file_path, &cwd)
+}
+
+/// Syntax-check `file_path` resolved relative to `cwd` (never executes user code).
+pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
     let full = cwd.join(file_path);
     if !full.exists() {
         return VerifyResult {
@@ -139,7 +144,7 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
     // segments in `file_path` can never escape `workdir` or self-truncate
     // `full` via `fs::copy(&full, &full)`.
     let sandbox = tempfile::tempdir().ok();
-    let workdir = sandbox.as_ref().map(|s| s.path().to_path_buf()).unwrap_or_else(|| cwd.clone());
+    let workdir = sandbox.as_ref().map(|s| s.path().to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
     let sandbox_file = if sandbox.is_some() {
         let fname = full
             .file_name()
@@ -220,60 +225,97 @@ pub fn verify_code(file_path: &str) -> VerifyResult {
     result
 }
 
+fn kill_std_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let _ = child.kill();
+}
+
+const MAX_VERIFY_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn read_pipe_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn run_with_timeout(cmd: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<(), String> {
-    use std::io::Read;
     use std::process::Stdio;
 
-    let mut child = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
+        let buf = stdout_pipe
+            .map(|p| read_pipe_capped(p, MAX_VERIFY_OUTPUT_BYTES))
+            .unwrap_or_default();
         String::from_utf8_lossy(&buf).into_owned()
     });
     let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
+        let buf = stderr_pipe
+            .map(|p| read_pipe_capped(p, MAX_VERIFY_OUTPUT_BYTES))
+            .unwrap_or_default();
         String::from_utf8_lossy(&buf).into_owned()
     });
 
     let start = std::time::Instant::now();
     loop {
         if start.elapsed() >= timeout {
-            let _ = child.kill();
+            kill_std_child_tree(&mut child);
             let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
             return Err("timed out".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let _ = out_handle.join();
+                let stdout = out_handle.join().unwrap_or_default();
                 let stderr = err_handle.join().unwrap_or_default();
                 if status.success() {
                     return Ok(());
                 } else {
-                    let detail = stderr.trim();
-                    if detail.is_empty() {
+                    let combined = match (stderr.trim(), stdout.trim()) {
+                        ("", o) => o.to_string(),
+                        (e, "") => e.to_string(),
+                        (e, o) => format!("{e}\n{o}"),
+                    };
+                    if combined.is_empty() {
                         return Err(format!("exit code: {}", status.code().unwrap_or(-1)));
                     } else {
                         return Err(format!(
                             "exit code {}: {}",
                             status.code().unwrap_or(-1),
-                            detail
+                            combined
                         ));
                     }
                 }
@@ -282,7 +324,7 @@ fn run_with_timeout(cmd: &str, args: &[String], cwd: &Path, timeout: Duration) -
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
+                kill_std_child_tree(&mut child);
                 let _ = child.wait();
                 return Err(e.to_string());
             }
@@ -327,7 +369,20 @@ pub struct VerificationHistory {
 
 impl VerificationHistory {
     pub fn check_and_enforce(&mut self, file_path: &str) -> HardFailAction {
-        let result = verify_code(file_path);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let result = verify_code_in(file_path, &cwd);
+        self.record_and_enforce(file_path, &cwd, result)
+    }
+
+    /// Record a pre-computed [`VerifyResult`] (e.g. from `spawn_blocking`) and
+    /// decide Accept / Retry / Decompose without running blocking subprocesses
+    /// while holding caller locks.
+    pub fn record_and_enforce(
+        &mut self,
+        file_path: &str,
+        cwd: &Path,
+        result: VerifyResult,
+    ) -> HardFailAction {
         let entry = self.by_file.entry(file_path.to_string()).or_default();
         entry.push(result.clone());
         // bound history
@@ -343,7 +398,6 @@ impl VerificationHistory {
         }
         let attempts = self.by_file.get(file_path).map(|v| v.len() as u32).unwrap_or(0);
         if attempts >= MAX_VERIFICATION_RETRIES {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let content = fs::read_to_string(cwd.join(file_path)).unwrap_or_default();
             let lines = content.split('\n').count();
             let errors = result.errors.clone();
@@ -603,5 +657,39 @@ mod tests {
         let _res = verify_code(file.to_str().unwrap());
         let after = std::fs::read_to_string(&file).unwrap();
         assert_eq!(after, original, "verify_code must never truncate or overwrite the source file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_merges_stdout_on_error_and_kills_grandchildren_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Non-zero exit with diagnostic written only to stdout must be captured.
+        let err = run_with_timeout(
+            "sh",
+            &["-c".into(), "echo 'stdout_compile_error'; exit 1".into()],
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .expect_err("non-zero exit must return Err");
+        assert!(
+            err.contains("stdout_compile_error"),
+            "stdout diagnostic on non-zero exit must be included: {err:?}"
+        );
+
+        // 2. Timeout must kill background grandchildren without hanging pipe joins.
+        let started = std::time::Instant::now();
+        let terr = run_with_timeout(
+            "sh",
+            &["-c".into(), "sleep 15 & wait".into()],
+            dir.path(),
+            Duration::from_millis(200),
+        )
+        .expect_err("sleeping command must time out");
+        assert!(terr.contains("timed out"), "expected timeout error, got: {terr:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must kill grandchild without hanging; took {:?}",
+            started.elapsed()
+        );
     }
 }

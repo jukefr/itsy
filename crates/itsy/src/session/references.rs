@@ -97,11 +97,11 @@ pub fn resolve_references(input: &str, cwd: &Path) -> Vec<ResolvedRef> {
             None => (raw_path.to_string(), None),
         };
 
-        let is_home = path_part.starts_with("~/") || path_part.starts_with("~\\");
+        let is_home = path_part == "~" || path_part.starts_with("~/") || path_part.starts_with("~\\");
         let safe = match safe_resolve_path(
             &path_part,
             cwd,
-            PathOptions { allow_home: is_home, allow_outside: is_home },
+            PathOptions { allow_home: is_home, allow_outside: false },
         ) {
             Ok(s) => s,
             Err(_) => continue, // silently skip — model gets nothing
@@ -368,5 +368,16 @@ mod tests {
         assert!(out.contains("[file] foo.txt"));
         assert!(out.contains("```\nhello\n```"));
         assert!(out.contains("Referenced files"));
+    }
+
+    #[test]
+    fn tilde_parent_traversal_cannot_escape_home_or_cwd() {
+        let cwd = tempfile::tempdir().unwrap();
+        let refs = resolve_references("check @~/../../../../etc/hosts", cwd.path());
+        assert!(
+            refs.is_empty(),
+            "@~/../../.. traversal outside $HOME must be refused; got {} refs",
+            refs.len()
+        );
     }
 }

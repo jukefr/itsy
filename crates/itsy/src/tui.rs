@@ -82,13 +82,17 @@ pub fn render_markdown(text: &str) -> String {
 }
 
 fn render_bold(line: &str) -> String {
-    let re = regex::Regex::new(r"\*\*(.+?)\*\*").expect("valid regex literal");
-    re.replace_all(line, |c: &regex::Captures| bold(&c[1])).into_owned()
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\*\*(.+?)\*\*").expect("valid regex literal")
+    });
+    RE.replace_all(line, |c: &regex::Captures| bold(&c[1])).into_owned()
 }
 
 fn render_inline_code(line: &str) -> String {
-    let re = regex::Regex::new(r"`([^`]+)`").expect("valid regex literal");
-    re.replace_all(line, |c: &regex::Captures| paint(C_YELLOW, &c[1])).into_owned()
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"`([^`]+)`").expect("valid regex literal")
+    });
+    RE.replace_all(line, |c: &regex::Captures| paint(C_YELLOW, &c[1])).into_owned()
 }
 
 pub fn render_code_block(code: &str, lang: &str) -> String {
@@ -109,12 +113,27 @@ fn highlight_line(line: &str, lang: &str) -> String {
         "javascript" => "js",
         other => other,
     };
-    let kws: &[&str] = match lang_key {
-        "js" => &["const","let","var","function","return","if","else","for","while","class","import","export","from","async","await","new","this","true","false","null","undefined"],
-        "ts" => &["const","let","var","function","return","if","else","for","while","class","import","export","from","async","await","new","this","true","false","null","undefined","interface","type","enum","extends","implements"],
-        "python" => &["def","class","return","if","else","elif","for","while","import","from","as","True","False","None","with","try","except","raise","yield","async","await","self"],
-        "rust" => &["fn","let","mut","struct","enum","impl","pub","use","mod","if","else","for","while","match","return","self","true","false","Some","None","Ok","Err"],
-        _ => &["const","let","var","function","return","if","else","for","while","class","import","export","from","async","await","new","this","true","false","null","undefined","interface","type","enum","extends","implements"],
+    static JS_KW_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\b(?:const|let|var|function|return|if|else|for|while|class|import|export|from|async|await|new|this|true|false|null|undefined)\b")
+            .expect("valid regex literal")
+    });
+    static TS_KW_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\b(?:const|let|var|function|return|if|else|for|while|class|import|export|from|async|await|new|this|true|false|null|undefined|interface|type|enum|extends|implements)\b")
+            .expect("valid regex literal")
+    });
+    static PY_KW_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\b(?:def|class|return|if|else|elif|for|while|import|from|as|True|False|None|with|try|except|raise|yield|async|await|self)\b")
+            .expect("valid regex literal")
+    });
+    static RS_KW_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"\b(?:fn|let|mut|struct|enum|impl|pub|use|mod|if|else|for|while|match|return|self|true|false|Some|None|Ok|Err)\b")
+            .expect("valid regex literal")
+    });
+    let kw_re = match lang_key {
+        "js" => &*JS_KW_RE,
+        "python" => &*PY_KW_RE,
+        "rust" => &*RS_KW_RE,
+        _ => &*TS_KW_RE,
     };
     let mut h = line.to_string();
     // The `regex` crate has no look-around / back-references, so each
@@ -139,10 +158,7 @@ fn highlight_line(line: &str, lang: &str) -> String {
     static PY_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"#.*$").expect("valid regex literal"));
     h = PY_RE.replace_all(&h, |c: &regex::Captures| paint(C_GRAY, &c[0])).into_owned();
-    for kw in kws {
-        let re = regex::Regex::new(&format!(r"\b{kw}\b")).expect("valid regex literal");
-        h = re.replace_all(&h, |c: &regex::Captures| paint(C_MAGENTA, &c[0])).into_owned();
-    }
+    h = kw_re.replace_all(&h, |c: &regex::Captures| paint(C_MAGENTA, &c[0])).into_owned();
     static NUM_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new(r"\b(\d+)\b").expect("valid regex literal"));
     h = NUM_RE.replace_all(&h, |c: &regex::Captures| paint(C_CYAN, &c[0])).into_owned();

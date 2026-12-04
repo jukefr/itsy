@@ -237,9 +237,14 @@ impl ItsyApi {
             let tool_calls = msg.get("tool_calls").and_then(|v| v.as_array()).cloned();
             if let Some(calls) = tool_calls {
                 if !calls.is_empty() {
-                    for tc in calls {
+                    let mut replied = vec![false; calls.len()];
+                    let mut deferred_user_msgs: Vec<Value> = Vec::new();
+                    let mut hit_tool_cap = false;
+
+                    for (tc_idx, tc) in calls.iter().enumerate() {
                         if tool_call_count >= crate::settings::get().max_tool_calls_per_turn {
-                            break 'outer;
+                            hit_tool_cap = true;
+                            break;
                         }
                         tool_call_count += 1;
                         let name = tc
@@ -300,6 +305,7 @@ impl ItsyApi {
                             "tool_call_id": id,
                             "content": tool_text,
                         }));
+                        replied[tc_idx] = true;
 
                         // Patch-spiral detection mirrors the JS behaviour.
                         if name == "patch" || name == "read_and_patch" {
@@ -317,13 +323,31 @@ impl ItsyApi {
                                     "injection": signal.injection,
                                 });
                                 self.emit(AgentEvent::EarlyStop { signal: signal_value });
-                                self.history.push(serde_json::json!({
+                                deferred_user_msgs.push(serde_json::json!({
                                     "role": "user",
                                     "content": signal.injection,
                                 }));
                                 break;
                             }
                         }
+                    }
+
+                    // Ensure every tool call in the batch has a 1-to-1 matching
+                    // role: "tool" reply (tracked by index so duplicate/empty IDs
+                    // are never dropped) before appending any deferred user messages.
+                    for (tc_idx, tc) in calls.iter().enumerate() {
+                        if !replied[tc_idx] {
+                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            self.history.push(serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "content": "[SKIPPED] Tool call skipped because an earlier call in this batch stopped execution.",
+                            }));
+                        }
+                    }
+                    self.history.extend(deferred_user_msgs);
+                    if hit_tool_cap {
+                        break 'outer;
                     }
                     continue;
                 }
@@ -519,5 +543,99 @@ mod tests {
         assert_eq!(api.options.timeout, Duration::from_secs(10));
         assert_eq!(api.options.tools.as_ref().unwrap(), &whitelist);
         assert!(api.options.verbose);
+    }
+
+    #[tokio::test]
+    async fn run_emits_skipped_replies_for_unexecuted_and_duplicate_id_tool_calls() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Return an assistant message with 3 patch calls on the same missing file,
+        // including two calls with empty `id` so we verify index-based tracking
+        // still emits 1-to-1 `[SKIPPED]` replies when `early_stop` breaks mid-batch.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("target.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let path_str = file.to_string_lossy().to_string();
+
+        // First response: 5 failing patch calls in one batch (patch spiral triggers on 4th failure,
+        // skipping the 5th call which shares an empty `id` with the 1st call!).
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "c1",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "", "type": "function", "function": {"name": "read_and_patch", "arguments": serde_json::json!({"path": &path_str, "old_str": "miss1", "new_str": "x"}).to_string()}},
+                            {"id": "c2", "type": "function", "function": {"name": "read_and_patch", "arguments": serde_json::json!({"path": &path_str, "old_str": "miss2", "new_str": "x"}).to_string()}},
+                            {"id": "c3", "type": "function", "function": {"name": "read_and_patch", "arguments": serde_json::json!({"path": &path_str, "old_str": "miss3", "new_str": "x"}).to_string()}},
+                            {"id": "c4", "type": "function", "function": {"name": "read_and_patch", "arguments": serde_json::json!({"path": &path_str, "old_str": "miss4", "new_str": "x"}).to_string()}},
+                            {"id": "", "type": "function", "function": {"name": "read_and_patch", "arguments": serde_json::json!({"path": &path_str, "old_str": "miss5", "new_str": "x"}).to_string()}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Second response: plain assistant text to conclude the turn.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "c2",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Stopped and summarized."},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = min_config();
+        cfg.model.base_url = format!("{}/v1", server.uri());
+        let opts = RunOptions {
+            timeout: Duration::from_secs(10),
+            tools: None,
+            verbose: false,
+            cwd: dir.path().to_path_buf(),
+        };
+        let mut api = ItsyApi::with_options(cfg, opts);
+        let res = api.run("patch target").await.expect("api.run must succeed");
+        assert_eq!(res.response, "Stopped and summarized.");
+
+        // After the assistant tool_calls message, the next 5 messages MUST all be
+        // `role: "tool"` (one per tool call, even with duplicate empty `id`),
+        // strictly BEFORE any deferred `role: "user"` early-stop injection.
+        let asst_idx = api
+            .history
+            .iter()
+            .position(|m| m.get("tool_calls").is_some())
+            .expect("assistant tool_calls message must exist");
+        let after = &api.history[asst_idx + 1..];
+        assert!(after.len() >= 6, "expected 5 tool replies + deferred user msg, got: {after:?}");
+        for i in 0..5 {
+            assert_eq!(
+                after[i]["role"], "tool",
+                "slot {i} after tool_calls must be role:tool (before any user injection): {after:?}"
+            );
+        }
+        assert!(
+            after[4]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[SKIPPED]"),
+            "5th skipped call with duplicate empty id must get [SKIPPED] reply: {:?}",
+            after[4]
+        );
+        assert_eq!(after[5]["role"], "user", "deferred early-stop steering must follow all tool replies");
     }
 }

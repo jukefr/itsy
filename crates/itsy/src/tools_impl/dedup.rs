@@ -156,9 +156,8 @@ fn sorted_keys_json(v: &Value) -> String {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push('"');
-                out.push_str(&k.replace('"', "\\\""));
-                out.push_str("\":");
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
                 out.push_str(&serde_json::to_string(&map[*k]).unwrap_or_default());
             }
             out.push('}');
@@ -284,5 +283,13 @@ mod tests {
         assert!(!bash_writes_workspace_file(&b("git checkout -- _includes/about.md")));
         assert!(!bash_writes_workspace_file(&b("git apply --3way /tmp/p.patch")));
         assert!(!bash_writes_workspace_file(&b("nohup python3 srv.py > /tmp/srv.log 2>&1 &")));
+    }
+
+    #[test]
+    fn sorted_keys_json_produces_valid_json_for_special_char_keys() {
+        let v = json!({ "b\\x": 1, "a\"q": 2, "c\nline": 3 });
+        let s = sorted_keys_json(&v);
+        let reparsed: Value = serde_json::from_str(&s).expect("must serialize valid JSON");
+        assert_eq!(reparsed, v);
     }
 }

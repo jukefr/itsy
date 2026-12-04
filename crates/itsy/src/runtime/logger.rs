@@ -87,7 +87,7 @@ impl Logger {
             }
         }
         let line = serde_json::to_string(&payload).unwrap_or_default();
-        if crate::fullscreen::is_active() {
+        if crate::fullscreen::is_active() || crate::tools_impl::mcp_client::is_mcp_server_mode() {
             crate::session_log::log(&line);
             return;
         }

@@ -59,6 +59,21 @@ pub fn maybe_compact(history: &mut Vec<Value>) -> bool {
         let Some(idx) = remove_idx else { break };
         dropped_msgs.push(history.remove(idx));
     }
+    // Never leave orphaned leading `role: "tool"` messages whose matching
+    // assistant `tool_calls` message was just compacted away (strict APIs
+    // reject orphaned tool replies with HTTP 400).
+    if !dropped_msgs.is_empty() {
+        while let Some(idx) = history
+            .iter()
+            .position(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+        {
+            if history[idx].get("role").and_then(|r| r.as_str()) == Some("tool") {
+                dropped_msgs.push(history.remove(idx));
+            } else {
+                break;
+            }
+        }
+    }
     if !dropped_msgs.is_empty() {
         let summary = build_compact_summary(
             &dropped_msgs,
@@ -95,6 +110,18 @@ pub fn compact_keeping_recent(history: &mut Vec<Value>, keep_last: usize) -> Opt
             break;
         };
         dropped.push(history.remove(idx));
+    }
+    // Drain any leading orphaned `role: "tool"` messages whose matching
+    // assistant `tool_calls` message was just dropped.
+    while let Some(idx) = history
+        .iter()
+        .position(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+    {
+        if history[idx].get("role").and_then(|r| r.as_str()) == Some("tool") {
+            dropped.push(history.remove(idx));
+        } else {
+            break;
+        }
     }
     if dropped.is_empty() {
         return None;
@@ -190,9 +217,11 @@ pub fn mid_turn_evict(history: &mut [Value]) -> u32 {
                 .get("content")
                 .and_then(|c| c.as_str())
                 .unwrap_or("");
-            let approx = (content.len() / 4) as u64;
-            history[i]["content"] = json!(format!("[evicted: {approx} tokens]"));
-            evicted += 1;
+            if !content.starts_with("[evicted:") {
+                let approx = (content.len() / 4) as u64;
+                history[i]["content"] = json!(format!("[evicted: {approx} tokens]"));
+                evicted += 1;
+            }
         }
         i += 1;
         if (estimate_history_tokens(history) as f64) <= max_budget * 0.7 {
@@ -325,5 +354,49 @@ mod tests {
         assert_eq!(dropped, Some(6));
         assert_eq!(h.len(), 7); // 1 compressed summary + 6 recent messages
         assert!(estimate_compressed_tokens(&h) > 0);
+    }
+
+    #[test]
+    fn compact_keeping_recent_never_leaves_orphaned_leading_tool_messages() {
+        let mut h = vec![
+            user_msg("turn 1"),
+            assistant_msg("reply 1"),
+            user_msg("turn 2"),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "file body 1"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "file body 2"}),
+            assistant_msg("done"),
+            user_msg("next"),
+            assistant_msg("reply"),
+        ];
+        // 9 non-system msgs, keep_last = 5 -> drops 4 msgs (indexes 0..4), ending
+        // right on the assistant tool_calls msg, which would leave the two
+        // role:"tool" replies orphaned unless drained.
+        let dropped = compact_keeping_recent(&mut h, 5);
+        assert_eq!(dropped, Some(6), "4 older + 2 orphaned tool replies must be dropped");
+        let first_non_sys = h
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+            .unwrap();
+        assert_ne!(
+            first_non_sys.get("role").and_then(|r| r.as_str()),
+            Some("tool"),
+            "compaction must not leave orphaned leading tool replies: {h:?}"
+        );
+    }
+
+    #[test]
+    fn mid_turn_evict_skips_already_evicted_stubs() {
+        init_test_settings();
+        let big = "Z".repeat(40_000);
+        let mut h = vec![
+            system_msg("s"),
+            json!({"role": "tool", "tool_call_id": "old", "content": "[evicted: 5000 tokens]"}),
+            tool_msg(&big),
+            tool_msg(&big),
+            assistant_msg("latest"),
+        ];
+        let _ = mid_turn_evict(&mut h);
+        assert_eq!(h[1]["content"], "[evicted: 5000 tokens]");
     }
 }

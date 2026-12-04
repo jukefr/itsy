@@ -8,11 +8,16 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-pub struct ReadTracker {
+#[derive(Default)]
+struct TrackerState {
     /// Files that have been read and not modified since — the only ones safe to write_file.
-    clean_paths: Mutex<HashSet<PathBuf>>,
+    clean_paths: HashSet<PathBuf>,
     /// Files that have been written/patched since their last read.
-    dirty_paths: Mutex<HashSet<PathBuf>>,
+    dirty_paths: HashSet<PathBuf>,
+}
+
+pub struct ReadTracker {
+    state: Mutex<TrackerState>,
     pub disabled: bool,
 }
 
@@ -35,23 +40,25 @@ impl ReadTracker {
         let disabled = !crate::settings::get().write_guard
             || env::var("ITSY_WRITE_GUARD").ok().as_deref() == Some("false");
         Self {
-            clean_paths: Mutex::new(HashSet::new()),
-            dirty_paths: Mutex::new(HashSet::new()),
+            state: Mutex::new(TrackerState::default()),
             disabled,
         }
     }
 
     fn canon(&self, p: &Path, cwd: &Path) -> Option<PathBuf> {
-        let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
-        Some(normalize(&abs))
+        let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd));
+        let abs = if p.is_absolute() { p.to_path_buf() } else { canon_cwd.join(p) };
+        let lexical = normalize(&abs);
+        crate::security::resolve_with_symlinks(&lexical).ok()
     }
 
     /// Call after a successful read_file — marks the file clean for write_file.
     pub fn record_read(&self, file_path: &Path, cwd: &Path) {
         if self.disabled { return; }
         if let Some(c) = self.canon(file_path, cwd) {
-            self.clean_paths.lock().insert(c.clone());
-            self.dirty_paths.lock().remove(&c);
+            let mut st = self.state.lock();
+            st.dirty_paths.remove(&c);
+            st.clean_paths.insert(c);
         }
     }
 
@@ -59,8 +66,9 @@ impl ReadTracker {
     pub fn record_write(&self, file_path: &Path, cwd: &Path) {
         if self.disabled { return; }
         if let Some(c) = self.canon(file_path, cwd) {
-            self.clean_paths.lock().remove(&c);
-            self.dirty_paths.lock().insert(c);
+            let mut st = self.state.lock();
+            st.clean_paths.remove(&c);
+            st.dirty_paths.insert(c);
         }
     }
 
@@ -68,8 +76,9 @@ impl ReadTracker {
     pub fn record_patch(&self, file_path: &Path, cwd: &Path) {
         if self.disabled { return; }
         if let Some(c) = self.canon(file_path, cwd) {
-            self.clean_paths.lock().remove(&c);
-            self.dirty_paths.lock().insert(c);
+            let mut st = self.state.lock();
+            st.clean_paths.remove(&c);
+            st.dirty_paths.insert(c);
         }
     }
 
@@ -86,11 +95,15 @@ impl ReadTracker {
         if fs::metadata(&c).is_err() {
             return WriteCheck { ok: true, reason: None, warning: false, blocked: false };
         }
-        if self.clean_paths.lock().contains(&c) {
+        let (is_clean, recently_modified) = {
+            let st = self.state.lock();
+            (st.clean_paths.contains(&c), st.dirty_paths.contains(&c))
+        };
+        if is_clean {
             return WriteCheck { ok: true, reason: None, warning: false, blocked: false };
         }
-        let rel = pathdiff(&c, cwd).unwrap_or_else(|| c.display().to_string());
-        let recently_modified = self.dirty_paths.lock().contains(&c);
+        let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd));
+        let rel = pathdiff(&c, &canon_cwd).unwrap_or_else(|| c.display().to_string());
         let reason = if recently_modified {
             format!(
                 "{tool} rejected: you just modified '{rel}'. \
@@ -108,8 +121,9 @@ impl ReadTracker {
     }
 
     pub fn reset(&self) {
-        self.clean_paths.lock().clear();
-        self.dirty_paths.lock().clear();
+        let mut st = self.state.lock();
+        st.clean_paths.clear();
+        st.dirty_paths.clear();
     }
 }
 
@@ -244,7 +258,7 @@ mod tests {
         let f = dir.path().join("existing.txt");
         std::fs::write(&f, "content").unwrap();
 
-        let t = ReadTracker { clean_paths: Mutex::new(HashSet::new()), dirty_paths: Mutex::new(HashSet::new()), disabled: true };
+        let t = ReadTracker { state: Mutex::new(TrackerState::default()), disabled: true };
         let check = t.check_write(&f, dir.path(), "write_file");
         assert!(check.ok, "disabled tracker must allow writes");
     }
@@ -280,5 +294,27 @@ mod tests {
         // Query via the same canonicalized form — must hit.
         let check = t.check_write(&abs, dir.path(), "write_file");
         assert!(check.ok, "absolute path lookup must match recorded read");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_resolve_consistently_between_read_and_write_checks() {
+        let dir = tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        std::fs::write(&real_file, "hello").unwrap();
+        let link_file = dir.path().join("alias.txt");
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        let t = ReadTracker::new();
+        // Reading via the symlink must satisfy write checks against the real file.
+        t.record_read(&link_file, dir.path());
+        let check_real = t.check_write(&real_file, dir.path(), "write_file");
+        assert!(check_real.ok, "read via symlink must match real target");
+
+        // Writing via the real file must dirty the symlink alias as well.
+        t.record_write(&real_file, dir.path());
+        let check_link = t.check_write(&link_file, dir.path(), "write_file");
+        assert!(!check_link.ok, "dirtying real target must reject write via symlink alias");
+        assert!(check_link.reason.unwrap().contains("just modified"));
     }
 }

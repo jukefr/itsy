@@ -5,8 +5,10 @@
 //! context. Sub-process invocations use argv arrays (never a shell) so
 //! repository paths with spaces or unusual characters are safe.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -41,13 +43,85 @@ pub struct GitContext {
     pub last_commit: Option<String>,
 }
 
-fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> Option<String> {
-    let _ = timeout_secs; // std::process::Command has no built-in timeout.
-    let out = Command::new("git").args(args).current_dir(cwd).output().ok()?;
-    if !out.status.success() {
+const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_cmd_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|s| read_pipe_capped(s, MAX_GIT_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let pid = child.id();
+                        let _ = nix::sys::signal::killpg(
+                            nix::unistd::Pid::from_raw(pid as i32),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    Some(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    run_cmd_with_timeout(&mut cmd, Duration::from_secs(timeout_secs.max(1)))
 }
 
 fn is_repo(cwd: &Path) -> bool {
@@ -212,5 +286,20 @@ mod tests {
         assert!(out.contains("Recent git changes"));
         assert!(out.contains("@@ +1,3 @@"),
             "diff excerpt must be embedded verbatim");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_with_timeout_kills_slow_process_promptly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10 & wait"]);
+        let started = Instant::now();
+        let res = run_cmd_with_timeout(&mut cmd, Duration::from_millis(200));
+        assert!(res.is_none(), "timed-out command must return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must terminate slow process promptly; took {:?}",
+            started.elapsed()
+        );
     }
 }

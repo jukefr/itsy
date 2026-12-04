@@ -154,7 +154,7 @@ pub fn detect_dropped_file(input: &str) -> Option<PathBuf> {
         Ok(p) => p,
         Err(_) => return None,
     };
-    if resolved.exists() { Some(resolved) } else { None }
+    if resolved.is_file() { Some(resolved) } else { None }
 }
 
 fn extension_of(path: &str) -> Option<String> {
@@ -209,5 +209,26 @@ mod tests {
         fs::write(&f, b"hi").unwrap();
         let imgs = extract_images("see @notes.txt", dir.path());
         assert!(imgs.is_empty());
+    }
+
+    #[test]
+    fn detect_dropped_file_accepts_image_file_and_rejects_image_named_directory() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("shot.png");
+        fs::write(&img, b"\x89PNG").unwrap();
+        let fake_dir = dir.path().join("folder.png");
+        fs::create_dir(&fake_dir).unwrap();
+
+        let img_str = img.to_string_lossy().into_owned();
+        let quoted = format!("\"{img_str}\"");
+        assert_eq!(detect_dropped_file(&img_str), Some(fs::canonicalize(&img).unwrap()));
+        assert_eq!(detect_dropped_file(&quoted), Some(fs::canonicalize(&img).unwrap()));
+
+        let fake_str = fake_dir.to_string_lossy().into_owned();
+        assert_eq!(
+            detect_dropped_file(&fake_str),
+            None,
+            "directory with image extension must not be treated as a dropped image file"
+        );
     }
 }

@@ -307,31 +307,45 @@ impl Settings {
         }
 
         match key {
-            // core
-            "verbose" => self.verbose = parse_bool(value)?,
-            "profile" => self.profile = Some(value.to_string()),
-            "debug_sigtstp" => self.debug_sigtstp = parse_bool(value)?,
+            // core / diag
+            "diag.verbose" | "verbose" => self.verbose = parse_bool(value)?,
+            "diag.profile" | "profile" => self.profile = Some(value.to_string()),
+            "diag.debug_sigtstp" | "debug_sigtstp" => self.debug_sigtstp = parse_bool(value)?,
 
-            // tool budgets
-            "max_tool_calls_per_turn" => self.max_tool_calls_per_turn = parse_u32(value)?,
-            "request_timeout_ms" => self.request_timeout_ms = parse_u64(value)?,
-            "bash_timeout" => self.bash_timeout = parse_u32(value)?,
-            "shell_persist" => self.shell_persist = parse_bool(value)?,
-            "shell_contain" => self.shell_contain = parse_bool(value)?,
-            "tool_routing" => self.tool_routing = value.to_string(),
-            "rtk" => self.rtk = parse_bool(value)?,
+            // tool budgets / limits
+            "limits.max_tool_calls_per_turn" | "max_tool_calls_per_turn" => {
+                self.max_tool_calls_per_turn = parse_u32(value)?;
+            }
+            "limits.request_timeout_ms" | "request_timeout_ms" => {
+                self.request_timeout_ms = parse_u64(value)?;
+            }
+            "tools.bash_timeout" | "bash_timeout" => self.bash_timeout = parse_u32(value)?,
+            "tools.shell_persist" | "shell_persist" => self.shell_persist = parse_bool(value)?,
+            "tools.shell_contain" | "shell_contain" => self.shell_contain = parse_bool(value)?,
+            "tools.tool_routing" | "tool_routing" => self.tool_routing = value.to_string(),
+            "tools.rtk" | "rtk" => self.rtk = parse_bool(value)?,
 
-            // model
+            // model / context
             "model.name" | "model" => self.model_name = value.to_string(),
             "model.provider" | "provider" => self.provider = value.to_string(),
             "model.base_url" | "base_url" => {
                 self.base_url = crate::config::normalize_base_url(value);
             }
+            "model.api_key" | "api_key" => {
+                self.api_key = if value.is_empty() { None } else { Some(value.to_string()) };
+            }
             "context.detected_window" | "detected_window" => {
                 self.detected_window = parse_u32(value)?;
             }
-            "max_output_tokens" => self.max_output_tokens = parse_u32(value)?,
-            "thinking_budget" => self.thinking_budget = parse_u32(value)?,
+            "context.max_budget_pct" | "max_budget_pct" => {
+                self.max_budget_pct = parse_u32(value)?;
+            }
+            "limits.max_output_tokens" | "max_output_tokens" => {
+                self.max_output_tokens = parse_u32(value)?;
+            }
+            "features.thinking_budget" | "thinking_budget" => {
+                self.thinking_budget = parse_u32(value)?;
+            }
 
             // features
             "features.snapshot" | "snapshot" => self.snapshot = parse_bool(value)?,
@@ -414,6 +428,86 @@ impl Settings {
             unknown => return Err(format!("unknown setting `{unknown}`")),
         }
         Ok(())
+    }
+
+    /// Reflect every setting in `self` back onto `cfg` so `session.shared.config`
+    /// stays completely synchronized with CLI flags and `--set` overrides.
+    pub fn apply_to_config(&self, cfg: &mut Config) {
+        cfg.model.name = self.model_name.clone();
+        cfg.model.provider = self.provider.clone();
+        cfg.model.base_url = self.base_url.clone();
+        cfg.model.api_key = self.api_key.clone();
+
+        cfg.context.detected_window = self.detected_window;
+        cfg.context.max_budget_pct = self.max_budget_pct;
+
+        cfg.tools.bash_timeout = self.bash_timeout;
+        cfg.tools.tool_routing = self.tool_routing.clone();
+        cfg.tools.web_browse = self.web_browse;
+        cfg.tools.shell_persist = self.shell_persist;
+        cfg.tools.shell_contain = self.shell_contain;
+        cfg.tools.rtk = self.rtk;
+
+        cfg.tui.auto_approve = self.auto_approve;
+        cfg.tui.classic = self.tui_classic;
+
+        cfg.git.auto_commit = self.auto_commit;
+
+        cfg.features.snapshot = self.snapshot;
+        cfg.features.snapshot_auto_rollback = self.snapshot_auto_rollback;
+        cfg.features.write_guard = self.write_guard;
+        cfg.features.bootstrap = self.bootstrap;
+        cfg.features.bootstrap_max_chars = self.bootstrap_max_chars;
+        cfg.features.temp_adapt = self.temp_adapt;
+        cfg.features.thinking_budget = self.thinking_budget;
+        cfg.features.clarifier = self.clarifier;
+        cfg.features.error_diagnosis = self.error_diagnosis;
+        cfg.features.validate_edits = self.validate_edits;
+        cfg.features.context_retrieval = self.context_retrieval;
+
+        cfg.limits.max_tool_calls_per_turn = self.max_tool_calls_per_turn;
+        cfg.limits.max_output_tokens = self.max_output_tokens;
+        cfg.limits.request_timeout_ms = self.request_timeout_ms;
+
+        cfg.security.allow_outside_paths = self.allow_outside_paths;
+        cfg.security.allow_public_endpoints = self.allow_public_endpoints;
+        cfg.security.web_respect_robots = self.web_respect_robots;
+        cfg.security.searx_url = self.searx_url.clone();
+
+        cfg.diff.context = self.diff_context;
+        cfg.diff.context_lines = self.diff_context_lines;
+        cfg.diff.max_ratio = self.diff_max_ratio;
+        cfg.diff.ttl_minutes = self.diff_ttl_minutes;
+
+        cfg.filetree.max = self.filetree_max;
+        cfg.filetree.sort_mtime = self.filetree_sort_mtime;
+
+        cfg.snapshots.dir = self.snapshot_dir.clone();
+
+        cfg.code_graph.db = self.codegraph_db.clone();
+        cfg.code_graph.disable = self.codegraph_disable;
+
+        cfg.tests.disable = self.test_disable;
+        cfg.tests.runner = self.test_runner.clone();
+
+        cfg.traces.disable = self.traces_disable;
+
+        cfg.dedup.enabled = self.dedup_enabled;
+        cfg.dedup.window = self.dedup_window;
+        cfg.dedup.ttl_secs = self.dedup_ttl_secs;
+        cfg.dedup.soft = self.dedup_soft;
+        cfg.dedup.similarity = self.dedup_similarity;
+        cfg.dedup.noisy_extra = self.dedup_noisy_extra.clone();
+
+        cfg.plugins.spec = self.plugins_spec.clone();
+        cfg.plugins.timeout_secs = self.plugin_timeout_secs;
+        cfg.plugins.allow_project = self.plugins_allow_project;
+
+        cfg.diag.verbose = self.verbose;
+        cfg.diag.profile = self.profile.clone();
+        cfg.diag.debug_sigtstp = self.debug_sigtstp;
+
+        cfg.updates.check = self.check_updates;
     }
 }
 
@@ -670,5 +764,35 @@ mod tests {
         let err = s.apply_set_override("nonexistent.key", "value").unwrap_err();
         assert!(err.contains("unknown setting"));
         assert!(err.contains("nonexistent.key"));
+    }
+
+    #[test]
+    fn apply_to_config_syncs_all_overridden_sections() {
+        let mut cfg = crate::config::load_config(&crate::config::Flags::default());
+        let mut s = from_full_config(&cfg);
+        s.apply_set_override("model", "m-override").unwrap();
+        s.apply_set_override("features.validate_edits", "true").unwrap();
+        s.apply_set_override("features.clarifier", "false").unwrap();
+        s.apply_set_override("tools.bash_timeout", "77").unwrap();
+        s.apply_set_override("tools.web_browse", "true").unwrap();
+        s.apply_set_override("git.auto_commit", "true").unwrap();
+        s.apply_set_override("tui.classic", "true").unwrap();
+        s.apply_set_override("tui.auto_approve", "true").unwrap();
+        s.apply_set_override("traces.disable", "true").unwrap();
+        s.apply_set_override("security.allow_outside_paths", "false").unwrap();
+        s.apply_set_override("updates.check", "false").unwrap();
+
+        s.apply_to_config(&mut cfg);
+        assert_eq!(cfg.model.name, "m-override");
+        assert!(cfg.features.validate_edits);
+        assert!(!cfg.features.clarifier);
+        assert_eq!(cfg.tools.bash_timeout, 77);
+        assert!(cfg.tools.web_browse);
+        assert!(cfg.git.auto_commit);
+        assert!(cfg.tui.classic);
+        assert!(cfg.tui.auto_approve);
+        assert!(cfg.traces.disable);
+        assert!(!cfg.security.allow_outside_paths);
+        assert!(!cfg.updates.check);
     }
 }

@@ -149,6 +149,25 @@ fn safe_origin_key(url: &Url) -> Option<String> {
     }
 }
 
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ROBOTS_BYTES: usize = 64 * 1024;
+
+async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 async fn fetch_robots(client: &reqwest::Client, url: &Url) -> String {
     let Some(key) = safe_origin_key(url) else {
         return String::new();
@@ -158,8 +177,10 @@ async fn fetch_robots(client: &reqwest::Client, url: &Url) -> String {
     }
     let robots_url = format!("{key}/robots.txt");
     let body = match client.get(&robots_url).send().await {
-        Ok(r) => r.text().await.unwrap_or_default(),
-        Err(_) => String::new(),
+        Ok(r) if r.status().is_success() => {
+            read_body_capped(r, MAX_ROBOTS_BYTES).await.unwrap_or_default()
+        }
+        _ => String::new(),
     };
     let mut cache = ROBOTS_CACHE.lock();
     if cache.len() >= MAX_ROBOTS_CACHE_ENTRIES {
@@ -288,17 +309,22 @@ async fn search_ddg(
     query: &str,
     limit: usize,
 ) -> Result<Vec<WebSearchResult>> {
+    static TITLE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?is)<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>"#)
+            .expect("valid regex literal")
+    });
+    static SNIP_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?is)<a[^>]+class="result__snippet"[^>]*>(.*?)</a>"#)
+            .expect("valid regex literal")
+    });
     let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
-    let html = client.get(&url).send().await?.text().await?;
-    let title_re = Regex::new(
-        r#"(?is)<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>"#,
-    )?;
-    let snip_re = Regex::new(r#"(?is)<a[^>]+class="result__snippet"[^>]*>(.*?)</a>"#)?;
-    let titles: Vec<(String, String)> = title_re
+    let resp = client.get(&url).send().await?;
+    let html = read_body_capped(resp, MAX_PAGE_BYTES).await?;
+    let titles: Vec<(String, String)> = TITLE_RE
         .captures_iter(&html)
         .map(|c| (decode_ddg_url(&c[1]), strip_tags(&c[2])))
         .collect();
-    let snippets: Vec<String> = snip_re.captures_iter(&html).map(|c| strip_tags(&c[1])).collect();
+    let snippets: Vec<String> = SNIP_RE.captures_iter(&html).map(|c| strip_tags(&c[1])).collect();
     let mut results = Vec::new();
     for (i, (link, title)) in titles.into_iter().enumerate().take(limit) {
         results.push(WebSearchResult {
@@ -315,14 +341,17 @@ async fn search_brave(
     query: &str,
     limit: usize,
 ) -> Result<Vec<WebSearchResult>> {
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r#"(?is)<a[^>]+class="[^"]*result-header[^"]*"[^>]+href="([^"]+)"[^>]*>.*?<span[^>]*>(.*?)</span>.*?<p[^>]*class="[^"]*snippet[^"]*"[^>]*>(.*?)</p>"#,
+        )
+        .expect("valid regex literal")
+    });
     let url = format!("https://search.brave.com/search?q={}&source=web", url_encode(query));
-    let html = client.get(&url).send().await?.text().await?;
-    // Brave's HTML structure shifts; match a common result anchor + snippet pair.
-    let re = Regex::new(
-        r#"(?is)<a[^>]+class="[^"]*result-header[^"]*"[^>]+href="([^"]+)"[^>]*>.*?<span[^>]*>(.*?)</span>.*?<p[^>]*class="[^"]*snippet[^"]*"[^>]*>(.*?)</p>"#,
-    )?;
+    let resp = client.get(&url).send().await?;
+    let html = read_body_capped(resp, MAX_PAGE_BYTES).await?;
     let mut out = Vec::new();
-    for c in re.captures_iter(&html).take(limit) {
+    for c in RE.captures_iter(&html).take(limit) {
         out.push(WebSearchResult {
             url: canonicalize_url(&c[1]),
             title: html_unescape(&strip_tags(&c[2])),
@@ -344,7 +373,9 @@ async fn search_searxng(
         safe_base.as_str().trim_end_matches('/'),
         url_encode(query)
     );
-    let body: serde_json::Value = client.get(&url).send().await?.json().await?;
+    let resp = client.get(&url).send().await?;
+    let raw = read_body_capped(resp, MAX_PAGE_BYTES).await?;
+    let body: serde_json::Value = serde_json::from_str(&raw)?;
     let mut out = Vec::new();
     if let Some(arr) = body.get("results").and_then(|v| v.as_array()) {
         for item in arr.iter().take(limit) {
@@ -413,7 +444,7 @@ async fn web_fetch_page_inner(
 
     let resp = client.get(safe.as_str()).send().await?;
     let final_url = resp.url().to_string();
-    let html = resp.text().await?;
+    let html = read_body_capped(resp, MAX_PAGE_BYTES).await?;
 
     let title = extract_title(&html);
     let description = extract_meta_description(&html);
@@ -592,7 +623,10 @@ fn html_unescape(s: &str) -> String {
     while i < s.len() {
         let rest = &s[i..];
         if rest.starts_with('&') {
-            if let Some(semi) = rest.find(';') {
+            // Bound search to 16 bytes so pages with many unescaped `&` chars
+            // cannot trigger O(N²) scanning.
+            let window = crate::security::truncate_utf8(rest, 16);
+            if let Some(semi) = window.find(';') {
                 let entity = &rest[..=semi];
                 let replacement = match entity {
                     "&amp;" => Some("&"),
@@ -915,5 +949,44 @@ mod tests {
         assert!(r.is_err(), "metadata IP must always be rejected");
         let r_loop = web_fetch("http://127.0.0.1/", 5).await;
         assert!(r_loop.is_err(), "loopback must always be rejected by public web_fetch");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_caps_streaming_body_at_max_page_bytes() {
+        let server = MockServer::start().await;
+        // Build a ~2.5 MiB HTML document with a sentinel after MAX_PAGE_BYTES.
+        let mut big = String::with_capacity(MAX_PAGE_BYTES + 512 * 1024);
+        big.push_str("<html><head><title>Big</title></head><body><main><p>HEAD_MARKER ");
+        big.push_str(&"A".repeat(MAX_PAGE_BYTES));
+        big.push_str(" TAIL_BEYOND_CAP</p></main></body></html>");
+
+        Mock::given(method("GET"))
+            .and(path("/huge"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(big))
+            .mount(&server)
+            .await;
+
+        let url = format!("{}/huge", server.uri());
+        let page = web_fetch_page_inner(&url, 10, true).await.expect("must succeed with cap");
+        assert_eq!(page.title, "Big");
+        assert!(page.text.contains("HEAD_MARKER"));
+        assert!(
+            !page.text.contains("TAIL_BEYOND_CAP"),
+            "streaming read must stop at MAX_PAGE_BYTES and not read unbounded tail"
+        );
+    }
+
+    #[test]
+    fn html_unescape_handles_entities_and_many_bare_ampersands_linearly() {
+        assert_eq!(html_unescape("a &amp; b &#x41; &#66;"), "a & b A B");
+        let many = "&".repeat(50_000);
+        let started = std::time::Instant::now();
+        let out = html_unescape(&many);
+        assert_eq!(out.len(), 50_000);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bare ampersands must not degrade to O(N^2); took {:?}",
+            started.elapsed()
+        );
     }
 }

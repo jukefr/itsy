@@ -15,7 +15,7 @@
 //!   ITSY_TEST_RUNNER=<cmd>     override detected command
 //!   ITSY_TEST_DISABLE=true     turn off entirely
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -348,7 +348,12 @@ fn node_test_cmd(script: &str) -> String {
         return format!("{script} --run");
     }
     if script.contains("jest") && (script.contains("--watch") || script.contains("--watchAll")) {
-        return script.replace("--watch", "").replace("--watchAll", "").trim().to_string();
+        return script
+            .replace("--watchAll", "")
+            .replace("--watch", "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     if script.starts_with("npm ") || script.starts_with("node ") || script.starts_with("npx ") {
         script.to_string()
@@ -431,9 +436,28 @@ pub fn run_detected(
     timeout: Option<Duration>,
 ) -> Result<TestResult, String> {
     let detected = detect_full(cwd).ok_or_else(|| "no test runner detected".to_string())?;
-    let cmd_str = apply_pattern(&detected, pattern);
+    let (cmd_str, mut cmd) = build_command_with_pattern(&detected, pattern, cwd);
 
-    let mut child = build_command(&cmd_str, cwd)
+    const MAX_TEST_STREAM_BYTES: usize = 4 * 1024 * 1024;
+    fn read_pipe_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(out.len());
+                    if rem > 0 {
+                        out.extend_from_slice(&chunk[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -441,23 +465,19 @@ pub fn run_detected(
 
     // Drain stdout and stderr concurrently on reader threads so children
     // emitting >64 KiB of output cannot deadlock the OS pipe buffer while we
-    // poll for timeout.
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    // poll for timeout, while bounding in-memory buffering.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut o) = stdout_pipe {
-            let _ = o.read_to_end(&mut buf);
-        }
+        let buf = stdout_pipe
+            .map(|o| read_pipe_capped(o, MAX_TEST_STREAM_BYTES))
+            .unwrap_or_default();
         String::from_utf8_lossy(&buf).into_owned()
     });
     let err_handle = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(ref mut e) = stderr_pipe {
-            let _ = e.read_to_end(&mut buf);
-        }
+        let buf = stderr_pipe
+            .map(|e| read_pipe_capped(e, MAX_TEST_STREAM_BYTES))
+            .unwrap_or_default();
         String::from_utf8_lossy(&buf).into_owned()
     });
 
@@ -469,7 +489,7 @@ pub fn run_detected(
                 Some(s) => break s,
                 None => {
                     if start.elapsed() >= limit {
-                        let _ = child.kill();
+                        kill_child_tree(&mut child);
                         timed_out = true;
                         break child.wait().map_err(|e| e.to_string())?;
                     }
@@ -501,12 +521,95 @@ pub fn run_detected(
     })
 }
 
-fn build_command(cmd_str: &str, cwd: &Path) -> Command {
-    let parts: Vec<&str> = cmd_str.split_whitespace().collect();
-    let (program, args) = parts.split_first().map(|(p, r)| (*p, r.to_vec())).unwrap_or(("sh", vec![]));
-    let mut c = Command::new(program);
-    c.args(args).current_dir(cwd);
-    c
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let _ = child.kill();
+}
+
+fn needs_shell_eval(cmd: &str) -> bool {
+    cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains('|')
+        || cmd.contains(';')
+        || cmd.contains('\'')
+        || cmd.contains('"')
+        || cmd.contains('$')
+        || cmd.contains('`')
+}
+
+fn build_command_with_pattern(
+    d: &DetectedRunner,
+    pattern: Option<&str>,
+    cwd: &Path,
+) -> (String, Command) {
+    let display = apply_pattern(d, pattern);
+    let mut c = if needs_shell_eval(&d.command) {
+        let mut sh = if cfg!(windows) {
+            let mut m = Command::new("cmd.exe");
+            m.args(["/C", &display]);
+            m
+        } else {
+            let mut m = Command::new("sh");
+            m.args(["-c", &display]);
+            m
+        };
+        sh.current_dir(cwd);
+        sh
+    } else {
+        let base_parts: Vec<&str> = d.command.split_whitespace().collect();
+        let (program, mut args): (&str, Vec<String>) = base_parts
+            .split_first()
+            .map(|(p, r)| (*p, r.iter().map(|s| (*s).to_string()).collect()))
+            .unwrap_or(("sh", Vec::new()));
+        if let Some(p) = pattern.filter(|p| !p.is_empty()) {
+            match d.framework.as_str() {
+                "pytest" | "hatch+pytest" => {
+                    args.push("-k".into());
+                    args.push(p.to_string());
+                }
+                "cargo-test" => args.push(p.to_string()),
+                "go-test" => {
+                    args.push("-run".into());
+                    args.push(p.to_string());
+                }
+                "jest" | "vitest" => {
+                    args.push("-t".into());
+                    args.push(p.to_string());
+                }
+                "mocha" => {
+                    args.push("--grep".into());
+                    args.push(p.to_string());
+                }
+                "rspec" => {
+                    args.push("-e".into());
+                    args.push(p.to_string());
+                }
+                "dotnet" => {
+                    args.push("--filter".into());
+                    args.push(p.to_string());
+                }
+                _ => args.push(p.to_string()),
+            }
+        }
+        let mut direct = Command::new(program);
+        direct.args(&args).current_dir(cwd);
+        direct
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    (display, c)
 }
 
 fn apply_pattern(d: &DetectedRunner, pattern: Option<&str>) -> String {
@@ -609,21 +712,13 @@ fn count_matches(pat: &str, text: &str) -> u32 {
 }
 
 // Silence "unused" if no callers use these helpers yet.
-#[allow(dead_code)]
-fn _keep_pathbuf() -> Option<PathBuf> { None }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Serialise env-mutating tests so the parallel test runner can't catch
-    /// `override_env` mid-flight from a sibling test.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn detects_cargo() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
         let d = detect_full(tmp.path()).unwrap();
@@ -633,8 +728,7 @@ mod tests {
 
     #[test]
     fn detects_go() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("go.mod"), "module x").unwrap();
         let d = detect_full(tmp.path()).unwrap();
@@ -643,15 +737,10 @@ mod tests {
 
     #[test]
     fn override_env() {
-        // SAFETY: env var mutation is unsafe re: parallel test threads; the
-        // ENV_LOCK above serialises every test that reads or writes
-        // `ITSY_TEST_RUNNER`.
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::set_var("ITSY_TEST_RUNNER", "my-cmd --foo"); }
+        let _g = crate::paths::ScopedEnvVar::set("ITSY_TEST_RUNNER", "my-cmd --foo");
         let tmp = tempfile::tempdir().unwrap();
         let d = detect_full(tmp.path()).unwrap();
         assert_eq!(d.command, "my-cmd --foo");
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
     }
 
     #[test]
@@ -741,8 +830,7 @@ mod tests {
     /// pytest detected via `pyproject.toml [tool.pytest.ini_options]`.
     #[test]
     fn detects_pytest_via_pyproject() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("pyproject.toml"),
             "[tool.pytest.ini_options]\ntestpaths=[\"tests\"]").unwrap();
@@ -756,8 +844,7 @@ mod tests {
     /// pytest detected via standalone pytest.ini.
     #[test]
     fn detects_pytest_via_ini() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("pytest.ini"), "[pytest]\n").unwrap();
         let d = detect_full(tmp.path()).expect("pytest.ini should be detected");
@@ -768,8 +855,7 @@ mod tests {
     /// (jest/vitest/mocha) from the script line.
     #[test]
     fn detects_node_jest_from_package_json() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("package.json"),
             "{\"scripts\":{\"test\":\"jest\"}}").unwrap();
@@ -779,8 +865,7 @@ mod tests {
 
     #[test]
     fn detects_node_vitest_from_package_json() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("package.json"),
             "{\"scripts\":{\"test\":\"vitest run\"}}").unwrap();
@@ -790,8 +875,7 @@ mod tests {
 
     #[test]
     fn detects_node_mocha_from_package_json() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("package.json"),
             "{\"scripts\":{\"test\":\"mocha test/**/*.js\"}}").unwrap();
@@ -802,8 +886,7 @@ mod tests {
     /// Empty directory → no runner detected.
     #[test]
     fn detects_nothing_in_empty_dir() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         assert!(detect_full(tmp.path()).is_none(),
             "empty dir must not produce a fake runner");
@@ -812,12 +895,62 @@ mod tests {
     /// `format_for_prompt` produces a non-empty marker when a runner is detected.
     #[test]
     fn format_for_prompt_mentions_detected_runner() {
-        let _g = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ITSY_TEST_RUNNER"); }
+        let _g = crate::paths::ScopedEnvVar::remove("ITSY_TEST_RUNNER");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
         let out = format_for_prompt(tmp.path());
         assert!(!out.is_empty(), "format_for_prompt must return content");
         assert!(out.contains("cargo"), "must mention cargo; got: {out}");
+    }
+
+    #[test]
+    fn node_test_cmd_strips_watch_all_without_leaving_all_fragment() {
+        assert_eq!(node_test_cmd("jest --watchAll"), "jest");
+        assert_eq!(node_test_cmd("jest --watch"), "jest");
+        assert_eq!(node_test_cmd("jest --watchAll --coverage"), "jest --coverage");
+    }
+
+    #[test]
+    fn build_command_with_pattern_preserves_spaces_as_single_arg() {
+        let d = DetectedRunner {
+            command: "npx jest".into(),
+            framework: "jest".into(),
+            lang: "javascript".into(),
+            confidence: 0.9,
+        };
+        let (display, cmd) = build_command_with_pattern(&d, Some("adds two numbers"), Path::new("."));
+        assert!(display.contains("'adds two numbers'"));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec!["jest", "-t", "adds two numbers"]);
+    }
+
+    #[test]
+    fn build_command_with_pattern_uses_shell_for_quoted_or_chained_commands() {
+        let d = DetectedRunner {
+            command: "pytest -k 'not slow'".into(),
+            framework: "pytest".into(),
+            lang: "python".into(),
+            confidence: 1.0,
+        };
+        let (display, cmd) = build_command_with_pattern(&d, Some("my test"), Path::new("."));
+        assert_eq!(display, "pytest -k 'not slow' -k 'my test'");
+        if cfg!(windows) {
+            assert_eq!(cmd.get_program(), "cmd.exe");
+        } else {
+            assert_eq!(cmd.get_program(), "sh");
+            let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+            assert_eq!(args, vec!["-c", "pytest -k 'not slow' -k 'my test'"]);
+        }
+
+        let chained = DetectedRunner {
+            command: "npm run build && jest".into(),
+            framework: "jest".into(),
+            lang: "javascript".into(),
+            confidence: 0.9,
+        };
+        let (_, cmd2) = build_command_with_pattern(&chained, None, Path::new("."));
+        if !cfg!(windows) {
+            assert_eq!(cmd2.get_program(), "sh");
+        }
     }
 }

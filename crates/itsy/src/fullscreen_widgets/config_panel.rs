@@ -7,7 +7,7 @@
 //! window (e.g. `32768`), live-previewing TUI themes, and toggling agent +
 //! auto-update settings without leaving the TUI.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -40,10 +40,8 @@ pub struct ConfigValues {
 
 impl ConfigValues {
     pub fn from_config(cfg: &Config) -> Self {
-        let inferred_provider = providers_detect::preset_by_id(&cfg.model.provider)
-            .or_else(|| providers_detect::preset_for_url(&cfg.model.base_url))
-            .map(|p| p.id.to_string())
-            .unwrap_or_else(|| cfg.model.provider.clone());
+        let inferred_provider =
+            providers_detect::resolve_provider_label(&cfg.model.provider, &cfg.model.base_url);
         Self {
             provider: inferred_provider,
             base_url: cfg.model.base_url.clone(),
@@ -61,8 +59,9 @@ impl ConfigValues {
     }
 
     pub fn apply_to_config(&self, cfg: &mut Config) {
-        cfg.model.provider = self.provider.clone();
         cfg.model.base_url = crate::config::normalize_base_url(&self.base_url);
+        cfg.model.provider =
+            providers_detect::resolve_provider_label(&self.provider, &cfg.model.base_url);
         cfg.model.name = self.model.trim().to_string();
         cfg.model.api_key = if self.api_key.trim().is_empty() {
             None
@@ -111,6 +110,107 @@ const FIELDS: &[ConfigField] = &[
     ConfigField::CheckUpdates,
 ];
 
+/// Payload emitted when the user saves from the Config Panel.
+///
+/// Tracks which fields were actually edited in the panel (and whether the
+/// panel was opened in first-run Setup mode) so callers can persist ONLY
+/// intentional edits onto the on-disk config without leaking transient CLI
+/// flags or `--set` overrides (including panel-visible ones like
+/// `--auto-approve`, `--model`, `--set tools.web_browse=true`, or
+/// `--set model.api_key=...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSave {
+    pub values: ConfigValues,
+    pub edited_fields: Vec<ConfigField>,
+    pub first_run: bool,
+}
+
+impl ConfigSave {
+    /// Construct a save payload marking every field edited (full overlay).
+    pub fn all(values: ConfigValues) -> Self {
+        Self {
+            values,
+            edited_fields: FIELDS.to_vec(),
+            first_run: false,
+        }
+    }
+
+    pub fn is_edited(&self, field: ConfigField) -> bool {
+        self.edited_fields.contains(&field)
+    }
+
+    pub fn endpoint_edited(&self) -> bool {
+        self.is_edited(ConfigField::ProviderPreset)
+            || self.is_edited(ConfigField::EndpointUrl)
+            || self.is_edited(ConfigField::Model)
+    }
+
+    /// Apply edited fields to the live in-memory session [`Config`], leaving
+    /// untouched fields (including active session CLI/`--set` overrides) intact.
+    pub fn apply_to_live_config(&self, cfg: &mut Config) {
+        self.apply_inner(cfg, self.first_run);
+    }
+
+    /// Apply edited fields onto a clean on-disk [`Config`].
+    ///
+    /// - Endpoint fields `(provider, base_url, model)` are persisted atomically
+    ///   whenever any of them was edited in the panel (so picking a model on a
+    ///   CLI-overridden endpoint never writes a mismatched model onto the old
+    ///   endpoint), or when creating a new config / saving first-run setup.
+    /// - Every other field (`context_window`, `api_key`, `theme`, `auto_approve`,
+    ///   `thinking_budget`, `web_browse`, `shell_persist`, `allow_outside_paths`,
+    ///   `check_updates`) is persisted ONLY when explicitly edited in the panel,
+    ///   preventing transient CLI/`--set` values from leaking to `config.toml`.
+    pub fn apply_to_persisted_config(&self, cfg: &mut Config, file_exists: bool) {
+        self.apply_inner(cfg, self.first_run || !file_exists);
+    }
+
+    fn apply_inner(&self, cfg: &mut Config, include_setup_endpoint: bool) {
+        if self.endpoint_edited() || include_setup_endpoint {
+            cfg.model.base_url = crate::config::normalize_base_url(&self.values.base_url);
+            cfg.model.provider =
+                providers_detect::resolve_provider_label(&self.values.provider, &cfg.model.base_url);
+            cfg.model.name = self.values.model.trim().to_string();
+        } else {
+            cfg.model.base_url = crate::config::normalize_base_url(&cfg.model.base_url);
+            cfg.model.provider =
+                providers_detect::resolve_provider_label(&cfg.model.provider, &cfg.model.base_url);
+        }
+
+        if self.is_edited(ConfigField::ContextWindow) {
+            cfg.context.detected_window = self.values.context_window.max(2048);
+        }
+        if self.is_edited(ConfigField::ApiKey) {
+            cfg.model.api_key = if self.values.api_key.trim().is_empty() {
+                None
+            } else {
+                Some(self.values.api_key.trim().to_string())
+            };
+        }
+        if self.is_edited(ConfigField::Theme) {
+            cfg.tui.theme = self.values.theme.clone();
+        }
+        if self.is_edited(ConfigField::AutoApprove) {
+            cfg.tui.auto_approve = self.values.auto_approve;
+        }
+        if self.is_edited(ConfigField::ThinkingBudget) {
+            cfg.features.thinking_budget = self.values.thinking_budget;
+        }
+        if self.is_edited(ConfigField::WebBrowse) {
+            cfg.tools.web_browse = self.values.web_browse;
+        }
+        if self.is_edited(ConfigField::ShellPersist) {
+            cfg.tools.shell_persist = self.values.shell_persist;
+        }
+        if self.is_edited(ConfigField::AllowOutsidePaths) {
+            cfg.security.allow_outside_paths = self.values.allow_outside_paths;
+        }
+        if self.is_edited(ConfigField::CheckUpdates) {
+            cfg.updates.check = self.values.check_updates;
+        }
+    }
+}
+
 /// Action returned from [`ConfigPanelState::handle_key`] to the fullscreen loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigPanelAction {
@@ -120,7 +220,7 @@ pub enum ConfigPanelAction {
     /// Ask the async host loop to probe models for the newly selected endpoint.
     RefreshModels { base_url: String, api_key: Option<String> },
     /// Save changes to disk and hot-apply to the live session.
-    Save(ConfigValues),
+    Save(ConfigSave),
     /// Close without saving (reverting any previewed theme).
     Cancel { original_theme: String },
 }
@@ -136,6 +236,7 @@ pub struct ConfigPanelState {
     pub dirty: bool,
     pub first_run: bool,
     pub notice: Option<String>,
+    pub edited_fields: Vec<ConfigField>,
 }
 
 impl ConfigPanelState {
@@ -150,6 +251,7 @@ impl ConfigPanelState {
             dirty: false,
             first_run: false,
             notice: None,
+            edited_fields: Vec::new(),
         }
     }
 
@@ -166,6 +268,13 @@ impl ConfigPanelState {
             dirty: true,
             first_run: true,
             notice: Some("Scanning for local Ollama / LM Studio / llama.cpp / vLLM servers…".into()),
+            edited_fields: Vec::new(),
+        }
+    }
+
+    fn mark_edited(&mut self, field: ConfigField) {
+        if !self.edited_fields.contains(&field) {
+            self.edited_fields.push(field);
         }
     }
 
@@ -188,14 +297,19 @@ impl ConfigPanelState {
         };
         self.values.provider = best.preset_id.to_string();
         self.values.base_url = best.base_url.clone();
+        self.mark_edited(ConfigField::ProviderPreset);
+        self.mark_edited(ConfigField::EndpointUrl);
         if let Some(first_model) = best.models.first() {
             self.values.model = first_model.clone();
+            self.mark_edited(ConfigField::Model);
         }
         if let Some(ctx) = best.active_context_window {
             self.values.context_window = ctx;
+            self.mark_edited(ConfigField::ContextWindow);
         } else if let Some(preset) = providers_detect::preset_by_id(best.preset_id) {
             if let Some(ctx) = preset.default_context_window {
                 self.values.context_window = ctx;
+                self.mark_edited(ConfigField::ContextWindow);
             }
         }
         self.available_models = best.models.clone();
@@ -218,6 +332,7 @@ impl ConfigPanelState {
         if self.values.model.trim().is_empty() {
             if let Some(first) = self.available_models.first() {
                 self.values.model = first.clone();
+                self.mark_edited(ConfigField::Model);
                 self.dirty = self.values != self.original;
             }
         }
@@ -250,11 +365,16 @@ impl ConfigPanelState {
             KeyCode::Enter => self.activate_field(true),
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.notice = Some("Saved".into());
-                ConfigPanelAction::Save(self.values.clone())
+                ConfigPanelAction::Save(ConfigSave {
+                    values: self.values.clone(),
+                    edited_fields: self.edited_fields.clone(),
+                    first_run: self.first_run,
+                })
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.values = self.original.clone();
                 self.dirty = false;
+                self.edited_fields.clear();
                 self.notice = Some("Reset to saved values".into());
                 ConfigPanelAction::PreviewTheme(self.values.theme.clone())
             }
@@ -276,11 +396,17 @@ impl ConfigPanelState {
                 match self.current_field() {
                     ConfigField::EndpointUrl => {
                         if !committed.is_empty() {
-                            self.values.base_url = crate::config::normalize_base_url(&committed);
-                            if let Some(p) = providers_detect::preset_for_url(&self.values.base_url) {
-                                self.values.provider = p.id.to_string();
-                            } else {
-                                self.values.provider = "custom".to_string();
+                            let norm = crate::config::normalize_base_url(&committed);
+                            let next_provider = providers_detect::preset_for_url(&norm)
+                                .map(|p| p.id.to_string())
+                                .unwrap_or_else(|| "custom".to_string());
+                            let changed = norm != self.values.base_url
+                                || next_provider != self.values.provider;
+                            self.values.base_url = norm;
+                            self.values.provider = next_provider;
+                            if changed {
+                                self.mark_edited(ConfigField::EndpointUrl);
+                                self.mark_edited(ConfigField::ProviderPreset);
                             }
                             action = ConfigPanelAction::RefreshModels {
                                 base_url: self.values.base_url.clone(),
@@ -289,19 +415,22 @@ impl ConfigPanelState {
                         }
                     }
                     ConfigField::Model => {
-                        if !committed.is_empty() {
+                        if !committed.is_empty() && committed != self.values.model {
                             self.values.model = committed;
+                            self.mark_edited(ConfigField::Model);
                         }
                     }
                     ConfigField::ContextWindow => {
                         if let Ok(n) = committed.parse::<u32>() {
-                            if n >= 2048 {
+                            if n >= 2048 && n != self.values.context_window {
                                 self.values.context_window = n;
+                                self.mark_edited(ConfigField::ContextWindow);
                             }
                         }
                     }
-                    ConfigField::ApiKey => {
+                    ConfigField::ApiKey if committed != self.values.api_key => {
                         self.values.api_key = committed;
+                        self.mark_edited(ConfigField::ApiKey);
                     }
                     _ => {}
                 }
@@ -312,11 +441,32 @@ impl ConfigPanelState {
                 self.edit_buf.pop();
                 ConfigPanelAction::None
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.edit_buf.clear();
+                ConfigPanelAction::None
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.edit_buf.push(c);
                 ConfigPanelAction::None
             }
             _ => ConfigPanelAction::None,
+        }
+    }
+
+    /// Append pasted clipboard text while inline-editing a text field (e.g.
+    /// API keys or endpoint URLs), stripping line breaks and control chars.
+    pub fn paste(&mut self, text: &str) {
+        if !self.editing {
+            return;
+        }
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.edit_buf.push(ch);
+            }
         }
     }
 
@@ -365,15 +515,18 @@ impl ConfigPanelState {
                 let next = wrap_idx(idx, PRESETS.len(), delta);
                 let preset = &PRESETS[next];
                 self.values.provider = preset.id.to_string();
+                self.mark_edited(ConfigField::ProviderPreset);
                 if !preset.default_url.is_empty() {
                     self.values.base_url = if preset.id == "ollama" {
                         providers_detect::default_ollama_base_url()
                     } else {
                         preset.default_url.to_string()
                     };
+                    self.mark_edited(ConfigField::EndpointUrl);
                 }
                 if let Some(ctx) = preset.default_context_window {
                     self.values.context_window = ctx;
+                    self.mark_edited(ConfigField::ContextWindow);
                 }
                 self.notice = Some(format!("Preset: {} ({})", preset.label, preset.hint));
                 action = ConfigPanelAction::RefreshModels {
@@ -389,7 +542,11 @@ impl ConfigPanelState {
                         .position(|m| m == &self.values.model)
                         .unwrap_or(0);
                     let next = wrap_idx(idx, self.available_models.len(), delta);
-                    self.values.model = self.available_models[next].clone();
+                    let next_model = self.available_models[next].clone();
+                    if next_model != self.values.model {
+                        self.values.model = next_model;
+                        self.mark_edited(ConfigField::Model);
+                    }
                 }
             }
             ConfigField::ContextWindow => {
@@ -399,6 +556,7 @@ impl ConfigPanelState {
                     .unwrap_or(2);
                 let next = wrap_idx(idx, CONTEXT_WINDOWS.len(), delta);
                 self.values.context_window = CONTEXT_WINDOWS[next];
+                self.mark_edited(ConfigField::ContextWindow);
             }
             ConfigField::Theme => {
                 let idx = THEME_NAMES
@@ -407,9 +565,13 @@ impl ConfigPanelState {
                     .unwrap_or(0);
                 let next = wrap_idx(idx, THEME_NAMES.len(), delta);
                 self.values.theme = THEME_NAMES[next].to_string();
+                self.mark_edited(ConfigField::Theme);
                 action = ConfigPanelAction::PreviewTheme(self.values.theme.clone());
             }
-            ConfigField::AutoApprove => self.values.auto_approve = !self.values.auto_approve,
+            ConfigField::AutoApprove => {
+                self.values.auto_approve = !self.values.auto_approve;
+                self.mark_edited(ConfigField::AutoApprove);
+            }
             ConfigField::ThinkingBudget => {
                 let idx = THINKING_BUDGETS
                     .iter()
@@ -417,13 +579,24 @@ impl ConfigPanelState {
                     .unwrap_or(0);
                 let next = wrap_idx(idx, THINKING_BUDGETS.len(), delta);
                 self.values.thinking_budget = THINKING_BUDGETS[next];
+                self.mark_edited(ConfigField::ThinkingBudget);
             }
-            ConfigField::WebBrowse => self.values.web_browse = !self.values.web_browse,
-            ConfigField::ShellPersist => self.values.shell_persist = !self.values.shell_persist,
+            ConfigField::WebBrowse => {
+                self.values.web_browse = !self.values.web_browse;
+                self.mark_edited(ConfigField::WebBrowse);
+            }
+            ConfigField::ShellPersist => {
+                self.values.shell_persist = !self.values.shell_persist;
+                self.mark_edited(ConfigField::ShellPersist);
+            }
             ConfigField::AllowOutsidePaths => {
-                self.values.allow_outside_paths = !self.values.allow_outside_paths
+                self.values.allow_outside_paths = !self.values.allow_outside_paths;
+                self.mark_edited(ConfigField::AllowOutsidePaths);
             }
-            ConfigField::CheckUpdates => self.values.check_updates = !self.values.check_updates,
+            ConfigField::CheckUpdates => {
+                self.values.check_updates = !self.values.check_updates;
+                self.mark_edited(ConfigField::CheckUpdates);
+            }
             ConfigField::EndpointUrl | ConfigField::ApiKey => {}
         }
         self.dirty = self.values != self.original;
@@ -465,7 +638,7 @@ pub fn render_config_panel(
     area: Rect,
     theme: &Theme,
 ) -> (Paragraph<'static>, Rect) {
-    let w = area.width.saturating_sub(4).clamp(48, 76);
+    let w = area.width.saturating_sub(4).clamp(48, 76).min(area.width);
     let inner_w = w.saturating_sub(2) as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(24);
 
@@ -572,10 +745,13 @@ pub fn render_config_panel(
                 .add_modifier(Modifier::BOLD),
         ));
 
-    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(2)).max(12);
+    let h = (lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(12)
+        .min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let rect = Rect { x, y, width: w, height: h };
+    let rect = Rect { x, y, width: w, height: h }.intersection(area);
 
     let p = Paragraph::new(lines)
         .block(block)
@@ -750,6 +926,120 @@ mod tests {
         panel.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert!(panel.values.auto_approve);
         let act = panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-        assert!(matches!(act, ConfigPanelAction::Save(v) if v.auto_approve));
+        assert!(matches!(
+            act,
+            ConfigPanelAction::Save(s)
+                if s.values.auto_approve && s.edited_fields == vec![ConfigField::AutoApprove]
+        ));
+    }
+
+    #[test]
+    fn save_tracks_only_edited_fields_and_reset_clears_them() {
+        let mut vals = sample_values();
+        vals.auto_approve = true;
+        vals.web_browse = true;
+        vals.api_key = "sk-ephemeral".into();
+        let mut panel = ConfigPanelState::open(vals, Vec::new());
+
+        // Opening ApiKey edit mode and pressing Enter unchanged must NOT mark it edited.
+        panel.selected = 4;
+        panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(panel.edited_fields.is_empty());
+
+        // Edit only Theme.
+        panel.selected = 5;
+        panel.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let act = panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        let ConfigPanelAction::Save(save) = act else {
+            panic!("expected Save action");
+        };
+        assert_eq!(save.edited_fields, vec![ConfigField::Theme]);
+
+        // Applying onto clean persisted config only changes Theme; untouched
+        // transient fields (auto_approve, web_browse, api_key) are NOT leaked.
+        let mut persisted = crate::config::load_config(&crate::config::Flags::default());
+        persisted.model.provider = "ollama".into();
+        persisted.model.base_url = "http://localhost:11434/v1".into();
+        persisted.model.name = "disk-model".into();
+        persisted.model.api_key = None;
+        persisted.tui.auto_approve = false;
+        persisted.tools.web_browse = false;
+        persisted.tui.theme = "adaptive".into();
+
+        save.apply_to_persisted_config(&mut persisted, true);
+        assert_eq!(persisted.tui.theme, "catppuccin-mocha");
+        assert!(!persisted.tui.auto_approve);
+        assert!(!persisted.tools.web_browse);
+        assert_eq!(persisted.model.api_key, None);
+        assert_eq!(persisted.model.name, "disk-model");
+
+        // Pressing 'r' clears edited_fields.
+        panel.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(panel.edited_fields.is_empty());
+    }
+
+    #[test]
+    fn editing_model_on_overridden_endpoint_persists_endpoint_tuple_atomically_without_leaking_secrets() {
+        let mut vals = sample_values();
+        vals.provider = "openai".into();
+        vals.base_url = "https://api.openai.com/v1".into();
+        vals.model = "gpt-4o".into();
+        vals.api_key = "sk-transient".into();
+        vals.auto_approve = true;
+
+        let mut panel = ConfigPanelState::open(vals, vec!["gpt-4o".into(), "gpt-4.1".into()]);
+        panel.selected = 2; // Model
+        panel.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let ConfigPanelAction::Save(save) =
+            panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+        else {
+            panic!("expected Save");
+        };
+
+        let mut persisted = crate::config::load_config(&crate::config::Flags::default());
+        persisted.model.provider = "ollama".into();
+        persisted.model.base_url = "http://localhost:11434/v1".into();
+        persisted.model.name = "qwen3:8b".into();
+        persisted.model.api_key = None;
+        persisted.tui.auto_approve = false;
+
+        save.apply_to_persisted_config(&mut persisted, true);
+        assert_eq!(persisted.model.provider, "openai");
+        assert_eq!(persisted.model.base_url, "https://api.openai.com/v1");
+        assert_eq!(persisted.model.name, "gpt-4.1");
+        assert_eq!(persisted.model.api_key, None, "untouched transient api_key must not leak");
+        assert!(!persisted.tui.auto_approve, "untouched transient auto_approve must not leak");
+    }
+
+    #[test]
+    fn paste_appends_only_when_editing_and_strips_control_chars() {
+        let mut panel = ConfigPanelState::open(sample_values(), Vec::new());
+        panel.selected = 4; // API key
+        // Not editing: paste is ignored.
+        panel.paste("sk-ignored");
+        assert!(panel.edit_buf.is_empty());
+
+        // Enter edit mode and paste key with trailing newline.
+        panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(panel.editing);
+        panel.paste("sk-test-123\r\n");
+        assert_eq!(panel.edit_buf, "sk-test-123");
+    }
+
+    #[test]
+    fn edit_mode_handles_ctrl_u_and_ignores_other_ctrl_alt_chords() {
+        let mut panel = ConfigPanelState::open(sample_values(), Vec::new());
+        panel.selected = 4; // API key
+        panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        panel.paste("sk-live");
+        // Unhandled Ctrl+C / Ctrl+S / Alt+X must not corrupt the edit buffer.
+        panel.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        panel.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        panel.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(panel.edit_buf, "sk-live");
+        // Ctrl+U clears the edit buffer cleanly.
+        panel.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(panel.edit_buf.is_empty());
     }
 }

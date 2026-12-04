@@ -145,8 +145,32 @@ fn bar_line(
     };
     let right_cap = String::from(right_corner);
 
-    let left_w = cap.chars().count();
-    let right_w = right_cap.chars().count();
+    let left_w = UnicodeWidthStr::width(cap.as_str());
+    let right_w = UnicodeWidthStr::width(right_cap.as_str());
+    let max_label_w = width.saturating_sub(left_w + right_w);
+    let label_text = label_text.and_then(|l| {
+        if max_label_w == 0 {
+            None
+        } else if UnicodeWidthStr::width(l.as_str()) <= max_label_w {
+            Some(l)
+        } else {
+            let mut acc = String::new();
+            let mut acc_w = 0usize;
+            let limit = max_label_w.saturating_sub(1);
+            for ch in l.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if acc_w + cw > limit {
+                    break;
+                }
+                acc.push(ch);
+                acc_w += cw;
+            }
+            if max_label_w >= 1 {
+                acc.push('…');
+            }
+            Some(acc)
+        }
+    });
     let label_w = label_text.as_deref().map(UnicodeWidthStr::width).unwrap_or(0);
     let fill_w = width.saturating_sub(left_w + label_w + right_w);
     let fill: String = std::iter::repeat_n(horizontal, fill_w).collect();
@@ -187,8 +211,10 @@ fn wrap_content_line(
         }
     } else {
         // Truncate at inner_width - 1 then append "…" — preserves color where
-        // possible by walking spans.
-        let mut remaining = inner_width.saturating_sub(1);
+        // possible by walking spans, and pads any leftover 1-cell gap from wide
+        // characters so the right border stays aligned.
+        let target = inner_width.saturating_sub(1);
+        let mut remaining = target;
         for span in content.spans {
             let w = UnicodeWidthStr::width(span.content.as_ref());
             if w == 0 {
@@ -209,11 +235,17 @@ fn wrap_content_line(
                     acc.push(ch);
                     acc_w += cw;
                 }
+                remaining = remaining.saturating_sub(acc_w);
                 spans.push(Span::styled(acc, span.style));
                 break;
             }
         }
-        spans.push(Span::raw("…"));
+        if inner_width > 0 {
+            spans.push(Span::raw("…"));
+        }
+        if remaining > 0 {
+            spans.push(Span::raw(" ".repeat(remaining)));
+        }
     }
 
     let _ = outer_width; // future use: trailing padding before right bar
@@ -418,5 +450,29 @@ mod tests {
         // Just must not panic and must include ellipsis somewhere.
         let text = collect_text(&block);
         assert!(text.contains('…'));
+    }
+
+    #[test]
+    fn wide_cjk_truncation_and_long_headers_stay_exact_width() {
+        let block = render_output_block(OutputBlock {
+            header: Some("very_long_tool_header_name_that_exceeds_width".into()),
+            header_meta: Some("1234ms".into()),
+            state: BlockState::Success,
+            sections: vec![Section {
+                label: None,
+                lines: vec![Line::raw("日本語テスト文字列長い行".to_string())],
+            }],
+            width: 20,
+            symbols: &UNICODE,
+            theme: &t(),
+        });
+        for line in &block {
+            let w: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert_eq!(w, 20, "every row (header and CJK body) must align exactly to outer width 20; got {w}");
+        }
     }
 }

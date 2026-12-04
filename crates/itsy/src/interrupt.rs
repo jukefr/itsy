@@ -16,47 +16,54 @@
 //! (bash, cargo, …) — the agent loop kept happily firing the next tool.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Once;
 
 static PRESSED: AtomicU32 = AtomicU32::new(0);
 static WIZARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SIGINT_INSTALLED: Once = Once::new();
+#[cfg(unix)]
+static SIGTSTP_INSTALLED: Once = Once::new();
 
-/// Spawn the SIGINT listener. Idempotent — calling twice is a no-op
-/// because both tasks share the same atomic counter.
+/// Spawn the SIGINT listener. Idempotent — calling twice is a no-op.
 ///
 /// Must be called from inside a running tokio runtime.
 pub fn install() {
-    tokio::spawn(async {
-        loop {
-            if tokio::signal::ctrl_c().await.is_err() {
-                // Platform without SIGINT — bail out of the loop.
-                break;
+    SIGINT_INSTALLED.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    // Platform without SIGINT — bail out of the loop.
+                    break;
+                }
+                if WIZARD_ACTIVE.load(Ordering::SeqCst) {
+                    // Synchronous stdin reads inside the wizard never observe
+                    // a cooperative counter — just exit cleanly.
+                    eprintln!("\n  setup cancelled");
+                    std::process::exit(130);
+                }
+                PRESSED.fetch_add(1, Ordering::SeqCst);
             }
-            if WIZARD_ACTIVE.load(Ordering::SeqCst) {
-                // Synchronous stdin reads inside the wizard never observe
-                // a cooperative counter — just exit cleanly.
-                eprintln!("\n  setup cancelled");
-                std::process::exit(130);
-            }
-            PRESSED.fetch_add(1, Ordering::SeqCst);
-        }
+        });
     });
 
-    // Diagnostic SIGTSTP listener (Unix only). Doesn't suppress the
-    // default suspend behaviour — Ctrl+Z still works. But before the
-    // suspend lands, we log a stderr breadcrumb so the user can confirm
-    // whether suspension came from their keyboard / kernel / a misbehaved
-    // child process. Toggle with `[diag].debug_sigtstp = true` (or
-    // `--set debug_sigtstp=true`).
+    install_sigtstp_debug();
+}
+
+/// Spawn the diagnostic SIGTSTP listener when `[diag].debug_sigtstp = true`
+/// (or `--set debug_sigtstp=true`). Safe to call again after `settings::init()`.
+pub fn install_sigtstp_debug() {
     #[cfg(unix)]
     if crate::settings::get().debug_sigtstp {
-        tokio::spawn(async {
-            use tokio::signal::unix::{signal, SignalKind};
-            let Ok(mut stream) = signal(SignalKind::from_raw(libc_sigtstp())) else {
-                return;
-            };
-            while stream.recv().await.is_some() {
-                eprintln!("\n  [itsy] received SIGTSTP — process will suspend. Resume with `fg`.");
-            }
+        SIGTSTP_INSTALLED.call_once(|| {
+            tokio::spawn(async {
+                use tokio::signal::unix::{signal, SignalKind};
+                let Ok(mut stream) = signal(SignalKind::from_raw(libc_sigtstp())) else {
+                    return;
+                };
+                while stream.recv().await.is_some() {
+                    eprintln!("\n  [itsy] received SIGTSTP — process will suspend. Resume with `fg`.");
+                }
+            });
         });
     }
 }

@@ -39,6 +39,87 @@ pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
+/// Panic-safe RAII guard for mutating an environment variable in tests.
+///
+/// Restores the exact prior `Option<OsString>` value on drop (including during
+/// panic unwinding) before releasing [`env_lock`].
+#[cfg(test)]
+pub(crate) struct ScopedEnvVar {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+    // Dropped LAST so the env var is restored before releasing `env_lock()`.
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(test)]
+impl ScopedEnvVar {
+    pub(crate) fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+        let lock = env_lock();
+        let prev = std::env::var_os(key);
+        // SAFETY: serialized across tests by `env_lock()`.
+        unsafe { std::env::set_var(key, val) };
+        Self {
+            key,
+            prev,
+            _lock: Some(lock),
+        }
+    }
+
+    pub(crate) fn remove(key: &'static str) -> Self {
+        let lock = env_lock();
+        let prev = std::env::var_os(key);
+        // SAFETY: serialized across tests by `env_lock()`.
+        unsafe { std::env::remove_var(key) };
+        Self {
+            key,
+            prev,
+            _lock: Some(lock),
+        }
+    }
+
+    pub(crate) fn set_locked(
+        key: &'static str,
+        val: impl AsRef<std::ffi::OsStr>,
+        _lock: &std::sync::MutexGuard<'static, ()>,
+    ) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: caller holds `env_lock()` across the lifetime of this guard.
+        unsafe { std::env::set_var(key, val) };
+        Self {
+            key,
+            prev,
+            _lock: None,
+        }
+    }
+
+    pub(crate) fn remove_locked(
+        key: &'static str,
+        _lock: &std::sync::MutexGuard<'static, ()>,
+    ) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: caller holds `env_lock()` across the lifetime of this guard.
+        unsafe { std::env::remove_var(key) };
+        Self {
+            key,
+            prev,
+            _lock: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        // SAFETY: `_lock` (or caller's outer `env_lock()`) is still held here.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
 /// Root of all itsy state.
 pub fn config_dir() -> PathBuf {
     if let Ok(over) = std::env::var("ITSY_HOME") {
@@ -201,14 +282,42 @@ mod tests {
 
     #[test]
     fn itsy_home_override_takes_priority() {
-        let _guard = env_lock();
-        let original = std::env::var("ITSY_HOME").ok();
-        // SAFETY: guarded by `env_lock()` across env-mutating tests.
-        unsafe { std::env::set_var("ITSY_HOME", "/tmp/itsy-test-home") };
+        let _home = ScopedEnvVar::set("ITSY_HOME", "/tmp/itsy-test-home");
         assert_eq!(config_dir(), PathBuf::from("/tmp/itsy-test-home"));
-        match original {
-            Some(v) => unsafe { std::env::set_var("ITSY_HOME", v) },
-            None => unsafe { std::env::remove_var("ITSY_HOME") },
-        }
+    }
+
+    #[test]
+    fn scoped_env_var_restores_prior_value_and_unset_on_panic() {
+        let lock = env_lock();
+        let _outer = ScopedEnvVar::remove_locked("ITSY_TEST_SCOPED_VAR", &lock);
+        assert_eq!(std::env::var_os("ITSY_TEST_SCOPED_VAR"), None);
+
+        // Panic while overriding an unset var -> returns to None.
+        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ScopedEnvVar::set_locked("ITSY_TEST_SCOPED_VAR", "temp", &lock);
+            assert_eq!(
+                std::env::var_os("ITSY_TEST_SCOPED_VAR"),
+                Some(std::ffi::OsString::from("temp"))
+            );
+            panic!("simulated panic");
+        }));
+        assert!(r1.is_err());
+        assert_eq!(std::env::var_os("ITSY_TEST_SCOPED_VAR"), None);
+
+        // Panic while overriding an existing var -> restores exact prior value.
+        let _base = ScopedEnvVar::set_locked("ITSY_TEST_SCOPED_VAR", "original", &lock);
+        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ScopedEnvVar::set_locked("ITSY_TEST_SCOPED_VAR", "override", &lock);
+            assert_eq!(
+                std::env::var_os("ITSY_TEST_SCOPED_VAR"),
+                Some(std::ffi::OsString::from("override"))
+            );
+            panic!("simulated panic 2");
+        }));
+        assert!(r2.is_err());
+        assert_eq!(
+            std::env::var_os("ITSY_TEST_SCOPED_VAR"),
+            Some(std::ffi::OsString::from("original"))
+        );
     }
 }

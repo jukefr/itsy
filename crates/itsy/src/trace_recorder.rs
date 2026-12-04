@@ -315,14 +315,36 @@ impl TraceRecorder {
         if !file_path.starts_with(&self.traces_dir) {
             return None;
         }
-        let tmp_path = self.traces_dir.join(format!("{id}.json.tmp.{}.{}", std::process::id(), now_ms()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self.traces_dir.join(format!(
+            "{id}.json.tmp.{}.{}.{}",
+            std::process::id(),
+            now_ms(),
+            seq
+        ));
         let body = serde_json::to_string_pretty(&trace).ok()?;
-        fs::write(&tmp_path, body).ok()?;
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(FILE_MODE));
+        let write_ok = {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(FILE_MODE);
+            }
+            opts.open(&tmp_path)
+                .and_then(|mut f| f.write_all(body.as_bytes()))
+                .is_ok()
+        };
+        if !write_ok {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
         }
-        fs::rename(&tmp_path, &file_path).ok()?;
+        if fs::rename(&tmp_path, &file_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
         #[cfg(unix)]
         {
             let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(FILE_MODE));
@@ -362,8 +384,12 @@ impl TraceRecorder {
     }
 
     pub fn load(&self, id: &str) -> Option<Trace> {
-        let id_re = regex::Regex::new(r"^[A-Za-z0-9_-]{1,64}$").ok()?;
-        if !id_re.is_match(id) {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return None;
         }
         let path = self.traces_dir.join(format!("{id}.json"));
@@ -423,7 +449,8 @@ impl TraceRecorder {
                     lines.push(format!("  test('step {}: {} {}', () => {{", i + 1, name, path_short));
                     lines.push(format!("    // Tool: {} took {}ms", name, duration_ms));
                     if name == "write_file" {
-                        lines.push(format!("    const filePath = path.resolve('{}');", path_arg));
+                        let path_literal = serde_json::to_string(path_arg).unwrap_or_else(|_| "\"\"".into());
+                        lines.push(format!("    const filePath = path.resolve({});", path_literal));
                         lines.push("    expect(fs.existsSync(filePath)).toBe(true);".into());
                     }
                     lines.push("  });".into());

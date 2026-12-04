@@ -196,6 +196,7 @@ fn format_for_context(objects: &[MemoryObject], max_tokens: usize) -> String {
     }
     let mut out = String::from("<memory>\n");
     let mut tokens = 0;
+    let mut included = 0usize;
     for obj in objects {
         let entry = format!("[{}] {}: {}\n", obj.kind, obj.title, obj.content);
         let entry_tokens = entry.len().div_ceil(4);
@@ -204,6 +205,10 @@ fn format_for_context(objects: &[MemoryObject], max_tokens: usize) -> String {
         }
         out.push_str(&entry);
         tokens += entry_tokens;
+        included += 1;
+    }
+    if included == 0 {
+        return String::new();
     }
     out.push_str("</memory>");
     out
@@ -512,8 +517,11 @@ impl JsonBackend {
             updated_at: Utc::now().to_rfc3339(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&file) {
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let index_path = self.mem_dir.join("index.json");
-            let tmp_path = self.mem_dir.join(format!("index.json.tmp.{}", std::process::id()));
+            let tmp_path =
+                self.mem_dir.join(format!("index.json.tmp.{}.{seq}", std::process::id()));
             if fs::write(&tmp_path, json).is_ok() {
                 if fs::rename(&tmp_path, &index_path).is_err() {
                     let _ = fs::remove_file(&tmp_path);
@@ -523,17 +531,7 @@ impl JsonBackend {
             }
         }
         for obj in &self.objects {
-            let safe_kind: String = obj
-                .kind
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let safe_id: String = obj
-                .id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
-            let filename = format!("{safe_kind}-{safe_id}.md");
+            let filename = Self::md_filename(&obj.kind, &obj.id);
             let md = format!(
                 "# {}\n\nType: {}\nTags: {}\nCreated: {}\n\n{}\n",
                 obj.title,
@@ -546,6 +544,18 @@ impl JsonBackend {
         }
     }
 
+    fn md_filename(kind: &str, id: &str) -> String {
+        let safe_kind: String = kind
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let safe_id: String = id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        format!("{safe_kind}-{safe_id}.md")
+    }
+
     fn insert(&mut self, obj: MemoryObject) {
         self.objects.push(obj);
         self.save();
@@ -554,7 +564,7 @@ impl JsonBackend {
     fn delete(&mut self, id: &str) -> bool {
         if let Some(idx) = self.objects.iter().position(|o| o.id == id) {
             let removed = self.objects.remove(idx);
-            let filename = format!("{}-{}.md", removed.kind, removed.id);
+            let filename = Self::md_filename(&removed.kind, &removed.id);
             let _ = fs::remove_file(self.mem_dir.join(filename));
             self.save();
             true
@@ -739,5 +749,27 @@ mod tests {
         let hits = b.load_for_task("persist-me");
         assert!(hits.iter().any(|o| o.id == obj.id),
             "second store on same cwd must see write via shared backend; got {} hits", hits.len());
+    }
+
+    #[test]
+    fn format_for_context_returns_empty_when_nothing_fits() {
+        let obj = MemoryObject::new("note", "big", "X".repeat(400), vec![]);
+        let out = format_for_context(&[obj], 5);
+        assert!(
+            out.is_empty(),
+            "must return empty string rather than empty <memory> tags: {out:?}"
+        );
+    }
+
+    #[test]
+    fn json_backend_delete_removes_sanitized_md_file_for_slash_kind() {
+        let dir = tempdir().unwrap();
+        let mut store = MemoryStore::new_json_only(dir.path());
+        let obj = store.remember("bug/fix", "Slash kind", "details", vec![]);
+        let mem_dir = paths::project_dir(dir.path()).join("memory");
+        let expected_md = mem_dir.join(format!("bug_fix-{}.md", obj.id));
+        assert!(expected_md.exists(), "sanitized md mirror must be created");
+        assert!(store.forget(&obj.id));
+        assert!(!expected_md.exists(), "forget must delete the sanitized md mirror");
     }
 }

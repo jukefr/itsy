@@ -71,6 +71,7 @@ struct Inner {
     buffer: String,
     queue: Vec<PendingCmd>,
     dead: bool,
+    generation: u64,
 }
 
 pub struct ShellSession {
@@ -94,6 +95,7 @@ impl ShellSession {
                 buffer: String::new(),
                 queue: Vec::new(),
                 dead: true,
+                generation: 0,
             }),
             notify: Arc::new(Notify::new()),
         }
@@ -121,7 +123,8 @@ impl ShellSession {
             ("bash", vec!["--norc", "--noprofile"])
         };
 
-        let mut child = match Command::new(cmd)
+        let mut cmd_builder = Command::new(cmd);
+        cmd_builder
             .args(&args)
             .current_dir(&self.options.cwd)
             .env("PS1", "")
@@ -129,9 +132,11 @@ impl ShellSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd_builder.process_group(0);
+
+        let mut child = match cmd_builder.spawn() {
             Ok(c) => c,
             Err(_) => {
                 self.inner.lock().dead = true;
@@ -149,30 +154,35 @@ impl ShellSession {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        {
+        let generation = {
             let mut inner = self.inner.lock();
-            if let Some(mut old) = inner.proc.take() {
-                let _ = old.start_kill();
-                let _ = old.try_wait();
+            if let Some(old) = inner.proc.take() {
+                kill_child_tree(old);
             }
+            inner.generation = inner.generation.wrapping_add(1);
             inner.proc = Some(child);
             inner.stdin = Some(stdin);
             inner.buffer.clear();
             inner.dead = false;
-        }
+            inner.generation
+        };
 
         // Background readers — one per stream — push into shared buffer
         // and ping the dispatcher to re-check for sentinels.
         if let Some(out) = stdout {
-            self.spawn_reader(out);
+            self.spawn_reader(out, generation);
         }
         if let Some(err) = stderr {
-            self.spawn_reader(err);
+            self.spawn_reader(err, generation);
         }
         true
     }
 
-    fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(self: &Arc<Self>, reader: R) {
+    fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        self: &Arc<Self>,
+        reader: R,
+        generation: u64,
+    ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut buf = BufReader::new(reader);
@@ -188,6 +198,11 @@ impl ShellSession {
                 let Some(strong) = weak.upgrade() else { break };
                 {
                     let mut inner = strong.inner.lock();
+                    if inner.generation != generation {
+                        // Stale reader from a previously killed shell: exit without
+                        // polluting the newly spawned shell's buffer.
+                        return;
+                    }
                     inner.buffer.push_str(&line);
                     // Hard cap on buffered output (4x the configured max).
                     // Trim from the start on a UTF-8 char boundary, keeping
@@ -206,8 +221,9 @@ impl ShellSession {
                 strong.notify.notify_waiters();
             }
             if let Some(strong) = weak.upgrade() {
-                // Fail any waiting commands promptly instead of stalling until timeout.
-                strong.kill_and_reset("shell exited");
+                // Fail any waiting commands promptly, but only if this reader still
+                // belongs to the active shell generation.
+                strong.kill_and_reset_if_gen(generation, "shell exited");
                 strong.notify.notify_waiters();
             }
         });
@@ -289,14 +305,18 @@ impl ShellSession {
                 ..Default::default()
             },
             Err(_) => {
-                // Timeout — nuke the shell and fail all pending commands.
+                // Timeout — preserve partial output before resetting the shell.
+                let partial = {
+                    let inner = self.inner.lock();
+                    sanitize_tool_output(inner.buffer.trim_end_matches(['\n', '\r']))
+                };
                 self.evict_sentinel(&sentinel);
                 self.kill_and_reset("timeout — shell reset");
                 ShellResult {
+                    stdout: partial,
                     exit_code: -1,
                     timed_out: true,
                     error: Some("timeout — shell reset".into()),
-                    ..Default::default()
                 }
             }
         }
@@ -305,6 +325,13 @@ impl ShellSession {
     /// Reset the shell — kill and prepare for a fresh spawn on next `run`.
     pub fn reset(self: &Arc<Self>) {
         self.kill_and_reset("shell reset");
+    }
+
+    fn matches_options(&self, new_root: &Path, options: &ShellOptions) -> bool {
+        self.root_dir == new_root
+            && self.options.timeout == options.timeout
+            && self.options.contain_cwd == options.contain_cwd
+            && self.options.max_output_bytes == options.max_output_bytes
     }
 
     /// Tear down the shell. Idempotent.
@@ -372,10 +399,23 @@ impl ShellSession {
     }
 
     fn kill_and_reset(&self, reason: &str) {
+        self.kill_and_reset_inner(None, reason);
+    }
+
+    fn kill_and_reset_if_gen(&self, expected_gen: u64, reason: &str) {
+        self.kill_and_reset_inner(Some(expected_gen), reason);
+    }
+
+    fn kill_and_reset_inner(&self, expected_gen: Option<u64>, reason: &str) {
         let mut inner = self.inner.lock();
-        if let Some(mut child) = inner.proc.take() {
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+        if let Some(g) = expected_gen {
+            if inner.generation != g {
+                return;
+            }
+        }
+        inner.generation = inner.generation.wrapping_add(1);
+        if let Some(child) = inner.proc.take() {
+            kill_child_tree(child);
         }
         inner.stdin = None;
         inner.buffer.clear();
@@ -392,35 +432,264 @@ impl ShellSession {
     }
 
     fn check_containment(&self, command: &str) -> Result<(), String> {
-        let sub_re = regex::Regex::new(r"\b(?:bash|sh|zsh|ksh|fish|pwsh|powershell|cmd)\s+-c\b").expect("valid regex literal");
-        if sub_re.is_match(command) {
+        use once_cell::sync::Lazy;
+        use regex::Regex;
+        static SUB_RE: Lazy<Regex> = Lazy::new(|| {
+            Regex::new(r"\b(?:bash|sh|zsh|ksh|fish|pwsh|powershell|cmd)\s+-c\b")
+                .expect("valid regex literal")
+        });
+
+        if SUB_RE.is_match(command) {
             return Err("(refused: -c sub-shells bypass cwd containment)\n".into());
         }
-        let cd_re = regex::Regex::new(r"(?:^|[;&|])\s*(?:cd|pushd|chdir)\s+([^\s;&|]+)").expect("valid regex literal");
-        let mut simulated = self.options.cwd.clone();
-        for cap in cd_re.captures_iter(command) {
-            let target = cap[1].trim_matches(|c| c == '\'' || c == '"').to_string();
-            let target_path = Path::new(&target);
+
+        let mut simulated = self.root_dir.clone();
+        for clause in split_shell_clauses(command) {
+            let tokens = tokenize_shell_clause(&clause);
+            // Skip leading env assignments (KEY=VAL) and `builtin` / `command` wrappers.
+            let mut idx = 0usize;
+            while idx < tokens.len() {
+                let t = &tokens[idx];
+                if !t.quoted && is_env_assignment(&t.value) {
+                    idx += 1;
+                    continue;
+                }
+                if !t.quoted && matches!(t.value.as_str(), "builtin" | "command") {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(verb) = tokens.get(idx) else {
+                continue;
+            };
+            if verb.quoted || !matches!(verb.value.as_str(), "cd" | "pushd" | "chdir") {
+                continue;
+            }
+            // Walk options (`-L`, `-P`, `-e`, `-n`, `--`) to locate the directory operand.
+            let mut arg_idx = idx + 1;
+            let mut after_double_dash = false;
+            while let Some(tok) = tokens.get(arg_idx) {
+                if !after_double_dash && !tok.quoted && tok.value == "--" {
+                    after_double_dash = true;
+                    arg_idx += 1;
+                    continue;
+                }
+                if !after_double_dash
+                    && !tok.quoted
+                    && tok.value.starts_with('-')
+                    && tok.value != "-"
+                {
+                    arg_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(target_tok) = tokens.get(arg_idx) else {
+                return Err("(cd refused: bare cd targets home directory outside project root)\n".into());
+            };
+            let target = target_tok.value.as_str();
+            if target.is_empty()
+                || target == "-"
+                || target.starts_with('~')
+                || (!target_tok.single_quoted && (target.contains('$') || target.contains('`')))
+            {
+                return Err("(cd refused: dynamic or home target outside project root)\n".into());
+            }
+            let target_path = Path::new(target);
             let resolved = if target_path.is_absolute() {
                 target_path.to_path_buf()
             } else {
                 simulated.join(target_path)
             };
-            let resolved_canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved.clone());
+            let resolved_canonical = std::fs::canonicalize(&resolved)
+                .unwrap_or_else(|_| lexical_normalize(&resolved));
             if !resolved_canonical.starts_with(&self.root_dir) {
                 return Err("(cd refused: target outside project root)\n".into());
             }
-            simulated = resolved;
+            simulated = resolved_canonical;
         }
         Ok(())
     }
 }
 
+#[derive(Debug)]
+struct ShellToken {
+    value: String,
+    quoted: bool,
+    single_quoted: bool,
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+}
+
+/// Split a shell command into clauses at `;`, `&`, `|`, `\n`, `(`, `)`, `{`, `}`,
+/// and `$(` command substitutions (even inside double quotes), while keeping
+/// quoted strings intact.
+fn split_shell_clauses(command: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(c);
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(c);
+            continue;
+        }
+        if !in_single && c == '$' && chars.peek() == Some(&'(') {
+            let _ = chars.next();
+            if !cur.trim().is_empty() {
+                clauses.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !in_single && !in_double && matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}') {
+            if !cur.trim().is_empty() {
+                clauses.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        clauses.push(cur);
+    }
+    clauses
+}
+
+/// Tokenize a single shell clause into words, preserving whether each word was quoted.
+fn tokenize_shell_clause(clause: &str) -> Vec<ShellToken> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut quoted = false;
+    let mut single_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for c in clause.chars() {
+        if escaped {
+            cur.push(c);
+            has_token = true;
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            has_token = true;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            quoted = true;
+            if in_single && !has_token {
+                single_quoted = true;
+            }
+            has_token = true;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            quoted = true;
+            single_quoted = false;
+            has_token = true;
+            continue;
+        }
+        if !in_single && !in_double && c.is_whitespace() {
+            if has_token {
+                tokens.push(ShellToken {
+                    value: std::mem::take(&mut cur),
+                    quoted,
+                    single_quoted,
+                });
+                has_token = false;
+                quoted = false;
+                single_quoted = false;
+            }
+            continue;
+        }
+        cur.push(c);
+        has_token = true;
+    }
+    if has_token {
+        tokens.push(ShellToken {
+            value: cur,
+            quoted,
+            single_quoted,
+        });
+    }
+    tokens
+}
+
+fn kill_child_tree(mut child: Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
+    if child.try_wait().ok().flatten().is_none() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 impl Drop for ShellSession {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
-        if let Some(mut child) = inner.proc.take() {
-            let _ = child.start_kill();
+        if let Some(child) = inner.proc.take() {
+            kill_child_tree(child);
         }
     }
 }
@@ -435,16 +704,169 @@ fn make_sentinel() -> String {
     s
 }
 
-// ─── Module-level singleton (one shell per itsy process) ─────────────────
+// ─── Module-level singleton (one active shell per option tuple) ──────────
 
-static SHELL: once_cell::sync::OnceCell<Arc<ShellSession>> = once_cell::sync::OnceCell::new();
+static SHELL: once_cell::sync::Lazy<Mutex<Option<Arc<ShellSession>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(None));
 
 pub fn get_shell(options: ShellOptions) -> Arc<ShellSession> {
-    SHELL.get_or_init(|| Arc::new(ShellSession::new(options))).clone()
+    let new_root = std::fs::canonicalize(&options.cwd)
+        .unwrap_or_else(|_| lexical_normalize(&options.cwd));
+    let mut slot = SHELL.lock();
+    if let Some(existing) = slot.as_ref() {
+        if existing.matches_options(&new_root, &options) {
+            return Arc::clone(existing);
+        }
+    }
+    let fresh = Arc::new(ShellSession::new(options));
+    let old = slot.replace(Arc::clone(&fresh));
+    drop(slot);
+    // Drop `old` outside the mutex; when no callers hold it, `Drop` kills its child tree.
+    drop(old);
+    fresh
 }
 
 pub fn reset_shell() {
-    if let Some(s) = SHELL.get() {
+    let current = SHELL.lock().clone();
+    if let Some(s) = current {
         s.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn containment_blocks_bare_cd_home_vars_and_nonexistent_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let shell = ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            contain_cwd: true,
+            ..Default::default()
+        });
+
+        assert!(shell.check_containment("cd src").is_ok());
+        assert!(shell.check_containment("echo 'cd /etc'").is_ok());
+        assert!(shell.check_containment("echo \"cd /etc\"").is_ok());
+        assert!(shell.check_containment("cd").is_err(), "bare cd escapes to $HOME");
+        assert!(shell.check_containment("cd; ls").is_err(), "bare cd before ; escapes to $HOME");
+        assert!(shell.check_containment("cd --").is_err(), "cd -- escapes to $HOME");
+        assert!(shell.check_containment("cd -P").is_err(), "cd -P escapes to $HOME");
+        assert!(shell.check_containment("cd -- /etc").is_err(), "cd -- /etc must be blocked");
+        assert!(shell.check_containment("cd -P /etc").is_err(), "cd -P /etc must be blocked");
+        assert!(shell.check_containment("cd -L ..").is_err(), "cd -L .. must be blocked");
+        assert!(shell.check_containment("cd ~").is_err(), "cd ~ escapes root");
+        assert!(shell.check_containment("cd ~root").is_err(), "cd ~root escapes root");
+        assert!(shell.check_containment("cd -").is_err(), "cd - escapes root");
+        assert!(shell.check_containment("cd $HOME").is_err(), "cd $HOME escapes root");
+        assert!(shell.check_containment("(cd /etc; ls)").is_err(), "subshell cd must be blocked");
+        assert!(shell.check_containment("{ cd /etc; }").is_err(), "brace-group cd must be blocked");
+        assert!(
+            shell.check_containment("echo \"$(cd /etc; pwd)\"").is_err(),
+            "command-substitution cd inside double quotes must be blocked"
+        );
+        assert!(
+            shell.check_containment("command cd /etc").is_err(),
+            "command cd wrapper must be blocked"
+        );
+        assert!(
+            shell.check_containment("FOO=1 cd /etc").is_err(),
+            "env-prefixed cd must be blocked"
+        );
+        assert!(
+            shell.check_containment("cd \"a b/../../../etc\"").is_err(),
+            "quoted path with spaces escaping root must be blocked"
+        );
+        assert!(
+            shell.check_containment("cd nonexistent/../../etc").is_err(),
+            "nonexistent/../../etc must be lexically normalized and blocked"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_preserves_partial_stdout_and_respawns_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_millis(250),
+            ..Default::default()
+        }));
+
+        let res = shell.run("echo partial_before_timeout; sleep 10 & wait").await;
+        assert!(res.timed_out);
+        assert!(
+            res.stdout.contains("partial_before_timeout"),
+            "partial stdout must be preserved on timeout; got {:?}",
+            res.stdout
+        );
+
+        // Respawn immediately and verify stale readers from the killed shell do not
+        // clobber the newly spawned shell.
+        let next = shell.run("echo alive_after_respawn").await;
+        assert!(!next.timed_out, "respawned shell must not time out: {next:?}");
+        assert_eq!(next.exit_code, 0, "respawned shell must succeed: {next:?}");
+        assert!(
+            next.stdout.contains("alive_after_respawn"),
+            "expected output from respawned shell; got {:?}",
+            next.stdout
+        );
+        shell.stop();
+    }
+
+    #[test]
+    fn get_shell_reuses_matching_options_and_rebuilds_on_change() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        let s1 = get_shell(ShellOptions {
+            cwd: dir1.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            contain_cwd: false,
+            max_output_bytes: 1024 * 1024,
+        });
+        let s1_same = get_shell(ShellOptions {
+            cwd: dir1.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            contain_cwd: false,
+            max_output_bytes: 1024 * 1024,
+        });
+        assert!(Arc::ptr_eq(&s1, &s1_same), "matching options must reuse persistent shell");
+
+        // Changing timeout must return a fresh session with the new timeout.
+        let s_timeout = get_shell(ShellOptions {
+            cwd: dir1.path().to_path_buf(),
+            timeout: Duration::from_secs(45),
+            contain_cwd: false,
+            max_output_bytes: 1024 * 1024,
+        });
+        assert!(!Arc::ptr_eq(&s1, &s_timeout), "timeout change must replace shell");
+        assert_eq!(s_timeout.options.timeout, Duration::from_secs(45));
+
+        // Changing contain_cwd must return a fresh session with containment enabled.
+        let s_contain = get_shell(ShellOptions {
+            cwd: dir1.path().to_path_buf(),
+            timeout: Duration::from_secs(45),
+            contain_cwd: true,
+            max_output_bytes: 1024 * 1024,
+        });
+        assert!(!Arc::ptr_eq(&s_timeout, &s_contain), "contain_cwd change must replace shell");
+        assert!(s_contain.options.contain_cwd);
+
+        // Changing cwd must return a fresh session rooted in dir2.
+        let s_cwd = get_shell(ShellOptions {
+            cwd: dir2.path().to_path_buf(),
+            timeout: Duration::from_secs(45),
+            contain_cwd: true,
+            max_output_bytes: 1024 * 1024,
+        });
+        assert!(!Arc::ptr_eq(&s_contain, &s_cwd), "cwd change must replace shell");
+        assert_eq!(
+            s_cwd.root_dir,
+            std::fs::canonicalize(dir2.path()).unwrap()
+        );
     }
 }

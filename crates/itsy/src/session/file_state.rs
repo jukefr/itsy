@@ -159,12 +159,13 @@ impl FileStateTracker {
             }
             Some(prior) => {
                 // Content changed — compute diff.
+                let prior_line_count = prior.content.split('\n').count();
                 let new_line_count = content.split('\n').count();
                 let prior_read_count = prior.read_count;
                 let prior_content = prior.content.clone();
 
-                // Guard: skip diff for very large files.
-                if new_line_count > MAX_DIFF_LINES {
+                // Guard: skip O(n*m) diff when either side is very large.
+                if prior_line_count > MAX_DIFF_LINES || new_line_count > MAX_DIFF_LINES {
                     g.insert(
                         path.to_path_buf(),
                         Entry {
@@ -806,5 +807,26 @@ mod tests {
         let p = PathBuf::from("/x/foo.txt");
         let _ = t.record(&p, "a\nb\n");
         assert!(matches!(t.record(&p, "a\nZ\n"), RecordResult::Full));
+    }
+
+    #[test]
+    fn shrinking_huge_file_skips_dp_diff_and_returns_full() {
+        let t = FileStateTracker {
+            known: Mutex::new(HashMap::new()),
+            originals: Mutex::new(HashMap::new()),
+            disabled: false,
+            context_lines: 3,
+            max_ratio: 0.7,
+            ttl: Duration::from_secs(60),
+        };
+        let p = PathBuf::from("/x/huge.txt");
+        let huge = "line\n".repeat(MAX_DIFF_LINES + 500);
+        assert!(matches!(t.record(&p, &huge), RecordResult::Full));
+        let started = Instant::now();
+        assert!(
+            matches!(t.record(&p, "short\n"), RecordResult::Full),
+            "shrinking a >MAX_DIFF_LINES file must bypass O(n*m) DP and return Full"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

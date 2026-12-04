@@ -5,12 +5,19 @@
 use std::env;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+use once_cell::sync::Lazy;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
 use super::ssrf_guard::assert_endpoint_allowed;
 use super::types::{ChatRequest, ChatResponse, ToolCall, Usage};
+
+static ONESHOT_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 pub struct OpenAICompatProvider {
     pub endpoint: String,
@@ -81,11 +88,21 @@ impl OpenAICompatProvider {
         }
 
         let url = format!("{}/chat/completions", self.endpoint);
-        let res = self.client.post(&url).headers(headers).json(&body).send().await
-            .with_context(|| format!("POST {url}"))?;
+        let display_url = crate::config::redact_url_credentials(&url);
+        let res = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                let msg = crate::security::redact_string(&e.to_string()).replace(&url, &display_url);
+                anyhow!("POST {display_url}: {msg}")
+            })?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
-            let text = res.text().await.unwrap_or_default();
+            let text = crate::security::redact_string(&res.text().await.unwrap_or_default());
             return Err(anyhow!(
                 "openai_compat {status}: {}",
                 crate::security::truncate_utf8(&text, 256)
@@ -169,13 +186,24 @@ pub async fn chat_oneshot(
     thinking_budget: Option<u32>,
     timeout_secs: u64,
 ) -> Result<String> {
-    assert_endpoint_allowed(endpoint).map_err(|e| anyhow!(e))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
-    let headers = crate::config::build_auth_headers_for(None, endpoint);
+    let api_key = crate::settings::get().api_key.clone();
+    chat_oneshot_with_key(endpoint, model, api_key.as_deref(), prompt, thinking_budget, timeout_secs).await
+}
+
+/// Like [`chat_oneshot`] with an explicit optional API key (e.g. `config.model.api_key`).
+pub async fn chat_oneshot_with_key(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    prompt: &str,
+    thinking_budget: Option<u32>,
+    timeout_secs: u64,
+) -> Result<String> {
+    let normalized = crate::config::normalize_base_url(endpoint);
+    assert_endpoint_allowed(&normalized).map_err(|e| anyhow!(e))?;
+    let headers = crate::config::build_auth_headers_for(api_key, &normalized);
     let thinking_budget = thinking_budget.unwrap_or(2048);
-    let max_tokens = thinking_budget + 4096;
+    let max_tokens = thinking_budget.saturating_add(4096);
     let mut body = json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -184,21 +212,29 @@ pub async fn chat_oneshot(
     });
     crate::model::thinking_budget::apply_thinking_budget(
         &mut body,
-        endpoint,
+        &normalized,
         thinking_budget,
         false,
     );
-    let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
-    let res = client
+    let url = format!("{normalized}/chat/completions");
+    let display_base = crate::config::redact_url_credentials(&normalized);
+    let display_url = crate::config::redact_url_credentials(&url);
+    let res = ONESHOT_CLIENT
         .post(&url)
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
         .headers(headers)
         .json(&body)
         .send()
         .await
-        .map_err(|e| anyhow!("POST {url}: {e}"))?;
+        .map_err(|e| {
+            let msg = crate::security::redact_string(&e.to_string())
+                .replace(&url, &display_url)
+                .replace(&normalized, &display_base);
+            anyhow!("POST {display_url}: {msg}")
+        })?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        let text = res.text().await.unwrap_or_default();
+        let text = crate::security::redact_string(&res.text().await.unwrap_or_default());
         return Err(anyhow!(
             "API {status}: {}",
             crate::security::truncate_utf8(&text, 200)
@@ -445,5 +481,40 @@ mod tests {
         let p = OpenAICompatProvider::new(&server.uri(), None).unwrap();
         let resp = p.chat(&req("test")).await.unwrap();
         assert!(resp.confidence.is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_oneshot_with_key_sends_configured_bearer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "second opinion ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let out = chat_oneshot_with_key(
+            &server.uri(),
+            "second-model",
+            Some("my-configured-key"),
+            "hello",
+            Some(512),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "second opinion ok");
+
+        let reqs = server.received_requests().await.unwrap();
+        let auth = reqs[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(auth, Some("Bearer my-configured-key"));
     }
 }

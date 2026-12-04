@@ -41,10 +41,17 @@ fn model_name() -> Option<String> {
     env::var("ITSY_MODEL").ok().filter(|s| !s.is_empty())
 }
 
-fn build_headers(base_url: &str) -> HeaderMap {
-    let api_key = crate::settings::get().api_key.clone();
-    crate::config::build_auth_headers_for(api_key.as_deref(), base_url)
+fn build_headers(api_key: Option<&str>, base_url: &str) -> HeaderMap {
+    crate::config::build_auth_headers_for(api_key, base_url)
 }
+
+static HTTP_CLIENT: once_cell::sync::Lazy<reqwest::Client> = once_cell::sync::Lazy::new(|| {
+    reqwest::Client::builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+const MAX_CACHE_ENTRIES: usize = 256;
 
 fn apply_helper_body_fields(body: &mut Value, base_url: &str, model: &str) {
     let url_lower = base_url.to_ascii_lowercase();
@@ -90,7 +97,21 @@ fn cache_get(key: &str) -> Option<String> {
 }
 
 fn cache_put(key: String, value: String, ttl: Duration) {
-    CACHE.lock().insert(key, CacheEntry { value, expires: Instant::now() + ttl });
+    let now = Instant::now();
+    let mut g = CACHE.lock();
+    if g.len() >= MAX_CACHE_ENTRIES {
+        g.retain(|_, entry| now < entry.expires);
+    }
+    if g.len() >= MAX_CACHE_ENTRIES && !g.contains_key(&key) {
+        if let Some(oldest_key) = g
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires)
+            .map(|(k, _)| k.clone())
+        {
+            g.remove(&oldest_key);
+        }
+    }
+    g.insert(key, CacheEntry { value, expires: now + ttl });
 }
 
 fn derive_key(name: &str, rendered: &str) -> String {
@@ -169,33 +190,59 @@ fn timeout_for(name: &str) -> Duration {
 
 // ─── Chat call ──────────────────────────────────────────────────────────────
 
-async fn chat(rendered: &str, timeout: Duration) -> Result<String> {
-    let base = base_url();
-    let model = model_name().ok_or_else(|| anyhow!("No model configured — cannot call helper prompt"))?;
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+async fn chat_with_endpoint(
+    rendered: &str,
+    model: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<String> {
+    let normalized = crate::config::normalize_base_url(base_url);
+    crate::runtime::providers::ssrf_guard::assert_endpoint_allowed(&normalized)
+        .map_err(|e| anyhow!(e))?;
     let mut body = json!({
         "model": model,
         "messages": [{"role": "user", "content": rendered}],
     });
-    apply_helper_body_fields(&mut body, &base, &model);
-    let url = format!("{base}/chat/completions");
-    let res = client.post(&url).headers(build_headers(&base)).json(&body).send().await
-        .with_context(|| format!("POST {url}"))?;
+    apply_helper_body_fields(&mut body, &normalized, model);
+    let url = format!("{normalized}/chat/completions");
+    let display_base = crate::config::redact_url_credentials(&normalized);
+    let display_url = crate::config::redact_url_credentials(&url);
+    let res = HTTP_CLIENT
+        .post(&url)
+        .timeout(timeout)
+        .headers(build_headers(api_key, &normalized))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = crate::security::redact_string(&e.to_string())
+                .replace(&url, &display_url)
+                .replace(&normalized, &display_base);
+            anyhow!("POST {display_url}: {msg}")
+        })?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
-        let text = res.text().await.unwrap_or_default();
+        let text = crate::security::redact_string(&res.text().await.unwrap_or_default());
         return Err(anyhow!(
             "API {status}: {}",
             crate::security::truncate_utf8(&text, 200)
         ));
     }
-    let data: Value = res.json().await?;
+    let data: Value = res.json().await.with_context(|| format!("decode response from {display_url}"))?;
     let content = data
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("Empty response from model"))?
         .to_string();
     Ok(content)
+}
+
+async fn chat(rendered: &str, timeout: Duration) -> Result<String> {
+    let base = base_url();
+    let model = model_name().ok_or_else(|| anyhow!("No model configured — cannot call helper prompt"))?;
+    let api_key = crate::settings::get().api_key.clone();
+    chat_with_endpoint(rendered, &model, &base, api_key.as_deref(), timeout).await
 }
 
 // ─── Public dispatcher ──────────────────────────────────────────────────────
@@ -222,34 +269,32 @@ pub async fn call_prompt_with_endpoint(
     model: &str,
     base_url: &str,
 ) -> Result<String> {
+    let api_key = {
+        let s = crate::settings::get();
+        if crate::config::same_endpoint_origin(base_url, &s.base_url) {
+            s.api_key.clone()
+        } else {
+            None
+        }
+    };
+    call_prompt_with_endpoint_and_key(name, input, model, base_url, api_key.as_deref()).await
+}
+
+/// Like [`call_prompt_with_endpoint`] with an explicit optional API key.
+pub async fn call_prompt_with_endpoint_and_key(
+    name: &str,
+    input: Value,
+    model: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<String> {
     let rendered = render(name, &input)?;
-    let cache_key = derive_key(&format!("{name}:{model}:{base_url}"), &rendered);
+    let normalized = crate::config::normalize_base_url(base_url);
+    let cache_key = derive_key(&format!("{name}:{model}:{normalized}"), &rendered);
     if let Some(hit) = cache_get(&cache_key) {
         return Ok(hit);
     }
-    let client = reqwest::Client::builder().timeout(timeout_for(name)).build()?;
-    let mut body = json!({
-        "model": model,
-        "messages": [{"role": "user", "content": rendered}],
-    });
-    apply_helper_body_fields(&mut body, base_url, model);
-    let url = format!("{base_url}/chat/completions");
-    let res = client.post(&url).headers(build_headers(base_url)).json(&body).send().await
-        .with_context(|| format!("POST {url}"))?;
-    if !res.status().is_success() {
-        let status = res.status().as_u16();
-        let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "API {status}: {}",
-            crate::security::truncate_utf8(&text, 200)
-        ));
-    }
-    let data: Value = res.json().await?;
-    let content = data
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Empty response from model"))?
-        .to_string();
+    let content = chat_with_endpoint(&rendered, model, &normalized, api_key, timeout_for(name)).await?;
     cache_put(cache_key, content.clone(), ttl_for(name));
     Ok(content)
 }
@@ -280,15 +325,30 @@ pub(crate) fn truncate(s: &str, n: usize) -> String {
     s[..end].to_string()
 }
 
-/// Strip surrounding markdown code fences (```json … ``` or ``` … ```) from a
-/// model response.
+/// Strip surrounding markdown code fences (```` ```json … ``` ````,
+/// ```` ```JSON … ``` ````, or ```` ``` … ``` ````) from a model response.
 pub(crate) fn strip_fences(s: &str) -> String {
-    s.trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim()
-        .to_string()
+    let trimmed = s.trim();
+    let body = if let Some(rest) = trimmed.strip_prefix("```") {
+        // Strip optional language info-string up to the first newline (e.g.
+        // `json`, `JSON`, `jsonc`), without eating inline `{...}` JSON.
+        if let Some(nl) = rest.find('\n') {
+            let info = rest[..nl].trim();
+            if info
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
+            {
+                &rest[nl + 1..]
+            } else {
+                rest
+            }
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    body.trim().trim_end_matches("```").trim().to_string()
 }
 
 #[cfg(test)]
@@ -490,5 +550,79 @@ mod tests {
         let r = truncate("héllo wörld", 5);
         assert!(r.len() <= 5);
         assert!(r.chars().count() > 0);
+    }
+
+    #[test]
+    fn cache_evicts_expired_and_enforces_max_entries() {
+        let prefix = format!(
+            "cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        for i in 0..(MAX_CACHE_ENTRIES + 40) {
+            cache_put(format!("{prefix}-{i}"), format!("v{i}"), Duration::from_secs(60));
+        }
+        assert!(
+            CACHE.lock().len() <= MAX_CACHE_ENTRIES,
+            "prompt cache must stay bounded at <= {MAX_CACHE_ENTRIES}; got {}",
+            CACHE.lock().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn call_prompt_with_endpoint_checks_ssrf_and_redacts_errors() {
+        // Metadata endpoint with embedded credentials must be rejected and redacted.
+        let blocked = call_prompt_with_endpoint(
+            "intent_clarifier",
+            json!({"user_message": "fix it"}),
+            "m",
+            "http://alice:supersecret@169.254.169.254/v1",
+        )
+        .await;
+        let blocked_err = blocked.unwrap_err().to_string();
+        assert!(
+            !blocked_err.contains("supersecret"),
+            "credentials in rejected endpoint URL must be redacted; got: {blocked_err}"
+        );
+
+        // Error response containing a secret token must be redacted, and
+        // schemeless localhost endpoint must be normalized.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(500)
+                    .set_body_string("upstream leaked sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
+            )
+            .mount(&server)
+            .await;
+
+        let schemeless = server.uri().trim_start_matches("http://").to_string();
+        let err = call_prompt_with_endpoint_and_key(
+            "intent_clarifier",
+            json!({"user_message": "unique-redaction-check"}),
+            "mock-model",
+            &schemeless,
+            Some("test-key"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("API 500"), "expected 500 error, got: {err}");
+        assert!(
+            !err.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
+            "secret in API error body must be redacted; got: {err}"
+        );
+    }
+
+    #[test]
+    fn strip_fences_handles_uppercase_and_various_lang_tags() {
+        assert_eq!(strip_fences("```JSON\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_fences("```jsonc\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_fences("```\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(strip_fences("```{\"a\":1}```"), "{\"a\":1}");
+        assert_eq!(strip_fences("  {\"a\":1}  "), "{\"a\":1}");
     }
 }

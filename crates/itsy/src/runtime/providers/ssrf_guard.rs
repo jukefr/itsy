@@ -159,22 +159,47 @@ pub fn url_is_local_or_private(url: &Url) -> bool {
 }
 
 pub fn assert_endpoint_allowed(endpoint: &str) -> Result<(), String> {
-    let url = Url::parse(endpoint).map_err(|_| format!("Invalid endpoint URL: {endpoint}"))?;
+    let (allow_public, configured_base) = {
+        let s = crate::settings::get();
+        (s.allow_public_endpoints, s.base_url.clone())
+    };
+    assert_endpoint_allowed_with_config(endpoint, allow_public, Some(&configured_base))
+}
+
+fn assert_endpoint_allowed_with_config(
+    endpoint: &str,
+    allow_public: bool,
+    configured_base_url: Option<&str>,
+) -> Result<(), String> {
+    let display = crate::config::redact_url_credentials(endpoint);
+    let url = Url::parse(endpoint).map_err(|_| format!("Invalid endpoint URL: {display}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(format!("Endpoint must use http(s): {endpoint}"));
+        return Err(format!("Endpoint must use http(s): {display}"));
     }
     if url_is_always_blocked(&url) {
         return Err(format!(
-            "Endpoint {endpoint} targets a metadata/link-local address; refusing."
+            "Endpoint {display} targets a metadata/link-local address; refusing."
         ));
     }
-    if crate::settings::get().allow_public_endpoints
-        || env::var("LLM_ALLOW_PUBLIC_ENDPOINTS").ok().as_deref() == Some("1")
-    {
+    if allow_public || env::var("LLM_ALLOW_PUBLIC_ENDPOINTS").ok().as_deref() == Some("1") {
         return Ok(());
     }
-    let allow = env::var("LLM_ENDPOINT_ALLOWLIST").unwrap_or_default();
     let want_origin = origin_of(&url);
+    // Allow helper/prompt calls targeting the user's explicitly configured
+    // primary LLM endpoint origin (metadata/link-local hosts were already
+    // rejected unconditionally above).
+    if let Some(primary) = configured_base_url {
+        let trimmed = primary.trim();
+        if !trimmed.is_empty() {
+            let norm = crate::config::normalize_base_url(trimmed);
+            if let Ok(primary_url) = Url::parse(&norm) {
+                if origin_of(&primary_url) == want_origin {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let allow = env::var("LLM_ENDPOINT_ALLOWLIST").unwrap_or_default();
     for raw in allow.split(',') {
         let entry = raw.trim();
         if entry.is_empty() {
@@ -190,7 +215,7 @@ pub fn assert_endpoint_allowed(endpoint: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "Endpoint {endpoint} is not in LLM_ENDPOINT_ALLOWLIST and is not a private host. \
+        "Endpoint {display} is not in LLM_ENDPOINT_ALLOWLIST and is not a private host. \
          Set `[security].allow_public_endpoints = true` or LLM_ALLOW_PUBLIC_ENDPOINTS=1 to permit."
     ))
 }
@@ -320,5 +345,36 @@ mod tests {
         assert_eq!(origin_of(&u), "https://api.example.com");
         let u2 = Url::parse("https://api.example.com:8443/v1").unwrap();
         assert_eq!(origin_of(&u2), "https://api.example.com:8443");
+    }
+
+    #[test]
+    fn assert_endpoint_allowed_redacts_url_credentials_in_errors() {
+        let err = assert_endpoint_allowed("http://alice:topsecretpw@169.254.169.254/v1").unwrap_err();
+        assert!(
+            !err.contains("topsecretpw"),
+            "URL credentials must be redacted in SSRF errors; got: {err}"
+        );
+    }
+
+    #[test]
+    fn configured_cloud_primary_origin_is_permitted_while_unconfigured_and_metadata_stay_blocked() {
+        let primary = Some("https://api.openai.com/v1");
+        assert!(
+            assert_endpoint_allowed_with_config("https://api.openai.com/v1/chat/completions", false, primary).is_ok(),
+            "configured primary cloud endpoint origin must be allowed for helper prompts"
+        );
+        assert!(
+            assert_endpoint_allowed_with_config("https://evil.example.com/v1", false, primary).is_err(),
+            "arbitrary unconfigured public host must remain rejected"
+        );
+        assert!(
+            assert_endpoint_allowed_with_config(
+                "http://169.254.169.254/latest/meta-data",
+                false,
+                Some("http://169.254.169.254"),
+            )
+            .is_err(),
+            "metadata address must remain blocked even if configured as primary base_url"
+        );
     }
 }

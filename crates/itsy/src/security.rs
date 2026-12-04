@@ -121,6 +121,7 @@ pub fn tail_utf8(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
+#[derive(Debug)]
 pub struct SafePath {
     pub full_path: PathBuf,
     pub display_path: String,
@@ -161,16 +162,19 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
         return Err("path contains NUL byte".into());
     }
 
+    let mut home_root: Option<PathBuf> = None;
     let mut candidate = req_path.to_string();
     if candidate == "~" || candidate.starts_with("~/") || candidate.starts_with("~\\") {
         if !options.allow_home {
             return Err("home-relative paths are blocked".into());
         }
         let home = dirs::home_dir().ok_or_else(|| "no home directory".to_string())?;
+        home_root = Some(std::fs::canonicalize(&home).unwrap_or_else(|_| normalize(&home)));
         let rest = candidate
             .strip_prefix("~/")
             .or_else(|| candidate.strip_prefix("~\\"))
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim_start_matches(['/', '\\']);
         candidate = if rest.is_empty() {
             home.to_string_lossy().into_owned()
         } else {
@@ -183,7 +187,7 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
         candidate = stripped.to_string();
     }
 
-    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd));
     let candidate_path = Path::new(&candidate);
     let raw_full = if candidate_path.is_absolute() {
         candidate_path.to_path_buf()
@@ -194,7 +198,7 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
     // Resolve symlinks on the target or its deepest existing ancestor so a
     // symlink inside `cwd` pointing to `/etc/shadow` or outside `cwd` cannot
     // bypass either SENSITIVE_PATH_RES or `allow_outside == false`.
-    let resolved = resolve_with_symlinks(&lexical);
+    let resolved = resolve_with_symlinks(&lexical)?;
 
     for check_path in [&lexical, &resolved] {
         let s = check_path.to_string_lossy();
@@ -206,12 +210,11 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
     }
 
     if !options.allow_outside {
-        let rel = pathdiff(&resolved, &cwd);
-        if let Some(r) = &rel {
-            if r.starts_with("..") || Path::new(r).is_absolute() {
-                return Err("path resolves outside project root".into());
-            }
-        } else {
+        let in_cwd = resolved.starts_with(&cwd);
+        let in_home = home_root
+            .as_ref()
+            .is_some_and(|home| resolved.starts_with(home));
+        if !in_cwd && !in_home {
             return Err("path resolves outside project root".into());
         }
     }
@@ -225,15 +228,53 @@ pub fn safe_resolve_path(req_path: &str, cwd: &Path, options: PathOptions) -> Re
     Ok(SafePath { full_path: full, display_path: display })
 }
 
-/// Canonicalize `path` if it exists; otherwise canonicalize the deepest existing
-/// ancestor and re-append the normalized remaining components.
-fn resolve_with_symlinks(path: &Path) -> PathBuf {
+/// Maximum symlink hops followed before failing with a loop error
+/// (matches Linux `SYMLOOP_MAX`).
+const MAX_SYMLINK_DEPTH: u8 = 40;
+
+/// Canonicalize `path` if it exists; otherwise walk up to resolve any
+/// dangling symlink targets (bounded to prevent cycles) and canonicalize the
+/// deepest existing ancestor, re-appending normalized remaining components.
+/// Returns `Err` if symlink resolution exceeds [`MAX_SYMLINK_DEPTH`] or
+/// cannot read a symlink target.
+pub(crate) fn resolve_with_symlinks(path: &Path) -> Result<PathBuf, String> {
+    resolve_with_symlinks_depth(path, 0)
+}
+
+fn resolve_with_symlinks_depth(path: &Path, depth: u8) -> Result<PathBuf, String> {
+    if depth >= MAX_SYMLINK_DEPTH {
+        return Err("too many levels of symbolic links".into());
+    }
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return Ok(canon);
     }
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = path;
-    while let Some(parent) = cur.parent() {
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(cur)
+                    .map_err(|e| format!("failed to read symlink: {e}"))?;
+                let base = cur.parent().unwrap_or_else(|| Path::new("/"));
+                let mut target = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    // Canonicalize `base` before joining a relative target so
+                    // `../` inside a symlinked parent resolves against the real
+                    // physical parent directory rather than collapsing lexically.
+                    let canon_base = std::fs::canonicalize(base).unwrap_or_else(|_| normalize(base));
+                    canon_base.join(link_target)
+                };
+                for part in tail.into_iter().rev() {
+                    target.push(part);
+                }
+                let next = normalize(&target);
+                return resolve_with_symlinks_depth(&next, depth + 1);
+            }
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
@@ -242,11 +283,11 @@ fn resolve_with_symlinks(path: &Path) -> PathBuf {
             for part in tail.into_iter().rev() {
                 out.push(part);
             }
-            return normalize(&out);
+            return Ok(normalize(&out));
         }
         cur = parent;
     }
-    path.to_path_buf()
+    Ok(normalize(path))
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -483,5 +524,134 @@ mod tests {
         assert!(!is_secret_env_name("PATH"));
         assert!(!is_secret_env_name("HOME"));
         assert!(!is_secret_env_name("RUST_LOG"));
+    }
+
+    #[test]
+    fn double_dot_filename_inside_cwd_is_allowed_while_parent_traversal_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let strict = PathOptions { allow_outside: false, allow_home: false };
+        let inside = safe_resolve_path("..notes.txt", dir.path(), strict);
+        assert!(
+            inside.is_ok(),
+            "a file literally named `..notes.txt` inside cwd must be allowed: {:?}",
+            inside.err()
+        );
+        let escape = safe_resolve_path("../outside.txt", dir.path(), strict);
+        assert!(escape.is_err(), "actual parent traversal `../outside.txt` must be blocked");
+    }
+
+    #[test]
+    fn allow_home_contains_tilde_paths_to_home_without_allowing_escape() {
+        let cwd = tempfile::tempdir().unwrap();
+        let opts = PathOptions { allow_outside: false, allow_home: true };
+        // A normal path under $HOME must succeed even when allow_outside=false.
+        let inside_home = safe_resolve_path("~/nonexistent-itsy-test-file.txt", cwd.path(), opts);
+        assert!(
+            inside_home.is_ok(),
+            "~/file under $HOME should be allowed when allow_home=true: {:?}",
+            inside_home.err()
+        );
+        // Traversing out of $HOME via `~/../../...` must be blocked when allow_outside=false.
+        let escaped_home = safe_resolve_path("~/../../../../etc/hosts", cwd.path(), opts);
+        assert!(
+            escaped_home.is_err(),
+            "~/../../../../etc/hosts must be blocked when allow_outside=false"
+        );
+        // Absolute path outside both cwd and home must still be blocked.
+        let abs_outside = safe_resolve_path("/etc/hosts", cwd.path(), opts);
+        assert!(
+            abs_outside.is_err(),
+            "absolute path outside cwd must be blocked when allow_outside=false"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_escaping_cwd_is_blocked() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let nonexistent_outside = outside.path().join("will_be_created.txt");
+        let dangling = root.path().join("dangling_escape");
+        std::os::unix::fs::symlink(&nonexistent_outside, &dangling).unwrap();
+
+        let strict = PathOptions { allow_outside: false, allow_home: false };
+        assert!(
+            safe_resolve_path("dangling_escape", root.path(), strict).is_err(),
+            "dangling symlink pointing outside cwd must be blocked when allow_outside=false"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deep_dangling_symlink_chain_and_symlink_loop_cannot_bypass_containment() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let strict = PathOptions { allow_outside: false, allow_home: false };
+
+        // 20-hop dangling chain (>16 hops, well within Linux SYMLOOP_MAX=40)
+        // ending outside `root`: must still resolve and be blocked.
+        let mut target = outside.path().join("pwned.txt");
+        for i in (0..20).rev() {
+            let link = root.path().join(format!("hop_{i}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            target = link;
+        }
+        assert!(
+            safe_resolve_path("hop_0", root.path(), strict).is_err(),
+            "20-hop dangling symlink escaping cwd must be rejected"
+        );
+
+        // Cyclic symlink loop inside cwd must return an error rather than
+        // falling back to a lexical in-cwd path.
+        let loop_a = root.path().join("loop_a");
+        let loop_b = root.path().join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        let err = safe_resolve_path("loop_a", root.path(), strict).unwrap_err();
+        assert!(
+            err.contains("symbolic links"),
+            "symlink loop must error with loop message; got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_dangling_symlink_inside_symlinked_dir_resolves_against_real_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_sub = outside.path().join("sub");
+        std::fs::create_dir(&outside_sub).unwrap();
+
+        // root/linkdir -> outside/sub
+        // outside/sub/dangling -> ../evil.txt (physical target: outside/evil.txt)
+        std::os::unix::fs::symlink(&outside_sub, root.path().join("linkdir")).unwrap();
+        std::os::unix::fs::symlink("../evil.txt", outside_sub.join("dangling")).unwrap();
+
+        let strict = PathOptions { allow_outside: false, allow_home: false };
+        assert!(
+            safe_resolve_path("linkdir/dangling", root.path(), strict).is_err(),
+            "relative dangling symlink inside symlinked dir must resolve to outside/evil.txt and be blocked"
+        );
+
+        let allow_out = PathOptions { allow_outside: true, allow_home: false };
+        let resolved = safe_resolve_path("linkdir/dangling", root.path(), allow_out).unwrap();
+        assert_eq!(
+            resolved.full_path,
+            std::fs::canonicalize(outside.path()).unwrap().join("evil.txt"),
+            "must resolve relative to canonical outside/sub, not lexical root/linkdir"
+        );
+    }
+
+    #[test]
+    fn double_slash_after_tilde_stays_under_home() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+        let opts = PathOptions { allow_outside: true, allow_home: true };
+        let res = safe_resolve_path("~//itsy-nonexistent-check.txt", cwd.path(), opts).unwrap();
+        assert!(
+            res.full_path.starts_with(&home),
+            "~//file must resolve under $HOME, not root `/`; got {}",
+            res.full_path.display()
+        );
     }
 }

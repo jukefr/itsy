@@ -3,13 +3,21 @@
 //! per-file `runValidation` helper.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use serde::Serialize;
 use serde_json::{json, Value};
+
+static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 use crate::config::build_auth_headers_for;
 use crate::governor::early_stop::EarlyStopDetector;
@@ -133,11 +141,6 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         tokens.saturating_add(4096).max(4096)
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(ctx.timeout)
-        .build()
-        .ok()?;
-
     let url = format!("{}/chat/completions", ctx.base_url);
 
     let mut body = json!({
@@ -195,8 +198,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let mut length_retried = false;
     loop {
         attempt += 1;
-        let res = match client
+        let res = match HTTP_CLIENT
             .post(&url)
+            .timeout(ctx.timeout)
             .headers(build_auth_headers_for(ctx.api_key.as_deref(), ctx.base_url))
             .json(&body)
             .send()
@@ -456,16 +460,13 @@ pub async fn chat_completion_streaming(
         0
     };
 
-    let client = match reqwest::Client::builder().timeout(ctx.timeout).build() {
-        Ok(c) => c,
-        Err(_) => return chat_completion(ctx).await, // fall back
-    };
     let url = format!("{}/chat/completions", ctx.base_url);
     let mut thinking_retried = false;
 
     let mut value = loop {
-        let res = match client
+        let res = match HTTP_CLIENT
             .post(&url)
+            .timeout(ctx.timeout)
             .headers(build_auth_headers_for(ctx.api_key.as_deref(), ctx.base_url))
             .json(&body)
             .send()
@@ -584,6 +585,7 @@ fn prepare_thinking_disabled_retry(
     }
 }
 
+#[derive(Debug)]
 enum SseCompletion {
     Complete(Value),
     ThinkingBudgetExceeded { reasoning_chars: usize },
@@ -641,8 +643,8 @@ async fn read_sse_completion(
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Option<SseCompletion> {
     let mut stream = res.bytes_stream();
-    let mut buffer = String::new();
-    let mut raw_fallback = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut raw_fallback: Vec<u8> = Vec::new();
     let mut saw_sse_data = false;
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -660,7 +662,7 @@ async fn read_sse_completion(
     const FIRST_CHUNK_STALL_SECS: u64 = 40;
     const MID_STREAM_STALL_SECS: u64 = 25;
 
-    loop {
+    'sse: loop {
         let next_item = if reasoning_char_cap > 0 {
             let idle_secs = if saw_sse_data {
                 MID_STREAM_STALL_SECS
@@ -677,25 +679,35 @@ async fn read_sse_completion(
         } else {
             stream.next().await
         };
-        let Some(Ok(bytes)) = next_item else {
-            break;
-        };
-        let chunk_str = String::from_utf8_lossy(&bytes);
-        if !saw_sse_data && raw_fallback.len() < 65_536 {
-            raw_fallback.push_str(&chunk_str);
-        }
-        buffer.push_str(&chunk_str);
-        while let Some(nl) = buffer.find('\n') {
-            let line = buffer[..nl].to_string();
-            buffer.drain(..=nl);
-            let line = line.trim();
-            if !line.starts_with("data: ") {
-                continue;
+        let eof = match next_item {
+            Some(Ok(bytes)) => {
+                if !saw_sse_data && raw_fallback.len() < 262_144 {
+                    let take = (262_144 - raw_fallback.len()).min(bytes.len());
+                    raw_fallback.extend_from_slice(&bytes[..take]);
+                }
+                buffer.extend_from_slice(&bytes);
+                false
             }
+            _ => {
+                if !buffer.is_empty() && !buffer.ends_with(b"\n") {
+                    buffer.push(b'\n');
+                }
+                true
+            }
+        };
+        while let Some(nl) = buffer.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = buffer.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line);
+            let line = line.trim();
+            let Some(payload) = line
+                .strip_prefix("data:")
+                .map(|s| s.strip_prefix(' ').unwrap_or(s))
+            else {
+                continue;
+            };
             saw_sse_data = true;
-            let payload = &line[6..];
             if payload == "[DONE]" {
-                break;
+                break 'sse;
             }
             let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
                 continue;
@@ -737,7 +749,39 @@ async fn read_sse_completion(
                 }
                 if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tc_arr {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let idx = if let Some(explicit) = tc.get("index").and_then(|v| v.as_u64()) {
+                            explicit
+                        } else if let Some(tc_id) =
+                            tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                        {
+                            tool_calls_acc
+                                .iter()
+                                .find(|(_, acc)| acc.id == tc_id)
+                                .map(|(&k, _)| k)
+                                .unwrap_or_else(|| {
+                                    tool_calls_acc
+                                        .keys()
+                                        .next_back()
+                                        .map(|&k| k + 1)
+                                        .unwrap_or(0)
+                                })
+                        } else if tc
+                            .pointer("/function/name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| !n.is_empty())
+                        {
+                            match tool_calls_acc.iter().next_back() {
+                                Some((&last_k, acc))
+                                    if !acc.name.is_empty() && !acc.arguments.is_empty() =>
+                                {
+                                    last_k + 1
+                                }
+                                Some((&last_k, _)) => last_k,
+                                None => 0,
+                            }
+                        } else {
+                            tool_calls_acc.keys().next_back().copied().unwrap_or(0)
+                        };
                         let entry = tool_calls_acc.entry(idx).or_default();
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                             if !id.is_empty() {
@@ -769,13 +813,42 @@ async fn read_sse_completion(
                 });
             }
         }
+        if eof {
+            break 'sse;
+        }
     }
 
-    // If the server ignored `stream: true` and returned a single JSON payload
-    // without `application/json` content-type, parse it transparently.
+    // If the server ignored `stream: true` and returned a single JSON payload,
+    // parse it transparently AND emit StreamEvent callbacks so fullscreen TUI
+    // displays the reply instead of rendering a blank turn.
     if !saw_sse_data {
-        if let Ok(v) = serde_json::from_str::<Value>(raw_fallback.trim()) {
+        let fallback_str = String::from_utf8_lossy(&raw_fallback);
+        if let Ok(mut v) = serde_json::from_str::<Value>(fallback_str.trim()) {
             if v.get("choices").is_some() {
+                if let Some(msg) = v.pointer_mut("/choices/0/message") {
+                    let think_blocks = extract_think_blocks(msg);
+                    if !think_blocks.is_empty() {
+                        for b in &think_blocks {
+                            if !b.is_empty() {
+                                on_event(StreamEvent::Thinking(b.clone()));
+                            }
+                        }
+                        msg["_itsy_thinking_blocks"] = json!(think_blocks);
+                    } else if let Some(rc) = msg
+                        .get("reasoning_content")
+                        .and_then(|r| r.as_str())
+                        .or_else(|| msg.get("reasoning").and_then(|r| r.as_str()))
+                    {
+                        if !rc.is_empty() {
+                            on_event(StreamEvent::Thinking(rc.to_string()));
+                        }
+                    }
+                    if let Some(c) = msg.get("content").and_then(|c| c.as_str()) {
+                        if !c.is_empty() {
+                            on_event(StreamEvent::Content(c.to_string()));
+                        }
+                    }
+                }
                 return Some(SseCompletion::Complete(v));
             }
         }
@@ -969,7 +1042,14 @@ pub async fn stream_final_response(
 ) -> Option<String> {
     let system = json!({"role": "system", "content": "You are itsy, a coding assistant. Summarize what you just did in 1-2 sentences. Be concise."});
     let mut messages = vec![system];
-    let start = conversation.len().saturating_sub(6);
+    let mut start = conversation.len().saturating_sub(6);
+    // Never start the tail slice on an orphaned `role: "tool"` reply whose
+    // matching assistant `tool_calls` message fell before `start` (HTTP 400).
+    while start < conversation.len()
+        && conversation[start].get("role").and_then(|r| r.as_str()) == Some("tool")
+    {
+        start += 1;
+    }
     messages.extend(conversation[start..].iter().cloned());
     let messages = consolidate_system_messages(messages);
 
@@ -981,13 +1061,10 @@ pub async fn stream_final_response(
         "max_tokens": 256,
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .ok()?;
     let url = format!("{}/chat/completions", base_url);
-    let res = client
+    let res = HTTP_CLIENT
         .post(&url)
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
         .headers(build_auth_headers_for(api_key, base_url))
         .json(&body)
         .send()
@@ -997,19 +1074,42 @@ pub async fn stream_final_response(
         return None;
     }
     let mut stream = res.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut full = String::new();
+    let mut saw_sse_data = false;
+    let mut stream_err = false;
     let mut early_stop = early_stop;
-    while let Some(Ok(bytes)) = stream.next().await {
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buffer.find('\n') {
-            let line = buffer[..nl].to_string();
-            buffer.drain(..=nl);
-            let line = line.trim();
-            if !line.starts_with("data: ") {
-                continue;
+    loop {
+        let eof = match stream.next().await {
+            Some(Ok(bytes)) => {
+                buffer.extend_from_slice(&bytes);
+                false
             }
-            let payload = &line[6..];
+            Some(Err(_)) => {
+                stream_err = true;
+                if !buffer.is_empty() && !buffer.ends_with(b"\n") {
+                    buffer.push(b'\n');
+                }
+                true
+            }
+            None => {
+                if !buffer.is_empty() && !buffer.ends_with(b"\n") {
+                    buffer.push(b'\n');
+                }
+                true
+            }
+        };
+        while let Some(nl) = buffer.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = buffer.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line);
+            let line = line.trim();
+            let Some(payload) = line
+                .strip_prefix("data:")
+                .map(|s| s.strip_prefix(' ').unwrap_or(s))
+            else {
+                continue;
+            };
+            saw_sse_data = true;
             if payload == "[DONE]" {
                 return Some(full);
             }
@@ -1024,6 +1124,12 @@ pub async fn stream_final_response(
                 }
             }
         }
+        if eof {
+            break;
+        }
+    }
+    if stream_err && !saw_sse_data && full.is_empty() {
+        return None;
     }
     Some(full)
 }
@@ -1034,36 +1140,125 @@ pub struct ValidationOutcome {
     pub errors: Vec<String>,
 }
 
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_VALIDATION_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn read_pipe_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_validation_cmd_with_timeout(
+    cmd: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut command = Command::new(cmd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_pipe_capped(p, MAX_VALIDATION_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_pipe_capped(p, MAX_VALIDATION_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let pid = child.id() as i32;
+                        if pid > 0 {
+                            let _ = nix::sys::signal::killpg(
+                                nix::unistd::Pid::from_raw(pid),
+                                nix::sys::signal::Signal::SIGKILL,
+                            );
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("validation timed out after {}s", timeout.as_secs().max(1)));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_bytes),
+        String::from_utf8_lossy(&err_bytes)
+    );
+    Ok((status.success(), combined))
+}
+
 /// Mirror of `runValidation` — per-language compile/lint checks.
 pub fn run_validation(file_path: &str) -> Option<ValidationOutcome> {
+    let cwd = std::env::current_dir().ok()?;
+    run_validation_in(file_path, &cwd)
+}
+
+/// Like [`run_validation`] but resolves paths and runs validators inside `cwd`
+/// with a bounded subprocess timeout.
+pub fn run_validation_in(file_path: &str, cwd: &Path) -> Option<ValidationOutcome> {
     // Mirror JS: reject hostile filePaths with embedded null bytes early.
     if file_path.contains('\0') {
         return Some(ValidationOutcome { passed: false, errors: vec!["invalid filePath".into()] });
     }
-    let cwd = std::env::current_dir().ok()?;
     let ext = Path::new(file_path).extension().and_then(|s| s.to_str()).unwrap_or("");
     let p = cwd.join(file_path);
 
     let run_args = |cmd: &str, args: &[&str], parser: fn(&str, &str) -> Vec<String>| -> ValidationOutcome {
-        match Command::new(cmd).args(args).current_dir(&cwd).output() {
-            Ok(out) => {
-                let combined = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                if out.status.success() {
+        match run_validation_cmd_with_timeout(cmd, args, cwd, VALIDATION_TIMEOUT) {
+            Ok((true, _)) => ValidationOutcome { passed: true, errors: Vec::new() },
+            Ok((false, combined)) => {
+                let errors = parser(&combined, file_path);
+                if errors.is_empty() {
                     ValidationOutcome { passed: true, errors: Vec::new() }
                 } else {
-                    let errors = parser(&combined, file_path);
-                    if errors.is_empty() {
-                        ValidationOutcome { passed: true, errors: Vec::new() }
-                    } else {
-                        ValidationOutcome { passed: false, errors }
-                    }
+                    ValidationOutcome { passed: false, errors }
                 }
             }
-            Err(e) => ValidationOutcome { passed: false, errors: vec![e.to_string()] },
+            Err(e) => ValidationOutcome { passed: false, errors: vec![e] },
         }
     };
 
@@ -1077,7 +1272,12 @@ pub fn run_validation(file_path: &str) -> Option<ValidationOutcome> {
         }));
     }
     if ext == "py" {
-        return Some(run_args("python", &["-m", "py_compile", file_path], |out, _| {
+        let py_bin = if which::which("python3").is_ok() {
+            "python3"
+        } else {
+            "python"
+        };
+        return Some(run_args(py_bin, &["-m", "py_compile", file_path], |out, _| {
             if out.trim().is_empty() {
                 Vec::new()
             } else {
@@ -1087,7 +1287,11 @@ pub fn run_validation(file_path: &str) -> Option<ValidationOutcome> {
     }
     if ext == "rs" && cwd.join("Cargo.toml").exists() {
         return Some(run_args("cargo", &["check", "--message-format", "short"], |out, _| {
-            out.lines().filter(|l| l.starts_with("error")).take(5).map(String::from).collect()
+            out.lines()
+                .filter(|l| l.starts_with("error") || l.contains(": error"))
+                .take(5)
+                .map(String::from)
+                .collect()
         }));
     }
     if ext == "go" && cwd.join("go.mod").exists() {
@@ -1447,13 +1651,15 @@ fn parse_xml_param_value(val: &str) -> Value {
             return parsed;
         }
     }
-    if !val.is_empty()
-        && !val.starts_with('0')
-        && (val.chars().all(|c| c.is_ascii_digit())
-            || (val.starts_with('-')
-                && val.len() > 1
-                && val[1..].chars().all(|c| c.is_ascii_digit())))
-    {
+    let is_valid_int = val == "0"
+        || (!val.is_empty()
+            && !val.starts_with('0')
+            && val.chars().all(|c| c.is_ascii_digit()))
+        || (val.starts_with('-')
+            && val.len() > 1
+            && !val[1..].starts_with('0')
+            && val[1..].chars().all(|c| c.is_ascii_digit()));
+    if is_valid_int {
         if let Ok(n) = val.parse::<i64>() {
             return Value::Number(n.into());
         }
@@ -2406,6 +2612,207 @@ mod tests {
         assert!(resp.get("_itsy_thinking_aborted").is_none());
         let reqs = server.received_requests().await.unwrap();
         assert_eq!(reqs.len(), 1, "legitimate 1500-token reasoning must not trigger destructive retry");
+    }
+
+    #[test]
+    fn parse_xml_param_value_handles_zero_and_leading_zeros() {
+        assert_eq!(parse_xml_param_value("0"), json!(0));
+        assert_eq!(parse_xml_param_value("42"), json!(42));
+        assert_eq!(parse_xml_param_value("-7"), json!(-7));
+        assert_eq!(parse_xml_param_value("007"), json!("007"));
+        assert_eq!(parse_xml_param_value("-012"), json!("-012"));
+    }
+
+    #[tokio::test]
+    async fn sse_handles_split_utf8_chunks_no_space_data_indexless_tools_and_done_keepalive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+
+            // Craft an SSE payload containing a 4-byte emoji ("🚀") split across two TCP writes,
+            // a `data:{...}` line with NO space after `data:`, two tool calls with NO `index`
+            // field, and a `[DONE]` followed by an intentionally idle keep-open socket.
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            sock.write_all(headers.as_bytes()).await.unwrap();
+
+            let line1 = "data:{\"choices\":[{\"delta\":{\"content\":\"hi 🚀\"}}]}\n";
+            let rocket_pos = line1.find('🚀').unwrap();
+            // Split right in the middle of the 4-byte UTF-8 sequence!
+            let part_a = &line1.as_bytes()[..rocket_pos + 2];
+            let part_b = &line1.as_bytes()[rocket_pos + 2..];
+
+            let send_chunk = |data: &[u8]| -> Vec<u8> {
+                let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+                out.extend_from_slice(data);
+                out.extend_from_slice(b"\r\n");
+                out
+            };
+
+            sock.write_all(&send_chunk(part_a)).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sock.write_all(&send_chunk(part_b)).await.unwrap();
+
+            let tools_sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n",
+                "data:{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}]}}]}\n",
+                "data: [DONE]\n"
+            );
+            sock.write_all(&send_chunk(tools_sse.as_bytes())).await.unwrap();
+            sock.flush().await.unwrap();
+            // Keep socket open briefly to verify client breaks immediately on `[DONE]`.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{addr}/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let req_body = json!({});
+        let completion = read_sse_completion(res, &req_body, "test-model", 0, &mut |_| {})
+            .await
+            .expect("must return completion");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "client must break outer SSE loop immediately on [DONE]"
+        );
+        let SseCompletion::Complete(val) = completion else {
+            panic!("expected Complete, got {completion:?}");
+        };
+        assert_eq!(val["choices"][0]["message"]["content"], "hi 🚀");
+        let calls = val["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "index-less distinct tool calls must not collide: {calls:?}");
+        assert_eq!(calls[0]["id"], "call_a");
+        assert_eq!(calls[1]["id"], "call_b");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_final_response_strips_orphaned_leading_tool_messages() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Summary ok\"}}]}\n\ndata: [DONE]\n\n",
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        // 7-message history so `.saturating_sub(6)` lands directly on index 1 (`role: "tool"`).
+        let conv = vec![
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "file data"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "more data"}),
+            json!({"role": "assistant", "content": "step 1"}),
+            json!({"role": "user", "content": "continue"}),
+            json!({"role": "assistant", "content": "step 2"}),
+            json!({"role": "user", "content": "wrap up"}),
+        ];
+
+        let base = format!("{}/v1", server.uri());
+        let out = stream_final_response("test-model", &base, None, 10, &conv, None, |_| {})
+            .await
+            .expect("must stream summary");
+        assert_eq!(out, "Summary ok");
+
+        let reqs = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        let first_non_sys = msgs
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+            .expect("must include conversation messages");
+        assert_ne!(
+            first_non_sys["role"], "tool",
+            "stream_final_response must strip orphaned leading role:tool messages: {msgs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_validation_cmd_with_timeout_kills_slow_validator_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let err = run_validation_cmd_with_timeout(
+            "sh",
+            &["-c", "sleep 10 & wait"],
+            dir.path(),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error, got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "validation timeout must terminate slow process promptly; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_emits_events_when_server_returns_non_sse_json_payload() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "cmpl-json-fallback",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "<think>plan</think>visible reply"
+                    },
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let base = format!("{}/v1", server.uri());
+        let conv = vec![json!({"role": "user", "content": "hi"})];
+        let ctx = ChatContext {
+            model_name: "mock-model",
+            base_url: &base,
+            api_key: None,
+            timeout: Duration::from_secs(5),
+            temp_adapt: false,
+            conversation: &conv,
+            tools: Vec::new(),
+            current_task_type: None,
+            system_prompt: String::new(),
+            force_disable_thinking: true,
+            temperature_override: None,
+        };
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let val = chat_completion_streaming(&ctx, |ev| match ev {
+            StreamEvent::Thinking(t) => thinking.push_str(&t),
+            StreamEvent::Content(c) => content.push_str(&c),
+        })
+        .await
+        .expect("non-SSE JSON fallback must return completion value");
+
+        assert_eq!(thinking, "plan");
+        assert_eq!(content, "visible reply");
+        assert_eq!(
+            val.pointer("/choices/0/message/content").and_then(|v| v.as_str()),
+            Some("visible reply")
+        );
     }
 }
 

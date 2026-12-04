@@ -125,6 +125,17 @@ pub fn preset_by_id(id: &str) -> Option<&'static ProviderPreset> {
     PRESETS.iter().find(|p| p.id == lower)
 }
 
+/// Look up a preset by its display label (case-insensitive, e.g. `"LM Studio"`, `"llama.cpp"`).
+fn preset_by_label(label: &str) -> Option<&'static ProviderPreset> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    PRESETS
+        .iter()
+        .find(|p| p.label.eq_ignore_ascii_case(trimmed))
+}
+
 /// Infer the closest matching preset from a configured base URL.
 pub fn preset_for_url(base_url: &str) -> Option<&'static ProviderPreset> {
     let lower = base_url.to_ascii_lowercase();
@@ -162,6 +173,18 @@ pub fn preset_for_url(base_url: &str) -> Option<&'static ProviderPreset> {
 pub fn is_ollama_url(base_url: &str) -> bool {
     let lower = base_url.to_ascii_lowercase();
     lower.contains(":11434") || lower.contains("ollama")
+}
+
+/// Resolve the canonical provider display label used by the TUI header,
+/// footer, welcome screen, and `/config` save status. Matches a known preset
+/// by configured `provider` id or display label first, falls back to inferring
+/// a preset from `base_url`, and otherwise returns the trimmed raw `provider`.
+pub fn resolve_provider_label(provider: &str, base_url: &str) -> String {
+    preset_by_id(provider)
+        .or_else(|| preset_by_label(provider))
+        .or_else(|| preset_for_url(base_url))
+        .map(|p| p.id.to_string())
+        .unwrap_or_else(|| provider.trim().to_string())
 }
 
 /// Strip a trailing `/v1` suffix from an OpenAI-compatible base URL to reach
@@ -298,7 +321,8 @@ async fn probe_local_ollama(base_url: &str) -> Option<DetectedServer> {
         .filter(|n| !n.is_empty())
         .collect();
 
-    let active_ctx = probe_ollama_ps(&client, &root, "").await;
+    let empty_headers = HeaderMap::new();
+    let active_ctx = probe_ollama_ps(&client, &root, "", &empty_headers).await;
 
     Some(DetectedServer {
         preset_id: "ollama",
@@ -425,13 +449,13 @@ pub async fn probe_context_window(
     }
 
     // 2. Ollama `/api/ps` (exact runtime context length of the loaded model)
-    if let Some(n_ctx) = probe_ollama_ps(&client, &root, model_name).await {
+    if let Some(n_ctx) = probe_ollama_ps(&client, &root, model_name, &headers).await {
         return Some(n_ctx);
     }
 
     // 3. Ollama `/api/show` explicit `num_ctx` parameter + local env override
     if is_ollama_url(base_url) {
-        if let Some(n_ctx) = probe_ollama_show_num_ctx(&client, &root, model_name).await {
+        if let Some(n_ctx) = probe_ollama_show_num_ctx(&client, &root, model_name, &headers).await {
             return Some(n_ctx);
         }
         if let Ok(raw) = std::env::var("OLLAMA_CONTEXT_LENGTH") {
@@ -472,8 +496,14 @@ async fn probe_ollama_ps(
     client: &reqwest::Client,
     root: &str,
     model_name: &str,
+    headers: &HeaderMap,
 ) -> Option<u32> {
-    let resp = client.get(format!("{root}/api/ps")).send().await.ok()?;
+    let resp = client
+        .get(format!("{root}/api/ps"))
+        .headers(headers.clone())
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -505,12 +535,14 @@ async fn probe_ollama_show_num_ctx(
     client: &reqwest::Client,
     root: &str,
     model_name: &str,
+    headers: &HeaderMap,
 ) -> Option<u32> {
     if model_name.trim().is_empty() {
         return None;
     }
     let resp = client
         .post(format!("{root}/api/show"))
+        .headers(headers.clone())
         .json(&serde_json::json!({ "name": model_name }))
         .send()
         .await
@@ -594,6 +626,18 @@ mod tests {
         assert_eq!(preset_for_url("http://localhost:1234/v1").unwrap().id, "lmstudio");
         assert_eq!(preset_for_url("http://localhost:8080/v1").unwrap().id, "llamacpp");
         assert_eq!(preset_for_url("https://openrouter.ai/api/v1").unwrap().id, "openrouter");
+    }
+
+    #[test]
+    fn resolve_provider_label_normalizes_presets_infers_url_and_trims_custom() {
+        assert_eq!(resolve_provider_label("OLLAMA", "http://10.0.0.5:9000/v1"), "ollama");
+        assert_eq!(resolve_provider_label("LM Studio", "http://10.0.0.5:9000/v1"), "lmstudio");
+        assert_eq!(resolve_provider_label("llama.cpp", "http://10.0.0.5:9000/v1"), "llamacpp");
+        assert_eq!(resolve_provider_label("", "http://localhost:11434/v1"), "ollama");
+        assert_eq!(resolve_provider_label("unknown", "http://localhost:1234/v1"), "lmstudio");
+        assert_eq!(resolve_provider_label("custom", "https://my-host.internal/v1"), "custom");
+        assert_eq!(resolve_provider_label("  my-gw  ", "https://my-host.internal/v1"), "my-gw");
+        assert_eq!(resolve_provider_label("   ", "https://my-host.internal/v1"), "");
     }
 
     #[test]
@@ -682,5 +726,47 @@ mod tests {
         let base = format!("{}/v1", server.uri());
         let models = fetch_models_for_endpoint(&base, None).await;
         assert_eq!(models, vec!["mimo-v2.6:latest", "qwen3:8b"]);
+    }
+
+    #[tokio::test]
+    async fn probe_context_window_forwards_auth_header_to_ollama_ps_and_show() {
+        use wiremock::matchers::header;
+
+        // 1. Authenticated `/api/ps`
+        let server_ps = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/ps"))
+            .and(header("authorization", "Bearer ollama-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qwen3:latest", "model": "qwen3:latest", "context_length": 24576}]
+            })))
+            .mount(&server_ps)
+            .await;
+
+        let base_ps = format!("{}/v1", server_ps.uri());
+        assert_eq!(
+            probe_context_window(&base_ps, "qwen3", Some("ollama-secret")).await,
+            Some(24_576),
+            "must forward Bearer auth header to /api/ps"
+        );
+
+        // 2. Authenticated `/api/show` helper directly
+        let server_show = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .and(header("authorization", "Bearer show-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "parameters": "temperature 0.7\nnum_ctx 16384\n"
+            })))
+            .mount(&server_show)
+            .await;
+
+        let client = short_client(2_500).unwrap();
+        let headers = auth_headers(Some("show-secret"));
+        assert_eq!(
+            probe_ollama_show_num_ctx(&client, &server_show.uri(), "qwen3", &headers).await,
+            Some(16_384),
+            "must forward Bearer auth header to /api/show"
+        );
     }
 }

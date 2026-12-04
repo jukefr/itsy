@@ -427,6 +427,35 @@ impl SecondOpinionConfig {
     pub fn resolved_endpoint<'a>(&'a self, main: &'a Config) -> &'a str {
         self.endpoint.as_deref().unwrap_or(&main.model.base_url)
     }
+
+    /// Resolve the API key to send to the second-opinion endpoint.
+    /// Only forwards `main.model.api_key` when the second-opinion endpoint
+    /// shares the exact same origin (`scheme://host:port`) as
+    /// `main.model.base_url`, preventing primary credentials from leaking to
+    /// unrelated third-party or local hosts.
+    pub fn resolved_api_key<'a>(&self, main: &'a Config) -> Option<&'a str> {
+        let target = self.resolved_endpoint(main);
+        if same_endpoint_origin(target, &main.model.base_url) {
+            main.model.api_key.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns true if two endpoint URLs normalize to the same HTTP(S) origin
+/// (`scheme`, case-insensitive `host`, and effective `port`).
+pub(crate) fn same_endpoint_origin(a: &str, b: &str) -> bool {
+    let norm_a = normalize_base_url(a);
+    let norm_b = normalize_base_url(b);
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(&norm_a), url::Url::parse(&norm_b)) else {
+        return false;
+    };
+    let Some(ha) = ua.host_str() else { return false };
+    let Some(hb) = ub.host_str() else { return false };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ha.eq_ignore_ascii_case(hb)
+        && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
 /// Automatic update check settings.
@@ -609,7 +638,11 @@ impl ConfigFile {
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("read config: {}", path.display()))?;
-        let mut value: toml::Value = toml::from_str(&text)
+        Self::parse_and_migrate(&text, path)
+    }
+
+    fn parse_and_migrate(text: &str, path: &Path) -> Result<Self> {
+        let mut value: toml::Value = toml::from_str(text)
             .with_context(|| format!("parse config: {}", path.display()))?;
         Self::apply_migrations(&mut value)?;
         let parsed: ConfigFile = value
@@ -656,9 +689,11 @@ impl ConfigFile {
         body.push_str("# is honored on load and the file is rewritten in newer\n");
         body.push_str("# layouts as needed. Do not remove `version`.\n\n");
         body.push_str(&toml::to_string_pretty(self).with_context(|| "serialise config")?);
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = std::process::id();
         let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let tmp = path.with_extension(format!("toml.tmp.{pid}.{ts}"));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.tmp.{pid}.{ts}.{seq}"));
         {
             use std::io::Write;
             let mut opts = fs::OpenOptions::new();
@@ -796,12 +831,12 @@ fn env_str(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-pub fn load_config(flags: &Flags) -> Config {
+fn base_default_config() -> Config {
     // Start from built-in defaults. Every section has its own `Default`
     // impl. `Config` itself doesn't derive `Default` because the
     // top-level [model] section is mandatory and has no sensible blank
     // value — we materialise it here.
-    let mut config = Config {
+    Config {
         model: ModelConfig {
             provider: "openai".into(),
             name: String::new(),
@@ -845,7 +880,40 @@ pub fn load_config(flags: &Flags) -> Config {
         diag: DiagConfig::default(),
         updates: UpdatesConfig::default(),
         second_opinion: SecondOpinionConfig::default(),
+    }
+}
+
+/// Load the persisted configuration from `path` merged onto built-in defaults,
+/// without applying CLI flags or `--set` overrides, returning `(config, existed)`.
+///
+/// If `path` does not exist yet, returns `(defaults, false)`. Unlike
+/// [`load_config`], parse/migration/I/O errors are returned instead of being
+/// printed to stderr so fullscreen TUI callers can report them cleanly.
+pub fn load_persisted_config_state(path: &Path) -> Result<(Config, bool)> {
+    let mut config = base_default_config();
+    let existed = match fs::read_to_string(path) {
+        Ok(text) => {
+            let file = ConfigFile::parse_and_migrate(&text, path)?;
+            file.apply_to(&mut config);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(e).with_context(|| format!("read config: {}", path.display()));
+        }
     };
+    config.model.base_url = normalize_base_url(&config.model.base_url);
+    Ok((config, existed))
+}
+
+/// Load the persisted configuration from `path` merged onto built-in defaults,
+/// without applying CLI flags or `--set` overrides.
+pub fn load_persisted_config(path: &Path) -> Result<Config> {
+    load_persisted_config_state(path).map(|(cfg, _)| cfg)
+}
+
+pub fn load_config(flags: &Flags) -> Config {
+    let mut config = base_default_config();
 
     // Merge the persisted TOML file on top of defaults. Surface parse/migration
     // failures to stderr so users know why config.toml was skipped.
@@ -1042,7 +1110,9 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
                 false
             }
             Err(e) => {
-                println!("  ⚠ Cannot reach endpoint at {display_url}: {e}");
+                let err_msg = crate::security::redact_string(&e.to_string())
+                    .replace(&base_url, &display_url);
+                println!("  ⚠ Cannot reach endpoint at {display_url}: {err_msg}");
                 println!("  Check that your model server is running and the URL is correct.");
                 false
             }
@@ -1082,7 +1152,9 @@ pub async fn check_endpoint(config: &mut Config) -> bool {
                 false
             }
             Err(e) => {
-                println!("  ⚠ Cannot reach Ollama at {display_host}/api/tags: {e}");
+                let err_msg = crate::security::redact_string(&e.to_string())
+                    .replace(host, &display_host);
+                println!("  ⚠ Cannot reach Ollama at {display_host}/api/tags: {err_msg}");
                 false
             }
         }
@@ -1421,5 +1493,69 @@ theme = "light"
         assert_eq!(parsed.model.as_ref().unwrap().name, "qwen3-coder");
         assert_eq!(parsed.context.as_ref().unwrap().max_budget_pct, 80);
         assert_eq!(parsed.tui.as_ref().unwrap().theme, "light");
+    }
+
+    #[test]
+    fn second_opinion_resolved_api_key_is_origin_scoped() {
+        let mut cfg = load_config(&Flags::default());
+        cfg.model.base_url = "https://api.openai.com/v1".into();
+        cfg.model.api_key = Some("sk-primary-secret".into());
+
+        // Same endpoint (default fallback) -> forwards primary key.
+        cfg.second_opinion.endpoint = None;
+        assert_eq!(cfg.second_opinion.resolved_api_key(&cfg), Some("sk-primary-secret"));
+
+        // Explicit same origin (different path / explicit default port) -> forwards primary key.
+        cfg.second_opinion.endpoint = Some("https://api.openai.com:443/v1/extra".into());
+        assert_eq!(cfg.second_opinion.resolved_api_key(&cfg), Some("sk-primary-secret"));
+
+        // Different host or port -> MUST NOT leak primary API key.
+        cfg.second_opinion.endpoint = Some("http://127.0.0.1:11434/v1".into());
+        assert_eq!(cfg.second_opinion.resolved_api_key(&cfg), None);
+
+        cfg.second_opinion.endpoint = Some("https://openrouter.ai/api/v1".into());
+        assert_eq!(cfg.second_opinion.resolved_api_key(&cfg), None);
+
+        cfg.second_opinion.endpoint = Some("https://api.openai.com:8443/v1".into());
+        assert_eq!(cfg.second_opinion.resolved_api_key(&cfg), None);
+    }
+
+    #[test]
+    fn load_persisted_config_handles_missing_valid_v1_and_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // 1. Missing file returns defaults with existed = false.
+        let (missing, existed) = load_persisted_config_state(&path).unwrap();
+        assert!(!existed);
+        assert_eq!(missing.tools.bash_timeout, 30);
+        assert!(!missing.git.auto_commit);
+
+        // 2. Existing v1 file migrates and preserves configured sections with existed = true.
+        fs::write(
+            &path,
+            r#"
+version = "1"
+[model]
+provider = "ollama"
+name = "qwen3:8b"
+baseUrl = "localhost:11434"
+[tools]
+bash_timeout = 75
+shell_contain = true
+"#,
+        )
+        .unwrap();
+        let (migrated, existed) = load_persisted_config_state(&path).unwrap();
+        assert!(existed);
+        assert_eq!(migrated.model.provider, "ollama");
+        assert_eq!(migrated.model.name, "qwen3:8b");
+        assert_eq!(migrated.model.base_url, "http://localhost:11434/v1");
+        assert_eq!(migrated.tools.bash_timeout, 75);
+        assert!(migrated.tools.shell_contain);
+
+        // 3. Corrupt TOML returns an error cleanly.
+        fs::write(&path, "[[[not valid toml").unwrap();
+        assert!(load_persisted_config(&path).is_err());
     }
 }

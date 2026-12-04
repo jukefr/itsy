@@ -11,8 +11,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
 
 static LOG_FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
@@ -28,6 +30,17 @@ fn pick_path() -> Option<PathBuf> {
     Some(dir.join(format!("itsy-{ts}.log")))
 }
 
+fn open_log_file(path: &Path) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).ok()
+}
+
 /// Initialise the session log. Idempotent — first caller wins; later
 /// calls are no-ops. Best-effort: silent failure if the path can't be
 /// opened.
@@ -37,12 +50,7 @@ pub fn init() {
             return None;
         }
         let path = pick_path()?;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()
-            .map(Mutex::new)
+        open_log_file(&path).map(Mutex::new)
     });
 }
 
@@ -51,7 +59,7 @@ pub fn init() {
 /// never break the agent loop.
 pub fn log(msg: &str) {
     let Some(Some(file)) = LOG_FILE.get() else { return };
-    let Ok(mut guard) = file.lock() else { return };
+    let mut guard = file.lock();
     let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
     for line in msg.split_inclusive('\n') {
         let _ = write!(guard, "[{now}] {line}");
@@ -60,4 +68,21 @@ pub fn log(msg: &str) {
         }
     }
     let _ = guard.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_log_file_creates_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("itsy-test.log");
+        let file = open_log_file(&path).expect("log file should open");
+        drop(file);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "session log must be created with 0600 permissions; got {:o}", mode);
+    }
 }

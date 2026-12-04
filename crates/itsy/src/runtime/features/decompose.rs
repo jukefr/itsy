@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 
-use super::prompts::{call_prompt, strip_fences, truncate};
+use super::prompts::{call_prompt_with_endpoint_and_key, strip_fences, truncate};
 
 #[derive(Debug, Clone)]
 pub struct DecomposeStrategy {
@@ -21,9 +21,12 @@ pub async fn decompose_task(
     file_context: &str,
     config: &crate::config::Config,
 ) -> Option<DecomposeStrategy> {
-    let r = call_prompt(
+    let r = call_prompt_with_endpoint_and_key(
         "decompose_task",
         json!({ "task": task, "errors": errors, "file_context": file_context }),
+        &config.model.name,
+        &config.model.base_url,
+        config.model.api_key.as_deref(),
     )
     .await
     .ok()?;
@@ -56,7 +59,16 @@ pub async fn decompose_task(
              Return JSON: {{\"strategy\":\"split_file|one_error_at_a_time|rewrite_section|extract_function\",\
              \"reason\":\"<why>\",\"instruction\":\"<2-3 sentence instruction for the model>\"}}"
         );
-        match crate::runtime::providers::openai_compat::chat_oneshot(&second_url, &second_model, &prompt, None, 120).await {
+        match crate::runtime::providers::openai_compat::chat_oneshot_with_key(
+            &second_url,
+            &second_model,
+            config.second_opinion.resolved_api_key(config),
+            &prompt,
+            None,
+            120,
+        )
+        .await
+        {
             Ok(raw) => {
                 let v: Value = serde_json::from_str(&strip_fences(&raw)).unwrap_or(Value::Null);
                 let second_instr = truncate(v.get("instruction").and_then(|v| v.as_str()).unwrap_or(""), 400);
@@ -74,4 +86,77 @@ pub async fn decompose_task(
     };
 
     Some(DecomposeStrategy { strategy, reason: main_reason, instruction })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn decompose_task_does_not_leak_primary_key_to_cross_origin_second_opinion() {
+        let primary = MockServer::start().await;
+        let second = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": r#"```JSON
+{"strategy":"split_file","reason":"too big","instruction":"Split helper module."}
+```"#
+                    }
+                }]
+            })))
+            .mount(&primary)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": r#"{"strategy":"extract_function","reason":"isolate","instruction":"Extract parser fn."}"#
+                    }
+                }]
+            })))
+            .mount(&second)
+            .await;
+
+        let mut cfg = crate::config::load_config(&crate::config::Flags::default());
+        cfg.model.name = "primary-model".into();
+        cfg.model.base_url = primary.uri();
+        cfg.model.api_key = Some("sk-primary-only-secret".into());
+        cfg.second_opinion.model = Some("second-model".into());
+        cfg.second_opinion.endpoint = Some(second.uri());
+
+        let strat = decompose_task("fix parser", "syntax err", "fn main() {}", &cfg)
+            .await
+            .expect("decompose_task should succeed");
+        assert_eq!(strat.strategy, "split_file");
+        assert!(strat.instruction.contains("Split helper module."));
+        assert!(strat.instruction.contains("Extract parser fn."));
+
+        let p_reqs = primary.received_requests().await.unwrap();
+        assert_eq!(
+            p_reqs[0].headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-primary-only-secret"),
+            "primary endpoint must receive primary api_key"
+        );
+
+        let s_reqs = second.received_requests().await.unwrap();
+        let s_auth = s_reqs[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_ne!(
+            s_auth,
+            Some("Bearer sk-primary-only-secret"),
+            "cross-origin second-opinion endpoint must NEVER receive primary api_key"
+        );
+    }
 }

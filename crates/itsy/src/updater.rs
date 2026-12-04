@@ -381,14 +381,6 @@ pub async fn check_github_releases(current_version: &str) -> Result<Option<Updat
     select_newer_release(&body, current_version, targets)
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Download the release archive, verify its SHA-256 checksum (when published),
 /// smoke-test `--version`, and atomically replace `target_exe`.
 pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -> Result<PathBuf> {
@@ -400,29 +392,39 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("itsy-update-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&work_dir)
-        .with_context(|| format!("failed to create temp dir {}", work_dir.display()))?;
-    let _guard = TempDirGuard(work_dir.clone());
+    let work_tmp = tempfile::Builder::new()
+        .prefix("itsy-update-")
+        .tempdir()
+        .context("failed to create secure update temp dir")?;
+    let work_dir = work_tmp.path().to_path_buf();
 
-    let tarball_path = work_dir.join(&info.asset_name);
+    let safe_asset_name = Path::new(&info.asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n == info.asset_name)
+        .with_context(|| format!("invalid release asset name: {:?}", info.asset_name))?;
+    let tarball_path = work_dir.join(safe_asset_name);
     download_to_file(&info.asset_url, &tarball_path).await?;
 
     if let Some(sums_url) = &info.sha256_url {
         let sums_path = work_dir.join("SHA256SUMS.txt");
         download_to_file(sums_url, &sums_path).await?;
-        verify_sha256(&tarball_path, &sums_path, &info.asset_name)?;
+        verify_sha256(&tarball_path, &sums_path, safe_asset_name)?;
     }
 
     let extract_dir = work_dir.join("extract");
     std::fs::create_dir_all(&extract_dir)?;
-    let tar_out = Command::new("tar")
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd
         .arg("-xzf")
         .arg(&tarball_path)
         .arg("-C")
         .arg(&extract_dir)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let tar_out = tokio::time::timeout(Duration::from_secs(60), tar_cmd.output())
         .await
+        .context("tar extraction timed out")?
         .context("failed to run tar to unpack release archive")?;
     if !tar_out.status.success() {
         let stderr = String::from_utf8_lossy(&tar_out.stderr);
@@ -440,10 +442,14 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
     }
 
     // Smoke-test the downloaded binary before replacing the installed executable.
-    let smoke = Command::new(&extracted_bin)
+    let mut smoke_cmd = Command::new(&extracted_bin);
+    smoke_cmd
         .arg("--version")
-        .output()
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let smoke = tokio::time::timeout(Duration::from_secs(10), smoke_cmd.output())
         .await
+        .context("downloaded itsy binary --version check timed out")?
         .context("failed to verify downloaded itsy executable")?;
     if !smoke.status.success() {
         bail!(
@@ -531,17 +537,26 @@ pub fn verify_sha256(tarball_path: &Path, sums_path: &Path, asset_name: &str) ->
     Ok(())
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("itsy");
-    if direct.is_file() {
+    if is_regular_non_symlink_file(&direct) {
         return Some(direct);
     }
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let is_real_dir = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if is_real_dir {
             let nested = path.join("itsy");
-            if nested.is_file() {
+            if is_regular_non_symlink_file(&nested) {
                 return Some(nested);
             }
         }
@@ -651,5 +666,19 @@ mod tests {
         let bad = dir.path().join("bad");
         std::fs::write(&bad, vec![b'N'; 128]).unwrap();
         assert!(verify_elf_executable(&bad).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_extracted_binary_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("evil");
+        std::fs::write(&target, b"\x7fELFdummy").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("itsy")).unwrap();
+        assert!(
+            find_extracted_binary(dir.path()).is_none(),
+            "symlinked `itsy` inside release tarball must be rejected"
+        );
     }
 }

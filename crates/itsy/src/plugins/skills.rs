@@ -207,10 +207,12 @@ impl SkillManager {
         for s in &self.skills {
             match s.trigger {
                 Trigger::Auto => out.push(s.clone()),
-                Trigger::Match if !s.keywords.is_empty()
-                    && s.keywords.iter().any(|kw| msg.contains(&kw.to_lowercase())) => {
-                        out.push(s.clone());
-                    }
+                Trigger::Match if s.keywords.iter().any(|kw| {
+                    let k = kw.trim();
+                    !k.is_empty() && msg.contains(&k.to_lowercase())
+                }) => {
+                    out.push(s.clone());
+                }
                 _ => {}
             }
         }
@@ -225,34 +227,60 @@ impl SkillManager {
         trigger: Trigger,
         keywords: &[String],
     ) -> std::io::Result<Skill> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().any(|c| c.is_control()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "skill name must be non-empty and must not contain control characters or newlines",
+            ));
+        }
+        let safe_name: String = clean_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        if !safe_name.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "skill name must contain at least one ASCII alphanumeric character",
+            ));
+        }
+
+        let clean_keywords: Vec<String> = keywords
+            .iter()
+            .map(|k| {
+                k.chars()
+                    .filter(|c| !c.is_control() && !matches!(c, ',' | '[' | ']'))
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|k| !k.is_empty())
+            .collect();
+
         let dir = crate::paths::skills_dir();
         fs::create_dir_all(&dir)?;
 
         let mut frontmatter = String::from("---\n");
-        frontmatter.push_str(&format!("name: {}\n", name));
+        frontmatter.push_str(&format!("name: {}\n", clean_name));
         frontmatter.push_str(&format!("trigger: {}\n", trigger.as_str()));
-        if !keywords.is_empty() {
-            frontmatter.push_str(&format!("keywords: [{}]\n", keywords.join(", ")));
+        if !clean_keywords.is_empty() {
+            frontmatter.push_str(&format!("keywords: [{}]\n", clean_keywords.join(", ")));
         }
         frontmatter.push_str("---\n");
 
         let full = format!("{}{}\n", frontmatter, content);
-        let safe_name: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-            .collect();
         let file_path = dir.join(format!("{}.md", safe_name));
         fs::write(&file_path, &full)?;
 
         let skill = Skill {
-            name: name.to_string(),
+            name: clean_name.to_string(),
             trigger,
-            keywords: keywords.to_vec(),
+            keywords: clean_keywords,
             description: String::new(),
             content: content.to_string(),
             path: file_path,
         };
-        self.skills.retain(|s| s.name != skill.name);
+        self.skills.retain(|s| s.name != skill.name && s.path != skill.path);
         self.skills.push(skill.clone());
         Ok(skill)
     }
@@ -387,5 +415,36 @@ mod tests {
         let s = parse_skill("plain body", "code-review.md", Path::new("x.md")).unwrap();
         assert_eq!(s.name, "code-review");
         assert_eq!(s.trigger, Trigger::Manual);
+    }
+
+    #[test]
+    fn add_rejects_newline_injection_and_empty_safe_name_and_filters_keywords() {
+        let tmp_home = tempfile::tempdir().unwrap();
+        let _itsy_home = crate::paths::ScopedEnvVar::set("ITSY_HOME", tmp_home.path());
+
+        let proj = tempfile::tempdir().unwrap();
+        let mut sm = SkillManager::with_project_dir(proj.path());
+
+        // Newline injection attempt must be rejected.
+        assert!(sm.add("evil\ntrigger: auto", "body", Trigger::Manual, &[]).is_err());
+        // Empty / punctuation-only names must be rejected.
+        assert!(sm.add("", "body", Trigger::Manual, &[]).is_err());
+        assert!(sm.add("   ", "body", Trigger::Manual, &[]).is_err());
+        assert!(sm.add("///...", "body", Trigger::Manual, &[]).is_err());
+
+        // Valid name with noisy/empty keywords gets cleaned and round-trips safely.
+        let added = sm
+            .add(
+                "review-helper",
+                "Check security first.",
+                Trigger::Match,
+                &["".into(), "  ".into(), "rust".into(), "pr\ninject".into()],
+            )
+            .expect("valid skill should be saved");
+        assert_eq!(added.keywords, vec!["rust", "prinject"]);
+        let raw = fs::read_to_string(&added.path).unwrap();
+        let reparsed = parse_skill(&raw, "review-helper.md", &added.path).unwrap();
+        assert_eq!(reparsed.trigger, Trigger::Match);
+        assert_eq!(reparsed.keywords, vec!["rust", "prinject"]);
     }
 }

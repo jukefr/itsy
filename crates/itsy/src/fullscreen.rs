@@ -39,7 +39,8 @@ use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthStr;
 
 use crate::fullscreen_widgets::config_panel::{
-    render_config_panel, ConfigPanelAction, ConfigPanelState, ConfigValues,
+    render_config_panel, ConfigField, ConfigPanelAction, ConfigPanelState, ConfigSave,
+    ConfigValues,
 };
 use crate::fullscreen_widgets::markdown::render_markdown_lines;
 use crate::fullscreen_widgets::theme::Theme as Palette;
@@ -195,7 +196,7 @@ pub enum UiEvent {
     Submit(String),
     Command(String),
     OpenConfig,
-    SaveConfig(ConfigValues),
+    SaveConfig(ConfigSave),
     RefreshConfigModels {
         base_url: String,
         api_key: Option<String>,
@@ -581,9 +582,13 @@ impl Fullscreen {
         tab.chat_lines.clear();
         tab.scroll = 0;
         tab.max_scroll = 0;
+        tab.streaming = false;
         st.token_prompt = 0;
         st.token_completion = 0;
         st.token_compressed = 0;
+        st.turn_count = 0;
+        st.tool_count = 0;
+        st.todo.items.clear();
     }
 
     pub fn set_session_title(&self, title: impl Into<String>) {
@@ -851,8 +856,22 @@ fn cursor_byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
     s.char_indices().take_while(|(b, _)| *b < byte_idx).count()
 }
 
-fn insert_str_at(s: &mut String, byte_idx: usize, text: &str) {
-    s.insert_str(byte_idx, text);
+fn insert_str_at(s: &mut String, byte_idx: usize, text: &str) -> usize {
+    let safe = crate::security::truncate_utf8(s, byte_idx.min(s.len())).len();
+    s.insert_str(safe, text);
+    safe + text.len()
+}
+
+fn sync_palette_state(st: &mut FullscreenState) {
+    st.palette_open =
+        st.input.starts_with('/') && !st.input.contains(' ') && !st.input.contains('\n');
+    if !st.palette_open {
+        st.palette_selection = 0;
+        st.palette_scroll = 0;
+    } else {
+        let max = palette_matches(&st.input).len().saturating_sub(1);
+        st.palette_selection = st.palette_selection.min(max);
+    }
 }
 
 fn remove_prev_char(s: &mut String, byte_idx: usize) -> usize {
@@ -1344,6 +1363,11 @@ fn render_footer_bar(st: &FullscreenState, width: u16, tick: usize) -> Line<'sta
             }
             return left;
         }
+        if !st.status.is_empty() {
+            left.push(Span::styled("· ", Style::default().fg(p.accent)));
+            left.push(Span::styled(st.status.clone(), Style::default().fg(p.text)));
+            return left;
+        }
         left.push(Span::styled(st.model.clone(), Style::default().fg(p.muted)));
         if detail >= 1 && !st.provider.is_empty() {
             left.push(Span::styled(
@@ -1553,7 +1577,7 @@ fn render_input<'a>(st: &'a FullscreenState, width: u16) -> Paragraph<'a> {
 fn render_palette(st: &FullscreenState, input_area: Rect) -> (Paragraph<'static>, Rect) {
     let p = &st.omp_theme;
     let matches = palette_matches(&st.input);
-    let visible_max: usize = (input_area.y.saturating_sub(2).clamp(3, 10)) as usize;
+    let visible_max: usize = input_area.y.saturating_sub(1).clamp(1, 10) as usize;
     let visible = matches.len().min(visible_max);
     let sel = st.palette_selection.min(matches.len().saturating_sub(1));
     let width = input_area.width;
@@ -1613,7 +1637,7 @@ fn render_palette(st: &FullscreenState, input_area: Rect) -> (Paragraph<'static>
         }
     }
 
-    let h = lines.len() as u16;
+    let h = (lines.len() as u16).min(input_area.y);
     let y = input_area.y.saturating_sub(h);
     let rect = Rect { x: input_area.x, y, width, height: h };
     (
@@ -1662,11 +1686,14 @@ fn render_modal<'a>(modal: &'a PendingModal, area: Rect, p: &Palette) -> (Paragr
         .block(block)
         .alignment(Alignment::Left)
         .style(Style::default().bg(p.surface_bg));
-    let w = area.width.clamp(28, 64);
-    let h = (modal.options.len() as u16 + 7).min(area.height.saturating_sub(2)).max(7);
+    let w = area.width.clamp(28, 64).min(area.width);
+    let h = (modal.options.len() as u16 + 7)
+        .min(area.height.saturating_sub(2))
+        .max(7)
+        .min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    (par, Rect { x, y, width: w, height: h })
+    (par, Rect { x, y, width: w, height: h }.intersection(area))
 }
 
 fn truncate_end(s: &str, max_chars: usize) -> String {
@@ -1684,9 +1711,9 @@ fn render_resume_modal(
     area: Rect,
     p: &Palette,
 ) -> (Paragraph<'static>, Rect) {
-    let w = area.width.saturating_sub(4).clamp(44, 82);
+    let w = area.width.saturating_sub(4).clamp(44, 82).min(area.width);
     let inner_w = w.saturating_sub(2) as usize;
-    let visible_rows = area.height.saturating_sub(9).clamp(3, 10) as usize;
+    let visible_rows = area.height.saturating_sub(9).clamp(1, 10) as usize;
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(""));
@@ -1800,13 +1827,14 @@ fn render_resume_modal(
         ));
     let h = (lines.len() as u16 + 2)
         .min(area.height.saturating_sub(2))
-        .max(7);
+        .max(7)
+        .min(area.height);
     let par = Paragraph::new(lines)
         .block(block)
         .style(Style::default().bg(p.surface_bg));
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
-    (par, Rect { x, y, width: w, height: h })
+    (par, Rect { x, y, width: w, height: h }.intersection(area))
 }
 
 fn render_update_modal(
@@ -1816,9 +1844,9 @@ fn render_update_modal(
     p: &Palette,
     tick: usize,
 ) -> (Paragraph<'static>, Rect) {
-    let w = area.width.saturating_sub(4).clamp(46, 66);
+    let w = area.width.saturating_sub(4).clamp(46, 66).min(area.width);
     let inner_w = w.saturating_sub(2) as usize;
-    let note_max = inner_w.saturating_sub(6).max(16);
+    let note_max = inner_w.saturating_sub(6).max(8);
 
     let mut lines: Vec<Line<'static>> = vec![
         Line::from(""),
@@ -1971,7 +1999,10 @@ fn render_update_modal(
             Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ));
     let visual_rows = wrapped_visual_line_count(&lines, inner_w as u16) as u16;
-    let h = (visual_rows + 3).min(area.height.saturating_sub(2)).max(9);
+    let h = (visual_rows + 3)
+        .min(area.height.saturating_sub(2))
+        .max(9)
+        .min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     (
@@ -1979,7 +2010,7 @@ fn render_update_modal(
             .block(block)
             .wrap(Wrap { trim: false })
             .style(Style::default().bg(p.surface_bg)),
-        Rect { x, y, width: w, height: h },
+        Rect { x, y, width: w, height: h }.intersection(area),
     )
 }
 
@@ -2035,12 +2066,13 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     f.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     // Dynamic multi-line hairline-framed input height (3..=6 rows: top rule + 1..4 text lines + bottom rule).
+    // Every logical line renders with a 4-column gutter ("  ❯ " on line 0, "    " on continuation lines).
     let inner_input_w = area.width.max(1) as usize;
-    let prompt_plus_input = format!("  ❯ {}", st.input);
-    let input_visual_lines: usize = prompt_plus_input
+    let input_visual_lines: usize = st
+        .input
         .split('\n')
         .map(|seg| {
-            let w = UnicodeWidthStr::width(seg);
+            let w = 4 + UnicodeWidthStr::width(seg);
             w.div_ceil(inner_input_w).max(1)
         })
         .sum();
@@ -2110,12 +2142,11 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     if !overlay_open && area.width > 0 && area.height > 0 {
         let cursor_char_idx = cursor_byte_to_char_idx(&st.input, st.input_cursor);
         let before_cursor: String = st.input.chars().take(cursor_char_idx).collect();
-        let before_with_prefix = format!("  ❯ {before_cursor}");
         let mut cur_row: usize = 0;
         let mut cur_col: usize = 0;
-        let segs: Vec<&str> = before_with_prefix.split('\n').collect();
+        let segs: Vec<&str> = before_cursor.split('\n').collect();
         for (i, seg) in segs.iter().enumerate() {
-            let w = UnicodeWidthStr::width(*seg);
+            let w = 4 + UnicodeWidthStr::width(*seg);
             if i + 1 < segs.len() {
                 cur_row += w.div_ceil(inner_input_w).max(1);
             } else {
@@ -2135,8 +2166,10 @@ pub fn render_frame(st: &mut FullscreenState, f: &mut Frame) {
     // Inline slash-command palette overlay
     if st.palette_open && !overlay_open {
         let (pal, rect) = render_palette(st, input_area);
-        f.render_widget(Clear, rect);
-        f.render_widget(pal, rect);
+        if rect.width > 0 && rect.height > 0 {
+            f.render_widget(Clear, rect);
+            f.render_widget(pal, rect);
+        }
     }
 
     // Config Panel overlay
@@ -2338,16 +2371,19 @@ where
                 Event::Paste(text) => {
                     crate::recorder::record_paste(&text);
                     let mut st = state.lock();
-                    if st.modal.is_none()
-                        && st.config_panel.is_none()
+                    if let Some(panel) = st.config_panel.as_mut() {
+                        if panel.editing {
+                            panel.paste(&text);
+                        }
+                    } else if st.modal.is_none()
+                        && st.resume_modal.is_none()
                         && !st.update_modal_open
                         && !st.quit_confirm
                     {
                         let cleaned = text.replace("\r\n", "\n").replace('\r', "\n");
-                        let pos = st.input_cursor.min(st.input.len());
-                        let pos = crate::security::truncate_utf8(&st.input, pos).len();
-                        st.input.insert_str(pos, &cleaned);
-                        st.input_cursor = pos + cleaned.len();
+                        let pos = st.input_cursor;
+                        st.input_cursor = insert_str_at(&mut st.input, pos, &cleaned);
+                        sync_palette_state(&mut st);
                     }
                     need_frame_capture = true;
                 }
@@ -2465,9 +2501,11 @@ where
                 }
                 KeyCode::Char(c) => {
                     if let Some(d) = c.to_digit(10) {
-                        let idx = (d as usize).saturating_sub(1);
-                        if idx < modal.options.len() {
-                            modal.resolved = Some(SelectionResult::Selected(idx));
+                        if d >= 1 {
+                            let idx = (d as usize) - 1;
+                            if idx < modal.options.len() {
+                                modal.resolved = Some(SelectionResult::Selected(idx));
+                            }
                         }
                     }
                 }
@@ -2496,15 +2534,23 @@ where
                         st.apply_theme_name(&orig);
                         st.config_panel = None;
                     }
-                    ConfigPanelAction::Save(vals) => {
-                        st.apply_theme_name(&vals.theme);
-                        st.provider = vals.provider.clone();
-                        if !vals.model.trim().is_empty() {
-                            st.model = vals.model.trim().to_string();
+                    ConfigPanelAction::Save(save) => {
+                        st.apply_theme_name(&save.values.theme);
+                        let norm_url = crate::config::normalize_base_url(&save.values.base_url);
+                        st.provider = crate::providers_detect::resolve_provider_label(
+                            &save.values.provider,
+                            &norm_url,
+                        );
+                        if !save.values.model.trim().is_empty()
+                            && (save.endpoint_edited() || save.first_run)
+                        {
+                            st.model = save.values.model.trim().to_string();
                         }
-                        st.context_window = vals.context_window;
+                        if save.is_edited(ConfigField::ContextWindow) {
+                            st.context_window = save.values.context_window.max(2048);
+                        }
                         st.config_panel = None;
-                        st.status = "Saved settings to config.toml".into();
+                        st.status = "Saving settings…".into();
                         st.status_set_at = Some(Instant::now());
                     }
                     _ => {}
@@ -2516,7 +2562,7 @@ where
         };
         if let Some(act) = action {
             match act {
-                ConfigPanelAction::Save(vals) => on_event(UiEvent::SaveConfig(vals)),
+                ConfigPanelAction::Save(save) => on_event(UiEvent::SaveConfig(save)),
                 ConfigPanelAction::RefreshModels { base_url, api_key } => {
                     on_event(UiEvent::RefreshConfigModels { base_url, api_key });
                 }
@@ -2687,6 +2733,13 @@ where
                 state.lock().quit_confirm = true;
                 return;
             }
+            KeyCode::Char('j') => {
+                let mut st = state.lock();
+                let pos = st.input_cursor;
+                st.input_cursor = insert_str_at(&mut st.input, pos, "\n");
+                sync_palette_state(&mut st);
+                return;
+            }
             KeyCode::Char('l') => {
                 state.lock().force_redraw = true;
                 return;
@@ -2822,6 +2875,15 @@ where
             }
         }
         KeyCode::Enter => {
+            // Shift+Enter or Alt+Enter inserts a newline for multi-line prompts
+            // rather than submitting immediately.
+            if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
+                let mut st = state.lock();
+                let pos = st.input_cursor;
+                st.input_cursor = insert_str_at(&mut st.input, pos, "\n");
+                sync_palette_state(&mut st);
+                return;
+            }
             let payload = {
                 let mut st = state.lock();
                 if st.palette_open {
@@ -2875,19 +2937,13 @@ where
             let pos = st.input_cursor;
             let new_pos = remove_prev_char(&mut st.input, pos);
             st.input_cursor = new_pos;
-            st.palette_open = st.input.starts_with('/') && !st.input.contains(' ');
-            if !st.palette_open {
-                st.palette_selection = 0;
-                st.palette_scroll = 0;
-            } else {
-                let max = palette_matches(&st.input).len().saturating_sub(1);
-                st.palette_selection = st.palette_selection.min(max);
-            }
+            sync_palette_state(&mut st);
         }
         KeyCode::Delete => {
             let mut st = state.lock();
             let pos = st.input_cursor;
             remove_next_char(&mut st.input, pos);
+            sync_palette_state(&mut st);
         }
         KeyCode::Left => {
             let mut st = state.lock();
@@ -2945,22 +3001,15 @@ where
         KeyCode::PageDown => {
             state.lock().active_mut().scroll_by(10);
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c)
+            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             let mut st = state.lock();
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
             let pos = st.input_cursor;
-            insert_str_at(&mut st.input, pos, s);
-            st.input_cursor = pos + s.len();
-            if st.input.starts_with('/') && !st.input.contains(' ') {
-                st.palette_open = true;
-                let max = palette_matches(&st.input).len().saturating_sub(1);
-                st.palette_selection = st.palette_selection.min(max);
-            } else {
-                st.palette_open = false;
-                st.palette_selection = 0;
-                st.palette_scroll = 0;
-            }
+            st.input_cursor = insert_str_at(&mut st.input, pos, s);
+            sync_palette_state(&mut st);
         }
         _ => {}
     }
@@ -3464,5 +3513,253 @@ mod tests {
         );
         assert_eq!(picked.as_deref(), Some("s2"));
         assert!(fs.state.lock().resume_modal.is_none());
+    }
+
+    #[test]
+    fn tiny_terminal_renders_all_modals_and_overlays_without_panicking() {
+        for (w, h) in [(20u16, 8u16), (12, 6), (4, 4), (1, 1)] {
+            // 1. Approval modal
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let fs = Fullscreen::new();
+            fs.state.lock().modal = Some(PendingModal {
+                prompt: "Approve bash?".into(),
+                options: vec!["Allow once".into(), "Allow all".into()],
+                selection: 0,
+                resolved: None,
+            });
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+            // 2. Resume modal
+            let fs = Fullscreen::new();
+            fs.open_resume_modal(vec![ResumeItem {
+                id: "s1".into(),
+                title: "Long title for narrow pane".into(),
+                msg_count: 4,
+                model: Some("model".into()),
+                age: "1m ago".into(),
+                active: true,
+            }]);
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+            // 3. Config panel
+            let fs = Fullscreen::new();
+            let cfg = crate::config::load_config(&crate::config::Flags::default());
+            fs.open_config_panel(ConfigValues::from_config(&cfg), Vec::new());
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+            // 4. Update modal
+            let fs = Fullscreen::new();
+            fs.notify_available_update(UpdateInfo {
+                current_version: "0.2.7".into(),
+                latest_version: "0.3.0".into(),
+                tag: "v0.3.0".into(),
+                notes: vec!["Fix bugs".into()],
+                asset_name: "itsy.tar.gz".into(),
+                asset_url: "https://example.com/itsy.tar.gz".into(),
+                sha256_url: None,
+                release_url: "https://example.com/releases/v0.3.0".into(),
+            });
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+            // 5. Slash palette
+            let fs = Fullscreen::new();
+            {
+                let mut st = fs.state.lock();
+                st.input = "/he".into();
+                st.input_cursor = 3;
+                st.palette_open = true;
+            }
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+
+            // 6. Quit confirm
+            let fs = Fullscreen::new();
+            fs.state.lock().quit_confirm = true;
+            term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        }
+    }
+
+    #[test]
+    fn multiline_composer_cursor_accounts_for_continuation_gutter() {
+        let backend = TestBackend::new(80, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        let fs = Fullscreen::new();
+        {
+            let mut st = fs.state.lock();
+            st.input = "first\nab".into();
+            st.input_cursor = st.input.len();
+        }
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let pos = term.get_cursor_position().unwrap();
+        assert_eq!(pos.x, 6, "continuation line cursor must include 4-col gutter: {pos:?}");
+    }
+
+    #[test]
+    fn approval_modal_ignores_zero_key_and_delete_updates_palette() {
+        let fs = Fullscreen::new();
+        fs.state.lock().modal = Some(PendingModal {
+            prompt: "Run?".into(),
+            options: vec!["Allow".into(), "Deny".into()],
+            selection: 1,
+            resolved: None,
+        });
+        handle_key_event(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE), &fs.state, &mut |_| {});
+        assert!(
+            fs.state.lock().modal.as_ref().unwrap().resolved.is_none(),
+            "pressing '0' must not select option 1"
+        );
+        handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), &fs.state, &mut |_| {});
+        assert!(matches!(
+            fs.state.lock().modal.as_ref().unwrap().resolved,
+            Some(SelectionResult::Selected(0))
+        ));
+
+        // Clear modal and test Delete key updating palette_open when '/' is deleted.
+        {
+            let mut st = fs.state.lock();
+            st.modal = None;
+            st.input = "/help".into();
+            st.input_cursor = 0;
+            st.palette_open = true;
+        }
+        handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), &fs.state, &mut |_| {});
+        let st = fs.state.lock();
+        assert_eq!(st.input, "help");
+        assert!(!st.palette_open, "deleting leading '/' with Delete must close slash palette");
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_ctrl_chars_do_not_leak_and_multiline_slash_stays_closed() {
+        let fs = Fullscreen::new();
+        let mut submitted = Vec::new();
+
+        // Typing "/path" opens palette; Shift+Enter inserts newline and closes palette
+        // instead of submitting.
+        for ch in "/path".chars() {
+            handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &fs.state, &mut |ev| {
+                if let UiEvent::Submit(s) = ev {
+                    submitted.push(s);
+                }
+            });
+        }
+        assert!(fs.state.lock().palette_open);
+
+        handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), &fs.state, &mut |ev| {
+            if let UiEvent::Submit(s) = ev {
+                submitted.push(s);
+            }
+        });
+        assert!(submitted.is_empty(), "Shift+Enter must insert newline, not submit");
+        assert_eq!(fs.state.lock().input, "/path\n");
+        assert!(!fs.state.lock().palette_open, "multiline /path\\n must close slash palette");
+
+        // Continuing to type on line 2 must NOT reopen slash palette.
+        handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &fs.state, &mut |_| {});
+        assert_eq!(fs.state.lock().input, "/path\nx");
+        assert!(!fs.state.lock().palette_open, "typing on line 2 must not reopen slash palette");
+
+        // Unhandled Ctrl+W and Alt+X must NOT leak 'w'/'x' into the composer.
+        handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), &fs.state, &mut |_| {});
+        handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), &fs.state, &mut |_| {});
+        assert_eq!(
+            fs.state.lock().input,
+            "/path\nx",
+            "unhandled Ctrl/Alt key combos must not insert literal characters"
+        );
+
+        // Ctrl+J also inserts a newline cleanly.
+        handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), &fs.state, &mut |_| {});
+        assert_eq!(fs.state.lock().input, "/path\nx\n");
+    }
+
+    #[test]
+    fn clear_chat_resets_messages_tokens_counters_and_todos() {
+        let fs = Fullscreen::new();
+        fs.add_chat(ChatRole::User, "hello");
+        fs.add_chat(ChatRole::Assistant, "world");
+        fs.set_token_count(120, 45);
+        fs.set_compressed_tokens(30);
+        fs.record_turn();
+        fs.set_streaming(true);
+        fs.state.lock().tool_count = 3;
+        fs.state.lock().todo.push("step 1", crate::fullscreen_widgets::todo::TodoState::Pending);
+
+        fs.clear_chat();
+
+        let st = fs.state.lock();
+        assert!(st.active().chat_lines.is_empty());
+        assert_eq!(st.active().scroll, 0);
+        assert_eq!(st.active().max_scroll, 0);
+        assert!(!st.active().streaming);
+        assert_eq!(st.token_prompt, 0);
+        assert_eq!(st.token_completion, 0);
+        assert_eq!(st.token_compressed, 0);
+        assert_eq!(st.turn_count, 0);
+        assert_eq!(st.tool_count, 0);
+        assert!(st.todo.items.is_empty());
+    }
+
+    #[test]
+    fn footer_renders_idle_status_toast() {
+        let fs = Fullscreen::new();
+        fs.set_model("demo-model");
+        fs.set_status("Session cleared");
+
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_frame(&mut fs.state.lock(), f)).unwrap();
+        let buf = term.backend().buffer();
+        let footer_row: String = (0..80)
+            .map(|x| buf[(x, 23)].symbol())
+            .collect();
+        assert!(
+            footer_row.contains("Session cleared"),
+            "idle footer must display status toast; got footer row: {footer_row:?}"
+        );
+    }
+
+    #[test]
+    fn config_panel_save_normalizes_provider_url_and_emits_edited_fields() {
+        let fs = Fullscreen::new();
+        fs.set_context_window(1024);
+        fs.open_config_panel(
+            ConfigValues {
+                provider: String::new(),
+                base_url: String::new(), // normalizes to http://localhost:1234/v1 -> lmstudio
+                model: "live-model".into(),
+                context_window: 1024,
+                api_key: "sk-temp".into(),
+                theme: "adaptive".into(),
+                auto_approve: true,
+                thinking_budget: 0,
+                web_browse: true,
+                shell_persist: true,
+                allow_outside_paths: true,
+                check_updates: true,
+            },
+            Vec::new(),
+        );
+
+        // Move down 5 rows to Theme, press Right, then press 's'.
+        let mut emitted: Option<ConfigSave> = None;
+        for _ in 0..5 {
+            handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &fs.state, &mut |_| {});
+        }
+        handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &fs.state, &mut |_| {});
+        handle_key_event(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &fs.state,
+            &mut |ev| {
+                if let UiEvent::SaveConfig(save) = ev {
+                    emitted = Some(save);
+                }
+            },
+        );
+
+        let save = emitted.expect("expected UiEvent::SaveConfig");
+        assert_eq!(save.edited_fields, vec![ConfigField::Theme]);
+        let st = fs.state.lock();
+        assert_eq!(st.provider, "lmstudio", "blank base_url normalizes to localhost:1234 -> lmstudio");
+        assert_eq!(st.context_window, 1024, "unedited context_window must not be clobbered");
+        assert!(st.config_panel.is_none());
     }
 }

@@ -105,11 +105,16 @@ impl SessionStore {
         self.current.as_ref().unwrap()
     }
 
-    /// Resume the most recently updated session, if any.
+    /// Resume the most recently updated non-empty session, falling back to
+    /// the most recently updated session if all are empty.
     pub fn resume(&mut self) -> Option<&SessionRecord> {
         let listed = self.list();
-        let first = listed.into_iter().next()?;
-        self.load(&first.id)
+        let target = listed
+            .iter()
+            .find(|r| !r.messages.is_empty())
+            .or_else(|| listed.first())?;
+        let id = target.id.clone();
+        self.load(&id)
     }
 
     /// Update the current session with new messages + metadata; writes atomically.
@@ -421,9 +426,11 @@ impl SessionStore {
             Ok(s) => s,
             Err(_) => return,
         };
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let pid = std::process::id();
         let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let tmp = self.root_dir.join(format!("{}.json.tmp.{}.{}", rec.id, pid, ts));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.root_dir.join(format!("{}.json.tmp.{}.{}.{}", rec.id, pid, ts, seq));
         let write_ok = {
             use std::io::Write;
             let mut opts = fs::OpenOptions::new();
@@ -469,7 +476,7 @@ pub fn sanitize_generated_title(raw: &str) -> Option<String> {
         .find(|l| !l.is_empty())?;
     let mut clean = line.to_string();
     // Strip common LLM prefixes like "Title:" or "Chat title:".
-    let lower = clean.to_lowercase();
+    let lower = clean.to_ascii_lowercase();
     for prefix in ["chat title:", "conversation title:", "title:", "summary:"] {
         if lower.starts_with(prefix) {
             clean = clean[prefix.len()..].trim().to_string();
@@ -564,17 +571,57 @@ fn path_contained(candidate: &Path, base: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// Use the shared `paths::env_lock` so any test mutating `ITSY_HOME`
-    /// across the crate serialises with us.
-    fn lock_serial() -> std::sync::MutexGuard<'static, ()> {
-        crate::paths::env_lock()
+    /// RAII guard that creates an isolated `itsy-persist-*` tempdir, points
+    /// `ITSY_HOME` at `<dir>/.itsy`, and restores the exact prior `ITSY_HOME`
+    /// plus deletes the tempdir on drop (including during panic unwinding)
+    /// before releasing [`crate::paths::env_lock`].
+    struct TempSessionEnv {
+        // Declared before `_env_lock` so `ITSY_HOME` is restored and `dir` is
+        // removed while `_env_lock` is still held.
+        _itsy_home: crate::paths::ScopedEnvVar,
+        dir: tempfile::TempDir,
+        _env_lock: Option<std::sync::MutexGuard<'static, ()>>,
     }
 
-    fn tmp_cwd() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("itsy-persist-{}", short_id()));
-        fs::create_dir_all(&p).unwrap();
-        unsafe { std::env::set_var("ITSY_HOME", p.join(".itsy")); }
-        p
+    impl TempSessionEnv {
+        fn new() -> Self {
+            let env_lock = crate::paths::env_lock();
+            let dir = tempfile::Builder::new()
+                .prefix("itsy-persist-")
+                .tempdir()
+                .unwrap();
+            let itsy_home = crate::paths::ScopedEnvVar::set_locked(
+                "ITSY_HOME",
+                dir.path().join(".itsy"),
+                &env_lock,
+            );
+            Self {
+                _itsy_home: itsy_home,
+                dir,
+                _env_lock: Some(env_lock),
+            }
+        }
+
+        fn new_locked(env_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("itsy-persist-")
+                .tempdir()
+                .unwrap();
+            let itsy_home = crate::paths::ScopedEnvVar::set_locked(
+                "ITSY_HOME",
+                dir.path().join(".itsy"),
+                env_lock,
+            );
+            Self {
+                _itsy_home: itsy_home,
+                dir,
+                _env_lock: None,
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().to_path_buf()
+        }
     }
 
     /// `short_id` is time-descending: id from "now" sorts BEFORE id from a
@@ -619,8 +666,8 @@ mod tests {
     /// `create` then `save` round-trips messages and tokens through disk.
     #[test]
     fn create_save_round_trip() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
+        let env = TempSessionEnv::new();
+        let cwd = env.path();
         let mut store = SessionStore::new(cwd.clone());
         let _ = store.create();
         let id = store.current.as_ref().unwrap().id.clone();
@@ -638,9 +685,8 @@ mod tests {
     /// caps at 60 chars, and collapses newlines.
     #[test]
     fn auto_title_caps_and_strips_newlines() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let mut store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let mut store = SessionStore::new(env.path());
         let _ = store.create();
         let long = "Please refactor the auth module\nin the user service\nto support OAuth flows that include refresh-tokens";
         let msgs = vec![serde_json::json!({"role": "user", "content": long})];
@@ -654,9 +700,8 @@ mod tests {
     /// `auto_title` is a no-op when title already set — first one wins.
     #[test]
     fn auto_title_does_not_overwrite_existing() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let mut store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let mut store = SessionStore::new(env.path());
         let _ = store.create();
         store.current.as_mut().unwrap().title = Some("pinned".to_string());
         let msgs = vec![serde_json::json!({"role": "user", "content": "different"})];
@@ -667,9 +712,8 @@ mod tests {
     /// `add_usage` accumulates input/output/total correctly.
     #[test]
     fn add_usage_accumulates() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let mut store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let mut store = SessionStore::new(env.path());
         let _ = store.create();
         store.add_usage(100, 50);
         store.add_usage(20, 30);
@@ -682,9 +726,8 @@ mod tests {
     /// `record_tool` increments the tool count and file count.
     #[test]
     fn record_tool_increments_counters() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let mut store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let mut store = SessionStore::new(env.path());
         let _ = store.create();
         store.record_tool(2);
         store.record_tool(1);
@@ -696,9 +739,8 @@ mod tests {
     /// `search` with empty needle returns nothing (don't list every session).
     #[test]
     fn search_empty_needle_returns_empty() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let store = SessionStore::new(env.path());
         assert!(store.search("").is_empty());
         assert!(store.search("   ").is_empty() || !store.search("   ").is_empty(),
             "either is acceptable; trim semantics may differ");
@@ -707,9 +749,8 @@ mod tests {
     /// `remove` deletes by id and refuses unknown / unsafe ids.
     #[test]
     fn remove_rejects_path_traversal_ids() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
-        let mut store = SessionStore::new(cwd);
+        let env = TempSessionEnv::new();
+        let mut store = SessionStore::new(env.path());
         assert!(!store.remove("../escape"), "must refuse path-traversal id");
         assert!(!store.remove(""), "must refuse empty id");
         assert!(!store.remove("nonexistent-id-xyz"), "missing id returns false");
@@ -733,8 +774,8 @@ mod tests {
 
     #[test]
     fn set_title_for_id_persists_even_after_switching_sessions() {
-        let _g = lock_serial();
-        let cwd = tmp_cwd();
+        let env = TempSessionEnv::new();
+        let cwd = env.path();
         let mut store = SessionStore::new(cwd.clone());
         let id1 = store.create().id.clone();
         let _id2 = store.create().id.clone();
@@ -743,5 +784,120 @@ mod tests {
         let loaded = fresh.load(&id1).expect("session 1 should exist");
         assert_eq!(loaded.title.as_deref(), Some("Fix TUI scroll"));
         assert!(loaded.meta.title_generated);
+    }
+
+    #[test]
+    fn resume_prefers_newest_non_empty_session_over_empty_skeleton() {
+        let env = TempSessionEnv::new();
+        let cwd = env.path();
+        let mut store = SessionStore::new(cwd.clone());
+        let populated_id = store.create().id.clone();
+        store.save(
+            &[serde_json::json!({"role": "user", "content": "remember this"})],
+            None,
+            None,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Create a newer empty session (e.g. an abandoned launch).
+        let _empty_id = store.create().id.clone();
+
+        let mut fresh = SessionStore::new(cwd);
+        let resumed = fresh.resume().expect("should resume non-empty session");
+        assert_eq!(resumed.id, populated_id);
+        assert_eq!(resumed.messages.len(), 1);
+    }
+
+    #[test]
+    fn rapid_consecutive_saves_do_not_collide_on_tmp_path() {
+        let env = TempSessionEnv::new();
+        let cwd = env.path();
+        let mut store = SessionStore::new(cwd.clone());
+        let id = store.create().id.clone();
+        for i in 0..10 {
+            let msgs = vec![serde_json::json!({"role": "user", "content": format!("msg-{i}")})];
+            store.save(&msgs, None, None);
+        }
+        let mut fresh = SessionStore::new(cwd);
+        let loaded = fresh.load(&id).expect("session must exist");
+        assert_eq!(loaded.messages[0]["content"], "msg-9");
+    }
+
+    #[test]
+    fn temp_session_env_restores_itsy_home_and_removes_dir_on_drop_and_panic() {
+        // 1. Exercise `TempSessionEnv::new()` directly on both normal drop and panic unwind
+        // (verifying tempdir deletion and `env_lock()` recovery after unwind).
+        let env_dir = {
+            let env = TempSessionEnv::new();
+            let dir = env.path();
+            assert!(dir.exists());
+            assert_eq!(std::env::var_os("ITSY_HOME"), Some(dir.join(".itsy").into_os_string()));
+            dir
+        };
+        assert!(!env_dir.exists(), "TempSessionEnv must delete temp dir on drop");
+
+        let direct_panic_dir = std::sync::Mutex::new(None::<PathBuf>);
+        let direct_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let env = TempSessionEnv::new();
+            *direct_panic_dir.lock().unwrap() = Some(env.path());
+            assert!(env.path().exists());
+            panic!("simulated direct TempSessionEnv panic");
+        }));
+        assert!(direct_panicked.is_err());
+        let direct_dir = direct_panic_dir.into_inner().unwrap().unwrap();
+        assert!(!direct_dir.exists(), "TempSessionEnv::new() must delete temp dir on panic");
+
+        // 2. Exercise `TempSessionEnv::new_locked` under both pre-set and unset
+        // `ITSY_HOME`, for both normal drop and panic unwinding.
+        let lock = crate::paths::env_lock();
+        let sentinel = std::ffi::OsString::from("/tmp/itsy-sentinel-prior-home");
+        let _outer_sentinel =
+            crate::paths::ScopedEnvVar::set_locked("ITSY_HOME", &sentinel, &lock);
+
+        // Case A: prior ITSY_HOME was Some(...)
+        let dir_normal = {
+            let g = TempSessionEnv::new_locked(&lock);
+            let p = g.path();
+            assert!(p.exists());
+            assert_eq!(std::env::var_os("ITSY_HOME"), Some(p.join(".itsy").into_os_string()));
+            p
+        };
+        assert!(!dir_normal.exists(), "temp dir must be deleted on normal drop");
+        assert_eq!(std::env::var_os("ITSY_HOME"), Some(sentinel.clone()));
+
+        let leaked_on_panic = std::sync::Mutex::new(None::<PathBuf>);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let g = TempSessionEnv::new_locked(&lock);
+            *leaked_on_panic.lock().unwrap() = Some(g.path());
+            assert!(g.path().exists());
+            panic!("simulated test failure");
+        }));
+        assert!(panicked.is_err());
+        let dir_panic = leaked_on_panic.into_inner().unwrap().unwrap();
+        assert!(!dir_panic.exists(), "temp dir must be deleted on panic unwind");
+        assert_eq!(
+            std::env::var_os("ITSY_HOME"),
+            Some(sentinel),
+            "prior ITSY_HOME must be restored on panic unwind"
+        );
+
+        // Case B: prior ITSY_HOME was None (unset)
+        let _outer_unset = crate::paths::ScopedEnvVar::remove_locked("ITSY_HOME", &lock);
+        assert_eq!(std::env::var_os("ITSY_HOME"), None);
+
+        let leaked_unset = std::sync::Mutex::new(None::<PathBuf>);
+        let panicked_unset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let g = TempSessionEnv::new_locked(&lock);
+            *leaked_unset.lock().unwrap() = Some(g.path());
+            assert_eq!(std::env::var_os("ITSY_HOME"), Some(g.path().join(".itsy").into_os_string()));
+            panic!("simulated test failure with unset ITSY_HOME");
+        }));
+        assert!(panicked_unset.is_err());
+        let dir_unset = leaked_unset.into_inner().unwrap().unwrap();
+        assert!(!dir_unset.exists(), "temp dir must be deleted on panic unwind");
+        assert_eq!(
+            std::env::var_os("ITSY_HOME"),
+            None,
+            "unset ITSY_HOME must be removed again on panic unwind"
+        );
     }
 }

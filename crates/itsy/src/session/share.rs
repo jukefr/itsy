@@ -199,7 +199,8 @@ pub fn export_to_gist(session: &Value) -> GistResult {
     let tmp_path = tmp.path().to_path_buf();
 
     let raw_title = session.get("title").and_then(|v| v.as_str()).unwrap_or("untitled");
-    let title_truncated: String = raw_title.chars().take(80).collect();
+    let redacted_title = redact_string(raw_title);
+    let title_truncated: String = redacted_title.chars().take(80).collect();
     let desc = format!("itsy session: {}", title_truncated);
 
     let output = Command::new("gh")

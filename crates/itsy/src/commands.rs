@@ -5,8 +5,9 @@
 //! panel (`Ctrl+,` / `/config`) rather than duplicating into slash commands.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -60,6 +61,9 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
 
         "/clear" => {
             ctx.history.lock().clear();
+            if let Some(sessions) = &ctx.sessions {
+                sessions.lock().current = None;
+            }
             Ok(CommandResult::Print("  ✓ Session cleared.\n\n".into()))
         }
 
@@ -71,7 +75,7 @@ pub async fn handle_command(cmd: &str, ctx: &CommandCtx) -> Result<CommandResult
         "/status" => Ok(CommandResult::Print(cmd_status(ctx))),
         "/compact" => Ok(CommandResult::Print(cmd_compact(ctx))),
         "/resume" | "/sessions" => Ok(CommandResult::Print(cmd_resume(ctx, &rest))),
-        "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest))),
+        "/undo" => Ok(CommandResult::Print(cmd_undo(ctx, &rest).await)),
         "/memory" => Ok(CommandResult::Print(cmd_memory(ctx, &rest))),
         "/skill" | "/skills" => Ok(CommandResult::Print(cmd_skill(ctx, &rest))),
         "/update" => Ok(CommandResult::Print(cmd_update(&rest).await)),
@@ -131,9 +135,18 @@ async fn cmd_model(ctx: &CommandCtx, rest: &[&str]) -> String {
 fn cmd_status(ctx: &CommandCtx) -> String {
     let (model_name, provider, base_url, max_ctx, budget_pct) = {
         let cfg = ctx.config.lock();
+        let resolved_provider = crate::providers_detect::resolve_provider_label(
+            &cfg.model.provider,
+            &cfg.model.base_url,
+        );
+        let provider_display = if resolved_provider.is_empty() {
+            "custom".to_string()
+        } else {
+            resolved_provider
+        };
         (
             cfg.model.name.clone(),
-            cfg.model.provider.clone(),
+            provider_display,
             crate::config::redact_url_credentials(&cfg.model.base_url),
             cfg.context.detected_window.max(1) as usize,
             if cfg.context.max_budget_pct == 0 {
@@ -255,9 +268,15 @@ fn cmd_memory(ctx: &CommandCtx, rest: &[&str]) -> String {
 fn cmd_compact(ctx: &CommandCtx) -> String {
     let mut hist = ctx.history.lock();
     match crate::session::compaction::compact_keeping_recent(&mut hist, 6) {
-        Some(dropped) => format!(
-            "  ✓ Compressed {dropped} older messages into a summary, kept last 6.\n\n"
-        ),
+        Some(dropped) => {
+            let kept = hist
+                .iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) != Some("system"))
+                .count();
+            format!(
+                "  ✓ Compressed {dropped} older messages into a summary, kept last {kept}.\n\n"
+            )
+        }
         None => format!(
             "  Short history ({} msgs), nothing to compact.\n\n",
             hist.len()
@@ -265,15 +284,21 @@ fn cmd_compact(ctx: &CommandCtx) -> String {
     }
 }
 
-fn cmd_undo(ctx: &CommandCtx, rest: &[&str]) -> String {
+async fn cmd_undo(ctx: &CommandCtx, rest: &[&str]) -> String {
     let sub = rest.first().copied().unwrap_or("");
     match sub {
         "all" => {
             let cwd = ctx.cwd();
-            match Command::new("git").args(["checkout", "--", "."]).current_dir(&cwd).output() {
-                Ok(o) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
-                Ok(_) => "  Not a git repo (or git checkout failed).\n\n".into(),
-                Err(e) => format!("  ✗ {e}\n\n"),
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.args(["checkout", "--", "."])
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+                Ok(Ok(o)) if o.status.success() => "  ✓ Reverted all uncommitted changes.\n\n".into(),
+                Ok(Ok(_)) => "  Not a git repo (or git checkout failed).\n\n".into(),
+                Ok(Err(e)) => format!("  ✗ {e}\n\n"),
+                Err(_) => "  ✗ git checkout timed out.\n\n".into(),
             }
         }
         "save" | "checkpoint" => {
@@ -349,10 +374,10 @@ fn cmd_resume(ctx: &CommandCtx, rest: &[&str]) -> String {
                     } else {
                         format!("{}d ago", age / 1440)
                     };
-                    let id_short: String = r.id.chars().take(8).collect();
                     let title = r.title.clone().unwrap_or_else(|| "Untitled chat".into());
                     out.push_str(&format!(
-                        "    {id_short}  {} ({} msgs · {age_str})\n",
+                        "    {}  {} ({} msgs · {age_str})\n",
+                        r.id,
                         title,
                         r.messages.len()
                     ));
@@ -733,5 +758,76 @@ mod tests {
         let (ctx, _d) = min_ctx();
         assert!(matches!(handle_command("/resume", &ctx).await.unwrap(), CommandResult::Print(_)));
         assert!(matches!(handle_command("/sessions", &ctx).await.unwrap(), CommandResult::Print(_)));
+    }
+
+    #[tokio::test]
+    async fn resume_lists_full_ids_and_loads_unambiguously_within_same_second() {
+        let (mut ctx, dir) = min_ctx();
+        let mut store = SessionStore::new(dir.path().to_path_buf());
+        let id1 = store.create().id.clone();
+        store.save(
+            &[serde_json::json!({"role": "user", "content": "first session msg"})],
+            None,
+            None,
+        );
+        let id2 = store.create().id.clone();
+        store.save(
+            &[serde_json::json!({"role": "user", "content": "second session msg"})],
+            None,
+            None,
+        );
+        assert_ne!(id1, id2);
+        ctx.sessions = Some(Arc::new(Mutex::new(store)));
+
+        let CommandResult::Print(list_out) = handle_command("/resume", &ctx).await.unwrap() else {
+            panic!("expected Print");
+        };
+        assert!(list_out.contains(&id1), "listing must include full id1: {list_out}");
+        assert!(list_out.contains(&id2), "listing must include full id2: {list_out}");
+
+        let CommandResult::Print(resumed) =
+            handle_command(&format!("/resume {id1}"), &ctx).await.unwrap()
+        else {
+            panic!("expected Print");
+        };
+        assert!(resumed.contains("Resumed"), "must resume unambiguously by full id: {resumed}");
+        assert_eq!(ctx.history.lock()[0]["content"], "first session msg");
+    }
+
+    #[tokio::test]
+    async fn clear_detaches_active_session_so_next_turn_does_not_overwrite_prior_chat() {
+        let (mut ctx, dir) = min_ctx();
+        let mut store = SessionStore::new(dir.path().to_path_buf());
+        let old_id = store.create().id.clone();
+        store.save(
+            &[serde_json::json!({"role": "user", "content": "old topic"})],
+            None,
+            None,
+        );
+        store.auto_title(&[serde_json::json!({"role": "user", "content": "old topic"})]);
+        ctx.history.lock().push(serde_json::json!({"role": "user", "content": "old topic"}));
+        ctx.sessions = Some(Arc::new(Mutex::new(store)));
+
+        handle_command("/clear", &ctx).await.unwrap();
+        assert!(ctx.history.lock().is_empty());
+
+        let mut s = ctx.sessions.as_ref().unwrap().lock();
+        assert!(
+            s.current_id().is_none(),
+            "/clear must detach active session so next turn starts fresh"
+        );
+        // Saving a new message must allocate a brand-new session id rather than
+        // overwriting the old session or reusing its title.
+        s.save(
+            &[serde_json::json!({"role": "user", "content": "fresh topic"})],
+            None,
+            None,
+        );
+        s.auto_title(&[serde_json::json!({"role": "user", "content": "fresh topic"})]);
+        assert_ne!(s.current_id().as_deref(), Some(old_id.as_str()));
+        assert_eq!(
+            s.current.as_ref().and_then(|r| r.title.as_deref()),
+            Some("fresh topic")
+        );
     }
 }

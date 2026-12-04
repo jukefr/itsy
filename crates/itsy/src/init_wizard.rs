@@ -188,16 +188,32 @@ pub fn detect_model_hints(model_name: &str) -> ModelHints {
 
 fn run_async<F, T>(fut: F) -> Option<T>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
 {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        Some(tokio::task::block_in_place(|| handle.block_on(fut)))
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        Some(rt.block_on(fut))
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        Ok(_) => std::thread::scope(|s| {
+            s.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                Some(rt.block_on(fut))
+            })
+            .join()
+            .ok()
+            .flatten()
+        }),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            Some(rt.block_on(fut))
+        }
     }
 }
 
@@ -820,5 +836,13 @@ mod tests {
         // CodeLlama matches "llama" first due to iteration order — pin that.
         assert_eq!(detect_model_hints("CodeLlama-13b").family.as_deref(), Some("llama"));
         assert!(detect_model_hints("brand-new-unknown-model").family.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_async_does_not_panic_on_current_thread_runtime() {
+        let msg = String::from("ok-from-current-thread");
+        let borrowed = msg.as_str();
+        let val = run_async(async move { borrowed.len() });
+        assert_eq!(val, Some(msg.len()));
     }
 }

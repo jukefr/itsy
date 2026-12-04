@@ -157,6 +157,8 @@ pub fn apply_thinking_budget_for_provider(
         body_obj.insert("reasoning_effort".to_string(), json!(effort));
     } else if is_reasoning_model && disable && is_ollama {
         body_obj.insert("reasoning_effort".to_string(), json!("none"));
+    } else if disable {
+        body_obj.remove("reasoning_effort");
     }
 
     // Qwen / llama.cpp local-only fields. Inserted under
@@ -170,12 +172,16 @@ pub fn apply_thinking_budget_for_provider(
             .or_insert_with(|| json!({}));
         if let Some(kwargs_obj) = kwargs.as_object_mut() {
             kwargs_obj.insert("enable_thinking".to_string(), json!(!disable));
-            if !disable {
+            if disable {
+                kwargs_obj.remove("thinking_budget");
+            } else {
                 kwargs_obj.insert("thinking_budget".to_string(), json!(tokens));
             }
         }
         body_obj.insert("enable_thinking".to_string(), json!(!disable));
-        if !disable {
+        if disable {
+            body_obj.remove("thinking_budget_tokens");
+        } else {
             body_obj.insert("thinking_budget_tokens".to_string(), json!(tokens));
         }
     }
@@ -345,5 +351,32 @@ mod tests {
         );
         assert_eq!(body["reasoning_effort"], "none");
         assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn disabling_thinking_strips_stale_effort_and_budget_fields() {
+        // Local llama.cpp reasoning model: first enable, then disable (retry path).
+        let mut local_body = json!({ "model": "qwen3-30b" });
+        apply_thinking_budget(&mut local_body, "http://localhost:8080/v1", 1024, false);
+        assert_eq!(local_body["reasoning_effort"], "medium");
+        assert_eq!(local_body["thinking_budget_tokens"], 1024);
+        assert_eq!(local_body["chat_template_kwargs"]["thinking_budget"], 1024);
+
+        apply_thinking_budget(&mut local_body, "http://localhost:8080/v1", 1024, true);
+        assert!(local_body.get("reasoning_effort").is_none(), "stale reasoning_effort leaked: {local_body}");
+        assert!(local_body.get("thinking_budget_tokens").is_none(), "stale thinking_budget_tokens leaked: {local_body}");
+        assert!(
+            local_body["chat_template_kwargs"].get("thinking_budget").is_none(),
+            "stale chat_template_kwargs.thinking_budget leaked: {local_body}"
+        );
+        assert_eq!(local_body["enable_thinking"], false);
+        assert_eq!(local_body["chat_template_kwargs"]["enable_thinking"], false);
+
+        // OpenAI cloud reasoning model: disable removes reasoning_effort.
+        let mut cloud_body = json!({ "model": "o3-mini" });
+        apply_thinking_budget(&mut cloud_body, "https://api.openai.com/v1", 2000, false);
+        assert_eq!(cloud_body["reasoning_effort"], "medium");
+        apply_thinking_budget(&mut cloud_body, "https://api.openai.com/v1", 2000, true);
+        assert!(cloud_body.get("reasoning_effort").is_none(), "stale cloud reasoning_effort leaked: {cloud_body}");
     }
 }

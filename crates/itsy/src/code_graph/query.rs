@@ -46,11 +46,11 @@ pub fn search_graph(
     if trimmed.is_empty() {
         return Ok(vec![]);
     }
-    let Some(fts_query) = sanitize_fts_query(trimmed) else {
-        return Ok(vec![]);
-    };
-
     let cap = std::cmp::min(10u32, (max_tokens / 200).max(1));
+
+    let Some(fts_query) = sanitize_fts_query(trimmed) else {
+        return like_fallback(conn, trimmed, cap);
+    };
 
     let mut stmt = conn.prepare(
         "SELECT s.name, s.kind, s.file, s.line, s.signature, s.snippet, r.name AS repo
@@ -313,4 +313,55 @@ fn like_fallback(conn: &Connection, query: &str, cap: u32) -> Result<Vec<SymbolH
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_graph::db;
+
+    fn seed_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO repos (name, path, indexed_at, file_count, symbol_count, languages)
+             VALUES ('demo', '/tmp/demo', '2026-01-01T00:00:00Z', 1, 2, '[\"rust\"]')",
+            [],
+        )
+        .unwrap();
+        let repo_id: i64 = conn
+            .query_row("SELECT id FROM repos WHERE name = 'demo'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (repo_id, name, kind, file, line, signature, language, snippet)
+             VALUES (?1, 'f', 'function', 'src/lib.rs', 1, 'fn f(x: i32) -> i32', 'rust', 'fn f(x: i32) -> i32 { x }')",
+            params![repo_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO symbols (repo_id, name, kind, file, line, signature, language, snippet)
+             VALUES (?1, 'a-b', 'function', 'src/lib.rs', 5, 'fn a-b()', 'rust', 'fn a-b() {}')",
+            params![repo_id],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn search_graph_falls_back_to_like_for_short_and_symbol_queries() {
+        let conn = seed_db();
+        // 1-char query causes sanitize_fts_query -> None; must still match via like_fallback.
+        let hits = search_graph(&conn, "f", 2000).unwrap();
+        assert!(
+            hits.iter().any(|h| h.name == "f"),
+            "1-char query must fall back to LIKE search; got {hits:?}"
+        );
+
+        // Symbol-separated short terms (`a-b` splits into 1-char tokens `a`, `b` -> None).
+        let hits2 = search_graph(&conn, "a-b", 2000).unwrap();
+        assert!(
+            hits2.iter().any(|h| h.name == "a-b"),
+            "hyphenated 1-char query must fall back to LIKE search; got {hits2:?}"
+        );
+    }
 }

@@ -110,7 +110,12 @@ pub fn truncate_short(s: &str, n: usize) -> String {
 
 pub async fn execute_tool(name: &str, mut args: Value, ctx: &ExecCtx<'_>) -> Value {
     sanitize_args(&mut args);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workdir = ctx.snapshot_manager.workdir();
+    let cwd = if !workdir.as_os_str().is_empty() {
+        workdir.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    };
     match name {
         "read_file" => exec_read_file_with_ctx(&args, &cwd, Some(ctx)).await,
         "read_original" => exec_read_original_with_ctx(&args, &cwd, Some(ctx)).await,
@@ -141,7 +146,7 @@ pub async fn execute_tool(name: &str, mut args: Value, ctx: &ExecCtx<'_>) -> Val
             if let Some(mcp) = &ctx.mcp_client {
                 if mcp.is_mcp_tool(name) {
                     return match mcp.call_tool(name, args).await {
-                        Ok(v) => json!({"result": v}),
+                        Ok(v) => v,
                         Err(e) => json!({"error": e.to_string()}),
                     };
                 }
@@ -196,9 +201,9 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
             s.saturating_add(lim).saturating_sub(1)
         })
     });
-    let start = start_opt.map(|n| n.saturating_sub(1) as usize).unwrap_or(0);
-    let end = end_opt.map(|n| n as usize).unwrap_or(total);
-    let slice = &lines[start.min(total)..end.min(total)];
+    let start = start_opt.map(|n| n.saturating_sub(1) as usize).unwrap_or(0).min(total);
+    let end = end_opt.map(|n| n as usize).unwrap_or(total).min(total).max(start);
+    let slice = &lines[start..end];
     let safe_slice: Vec<String> = slice.iter().map(|l| sanitize_tool_output(l)).collect();
     let numbered: String = safe_slice
         .iter()
@@ -513,17 +518,28 @@ fn has_blocking_server_loop(content: &str) -> bool {
     false
 }
 
-async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
+async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "bash: command missing"});
     };
     let command = rtk_rewrite(command);
 
-    let blocking = regex::Regex::new(r"(?i)^(node|python|python3|ruby|php|go run|deno run|bun run)\s+.*\b(server\.(js|py|rb|php|ts)|app\.(js|py|rb|php|ts))\b").expect("valid regex literal");
-    let explicit = regex::Regex::new(r"(?i)\b(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(http\.server|flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger)\b").expect("valid regex literal");
+    static BLOCKING_SERVER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)^(node|python|python3|ruby|php|go run|deno run|bun run)\s+.*\b(server\.(js|py|rb|php|ts)|app\.(js|py|rb|php|ts))\b")
+            .expect("valid regex literal")
+    });
+    static EXPLICIT_SERVER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)\b(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(http\.server|flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger)\b")
+            .expect("valid regex literal")
+    });
+    static SCRIPT_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#)
+            .expect("valid regex literal")
+    });
+
     let is_bg_or_timed = command_is_backgrounded_or_timed(&command);
     if !is_bg_or_timed
-        && (blocking.is_match(&command) || explicit.is_match(&command))
+        && (BLOCKING_SERVER_RE.is_match(&command) || EXPLICIT_SERVER_RE.is_match(&command))
         && !command.contains("--check")
         && !command.contains("--version")
         && !command.contains("--help")
@@ -537,8 +553,7 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
         });
     }
     // Interactive-stdin and blocking-server-loop guard on target scripts
-    let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#).expect("valid regex literal");
-    if let Some(caps) = script_re.captures(&command) {
+    if let Some(caps) = SCRIPT_RE.captures(&command) {
         let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
         let target_rel = caps[2].to_string();
         let target = cwd.join(&target_rel);
@@ -577,17 +592,18 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
             ..Default::default()
         });
         let result = shell.run(&command).await;
+        if let Some(ref m) = marker {
+            record_bash_mutations_async(m.0.clone(), cwd.to_path_buf(), Some(ctx.read_tracker)).await;
+        }
         let max_output = if crate::settings::get().detected_window < 64_000 { 1500 } else { 3000 };
         let trimmed = trim_output(&result.stdout, max_output);
         if result.timed_out {
-            if let Some(ref m) = marker { let _ = fs::remove_file(m); }
             return json!({
                 "result": format_bash_timeout_output(&trimmed),
                 "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
                 "command": command,
             });
         }
-        if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
         if let Some(err) = result.error {
             return json!({"result": trimmed, "error": err, "command": command});
         }
@@ -610,10 +626,16 @@ async fn exec_bash(args: &Value, cwd: &Path, _ctx: &ExecCtx<'_>) -> Value {
         return json!({"result": if trimmed.is_empty() { "(no output)".to_string() } else { trimmed }, "command": command});
     }
 
-    // Fallback: one-shot with enforced timeout
+    // Fallback: one-shot with enforced timeout (run off the async reactor thread).
     let timeout = std::time::Duration::from_secs(bash_timeout_secs);
-    let output = run_shell_with_timeout(&command, cwd, timeout);
-    if let Some(ref m) = marker { record_bash_mutations(m, cwd); let _ = fs::remove_file(m); }
+    let cmd_owned = command.clone();
+    let cwd_owned = cwd.to_path_buf();
+    let output = tokio::task::spawn_blocking(move || run_shell_with_timeout(&cmd_owned, &cwd_owned, timeout))
+        .await
+        .unwrap_or_else(|e| Err((e.to_string(), -1)));
+    if let Some(ref m) = marker {
+        record_bash_mutations_async(m.0.clone(), cwd.to_path_buf(), Some(ctx.read_tracker)).await;
+    }
     match output {
         Ok(combined) => {
             let trimmed = trim_output(&sanitize_tool_output(&combined), 3000);
@@ -702,19 +724,22 @@ fn rtk_rewrite(command: &str) -> String {
     if trimmed.starts_with("rtk ") {
         return command.to_string();
     }
-    let rewrites = [
-        r"^git\s+(status|log|diff|add|commit|push|pull|fetch|branch|show)\b",
-        r"^(cargo\s+test|jest|vitest|pytest|go\s+test|npm\s+test|yarn\s+test|pnpm\s+test|rake\s+test|rspec)\b",
-        r"^(cargo\s+build|cargo\s+clippy|tsc\b|eslint|ruff\s+check|golangci-lint|rubocop)\b",
-        r"^(ls|find\s|grep\s|rg\s)",
-        r"^docker\s+(ps|images|logs|compose\s+ps)\b",
-        r"^kubectl\s+(get\s+pods|logs|get\s+services)\b",
-        r"^(npm\s+list|pnpm\s+list|yarn\s+list)\b",
-    ];
-    for pat in rewrites {
-        if regex::Regex::new(pat).map(|r| r.is_match(trimmed)).unwrap_or(false) {
-            return format!("rtk {trimmed}");
-        }
+    static REWRITES: once_cell::sync::Lazy<Vec<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        [
+            r"^git\s+(status|log|diff|add|commit|push|pull|fetch|branch|show)\b",
+            r"^(cargo\s+test|jest|vitest|pytest|go\s+test|npm\s+test|yarn\s+test|pnpm\s+test|rake\s+test|rspec)\b",
+            r"^(cargo\s+build|cargo\s+clippy|tsc\b|eslint|ruff\s+check|golangci-lint|rubocop)\b",
+            r"^(ls|find\s|grep\s|rg\s)",
+            r"^docker\s+(ps|images|logs|compose\s+ps)\b",
+            r"^kubectl\s+(get\s+pods|logs|get\s+services)\b",
+            r"^(npm\s+list|pnpm\s+list|yarn\s+list)\b",
+        ]
+        .iter()
+        .map(|p| regex::Regex::new(p).expect("valid regex literal"))
+        .collect()
+    });
+    if REWRITES.iter().any(|r| r.is_match(trimmed)) {
+        return format!("rtk {trimmed}");
     }
     command.to_string()
 }
@@ -744,7 +769,7 @@ async fn exec_search(args: &Value, cwd: &Path) -> Value {
         build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
         escape_shell_arg(&safe_path),
     );
-    let out = run_shell(&cmd, cwd);
+    let out = run_shell_async(cmd, cwd.to_path_buf()).await;
     json!({"result": truncate(&sanitize_tool_output(&out.unwrap_or_else(|_| "No matches found.".into())), 3000)})
 }
 
@@ -761,7 +786,7 @@ async fn exec_find_files(args: &Value, cwd: &Path) -> Value {
         escape_shell_arg("--glob=!node_modules"),
         escape_shell_arg("--glob=!.git"),
     );
-    match run_shell(&cmd, cwd) {
+    match run_shell_async(cmd, cwd.to_path_buf()).await {
         Ok(output) => {
             let files: Vec<&str> = output.lines().take(30).filter(|l| !l.is_empty()).collect();
             if files.is_empty() {
@@ -859,7 +884,9 @@ async fn exec_graph_search(args: &Value, ctx: &ExecCtx<'_>, cwd: &Path) -> Value
         }
     }
     let cmd = build_command("rg", &["--line-number", "--max-count", "5", "-e"], &[query]) + " -- .";
-    let out = run_shell(&cmd, cwd).unwrap_or_else(|_| "No matches found in code graph or files.".into());
+    let out = run_shell_async(cmd, cwd.to_path_buf())
+        .await
+        .unwrap_or_else(|_| "No matches found in code graph or files.".into());
     json!({"result": truncate(&sanitize_tool_output(&out), 3000)})
 }
 
@@ -908,12 +935,14 @@ async fn exec_explain_symbol(args: &Value, ctx: &ExecCtx<'_>, cwd: &Path) -> Val
             }
         }
     }
-    let sym_re = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_:.$-]*$").expect("valid regex literal");
-    if !sym_re.is_match(symbol) {
+    static SYM_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_:.$-]*$").expect("valid regex literal")
+    });
+    if !SYM_RE.is_match(symbol) {
         return json!({"result": format!("Symbol \"{symbol}\" is not a valid identifier.")});
     }
     let cmd = format!("rg --line-number {} . --max-count 10", escape_shell_arg(&format!(r"\b{symbol}\b")));
-    let out = run_shell(&cmd, cwd).unwrap_or_default();
+    let out = run_shell_async(cmd, cwd.to_path_buf()).await.unwrap_or_default();
     json!({"result": sanitize_tool_output(&format!("References to {symbol}:\n{}", truncate(&out, 2000)))})
 }
 
@@ -1107,6 +1136,10 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
     }
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(content.clone()));
+    let line_num = content
+        .find(&eff_old)
+        .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
+        .unwrap_or(1);
     let new_content = content.replacen(&eff_old, &eff_new, 1);
     if let Err(e) = fs::write(&safe.full_path, &new_content) {
         return json!({"error": e.to_string()});
@@ -1117,8 +1150,6 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     }
     get_file_state_tracker().record_write_with_original(&safe.full_path, Some(&content), &new_content);
     get_read_tracker().record_write(&safe.full_path, cwd);
-    let prefix = new_content.split(&eff_new).next().unwrap_or("");
-    let line_num = prefix.split('\n').count();
     if let Some(fs_tui) = ctx.and_then(|c| c.fullscreen.as_ref()) {
         fs_tui.add_diff(path, &eff_old, &eff_new, line_num as u32);
     }
@@ -1168,11 +1199,16 @@ async fn exec_create_and_run_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
             output.push_str("\n⚠ File contains interactive input calls. Skipping execution.");
             return json!({"result": output, "action": "Created", "path": path, "lines": lines});
         }
-        match run_shell(cmd, cwd) {
-            Ok(out) => output.push_str(&format!("\n$ {cmd}\n{}", truncate(&out, 2000))),
+        let safe_cmd = sanitize_tool_output(cmd);
+        match run_shell_async(cmd.to_string(), cwd.to_path_buf()).await {
+            Ok(out) => {
+                let clean = sanitize_tool_output(&out);
+                output.push_str(&format!("\n$ {safe_cmd}\n{}", truncate(&clean, 2000)));
+            }
             Err(e) => {
                 cmd_error = true;
-                output.push_str(&format!("\n$ {cmd}\nFAILED:\n{}", truncate(&e, 2000)));
+                let clean = sanitize_tool_output(&e);
+                output.push_str(&format!("\n$ {safe_cmd}\nFAILED:\n{}", truncate(&clean, 2000)));
             }
         }
     }
@@ -1191,7 +1227,7 @@ async fn exec_find_and_read(args: &Value, cwd: &Path) -> Value {
         escape_shell_arg("--glob=!node_modules"),
         escape_shell_arg("--glob=!.git"),
     );
-    let found = match run_shell(&cmd, cwd) {
+    let found = match run_shell_async(cmd, cwd.to_path_buf()).await {
         Ok(s) => s,
         Err(_) => return json!({"result": format!("No files found matching: {pattern}")}),
     };
@@ -1236,7 +1272,7 @@ async fn exec_search_and_read(args: &Value, cwd: &Path) -> Value {
         escape_shell_arg("--glob=!node_modules"),
         escape_shell_arg("--glob=!.git"),
     );
-    let out = run_shell(&cmd, cwd).unwrap_or_default();
+    let out = run_shell_async(cmd, cwd.to_path_buf()).await.unwrap_or_default();
     let clean = sanitize_tool_output(&out);
     let result = if clean.trim().is_empty() {
         "No matches.".to_string()
@@ -1250,8 +1286,11 @@ async fn exec_run(args: &Value, cwd: &Path) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "run: command missing"});
     };
-    let script_re = regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#).expect("valid regex literal");
-    if let Some(caps) = script_re.captures(command) {
+    static RUN_SCRIPT_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#)
+            .expect("valid regex literal")
+    });
+    if let Some(caps) = RUN_SCRIPT_RE.captures(command) {
         let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
         let target = cwd.join(&caps[2]);
         if target.exists() && !command_supplies_stdin(command, match_start) {
@@ -1262,10 +1301,20 @@ async fn exec_run(args: &Value, cwd: &Path) -> Value {
             }
         }
     }
-    let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30);
-    match run_shell_with_timeout(command, cwd, std::time::Duration::from_secs(timeout)) {
+    let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(30).max(1);
+    let cmd_owned = command.to_string();
+    let cwd_owned = cwd.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || {
+        run_shell_with_timeout(&cmd_owned, &cwd_owned, std::time::Duration::from_secs(timeout))
+    })
+    .await
+    .unwrap_or_else(|e| Err((e.to_string(), -1)));
+    match res {
         Ok(out) => json!({"result": truncate(&sanitize_tool_output(&out), 3000), "command": command}),
-        Err((out, code)) => json!({"result": format!("EXIT {code}: {}", truncate(&out, 2500)), "error": format!("Exit {code}"), "command": command}),
+        Err((out, code)) => {
+            let clean = sanitize_tool_output(&out);
+            json!({"result": format!("EXIT {code}: {}", truncate(&clean, 2500)), "error": format!("Exit {code}"), "command": command})
+        }
     }
 }
 
@@ -1351,51 +1400,124 @@ async fn exec_web_fetch(args: &Value) -> Value {
 
 // ─── Bash write detection ───────────────────────────────────────────────────
 
+/// RAII guard that removes the temporary bash watch marker on drop, even if
+/// the enclosing async future is cancelled or returns early.
+struct BashMarkerGuard(PathBuf);
+
+impl Drop for BashMarkerGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Touch a temp marker file, run `f`, then use `find -newer marker` to discover
 /// every file the bash command actually modified — regardless of how it did so.
-/// Returns the marker path; caller must clean it up.
-fn create_bash_marker() -> Option<PathBuf> {
+fn create_bash_marker() -> Option<BashMarkerGuard> {
     let mut builder = tempfile::Builder::new();
     let f = builder.prefix(".itsy-watch-").tempfile().ok()?;
     let (_, path) = f.keep().ok()?;
-    Some(path)
+    Some(BashMarkerGuard(path))
 }
 
 /// After a bash command completes, find all files newer than `marker` under `cwd`
-/// and mark them dirty in the read tracker so subsequent patch/write_file calls
-/// know a re-read is required.
-fn record_bash_mutations(marker: &Path, cwd: &Path) {
-    let out = Command::new("find")
-        .args([
-            cwd.as_os_str(),
-            std::ffi::OsStr::new("-newer"),
-            marker.as_os_str(),
-            std::ffi::OsStr::new("-not"),
-            std::ffi::OsStr::new("-path"),
-            std::ffi::OsStr::new("*/.git/*"),
-            std::ffi::OsStr::new("-not"),
-            std::ffi::OsStr::new("-path"),
-            std::ffi::OsStr::new("*/node_modules/*"),
-            std::ffi::OsStr::new("-type"),
-            std::ffi::OsStr::new("f"),
-        ])
-        .output();
-    if let Ok(out) = out {
-        let tracker = get_read_tracker();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let line = line.trim();
-            if !line.is_empty() {
-                tracker.record_write(Path::new(line), cwd);
-            }
+/// (pruning `.git`, `node_modules`, and `target`) on a blocking thread and mark
+/// them dirty in the read tracker so subsequent patch/write_file calls know a
+/// re-read is required.
+async fn record_bash_mutations_async(
+    marker: PathBuf,
+    cwd: PathBuf,
+    ctx_tracker: Option<&crate::tools_impl::read_tracker::ReadTracker>,
+) {
+    let cwd_for_find = cwd.clone();
+    let paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        let out = Command::new("find")
+            .args([
+                cwd_for_find.as_os_str(),
+                std::ffi::OsStr::new("("),
+                std::ffi::OsStr::new("-name"),
+                std::ffi::OsStr::new(".git"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-name"),
+                std::ffi::OsStr::new("node_modules"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-name"),
+                std::ffi::OsStr::new("target"),
+                std::ffi::OsStr::new(")"),
+                std::ffi::OsStr::new("-prune"),
+                std::ffi::OsStr::new("-o"),
+                std::ffi::OsStr::new("-type"),
+                std::ffi::OsStr::new("f"),
+                std::ffi::OsStr::new("-newer"),
+                marker.as_os_str(),
+                std::ffi::OsStr::new("-print"),
+            ])
+            .output();
+        match out {
+            Ok(out) => String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+            Err(_) => Vec::new(),
         }
+    })
+    .await
+    .unwrap_or_default();
+
+    let tracker = get_read_tracker();
+    for p in paths {
+        if let Some(ct) = ctx_tracker {
+            ct.record_write(&p, &cwd);
+        }
+        tracker.record_write(&p, &cwd);
     }
 }
 
 // ─── Shell helpers ──────────────────────────────────────────────────────────
 
+fn kill_std_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 0 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let _ = child.kill();
+}
+
+async fn run_shell_async(cmd: String, cwd: PathBuf) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || run_shell(&cmd, &cwd))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
 fn run_shell(cmd: &str, cwd: &Path) -> Result<String, String> {
     let secs = crate::settings::get().bash_timeout.max(1) as u64;
     run_shell_with_timeout(cmd, cwd, std::time::Duration::from_secs(secs)).map_err(|(out, _)| out)
+}
+
+const MAX_SHELL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_pipe_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(out.len());
+                if rem > 0 {
+                    out.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn run_shell_with_timeout(
@@ -1403,7 +1525,6 @@ fn run_shell_with_timeout(
     cwd: &Path,
     timeout: std::time::Duration,
 ) -> Result<String, (String, i32)> {
-    use std::io::Read;
     use std::process::Stdio;
 
     let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
@@ -1411,39 +1532,40 @@ fn run_shell_with_timeout(
     } else {
         ("bash", vec!["-c", cmd])
     };
-    let mut child = match Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return Err((e.to_string(), -1)),
     };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|p| read_pipe_capped(p, MAX_SHELL_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|p| read_pipe_capped(p, MAX_SHELL_OUTPUT_BYTES))
+            .unwrap_or_default()
     });
 
     let start = std::time::Instant::now();
     loop {
         if start.elapsed() >= timeout {
-            let _ = child.kill();
+            kill_std_child_tree(&mut child);
             let _ = child.wait();
             let out_bytes = out_handle.join().unwrap_or_default();
             let err_bytes = err_handle.join().unwrap_or_default();
@@ -1465,7 +1587,7 @@ fn run_shell_with_timeout(
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(e) => {
-                let _ = child.kill();
+                kill_std_child_tree(&mut child);
                 let _ = child.wait();
                 return Err((e.to_string(), -1));
             }
@@ -2199,5 +2321,118 @@ mod tests {
         assert!(err.contains("healthrhythms.com)"), "must show diverging tail of file line: {err}");
         assert!(err.contains("healthrhythm\""), "must show diverging tail of old_str: {err}");
         assert!(!err.contains("write_file"), "must not suggest write_file for pre-existing files: {err}");
+    }
+
+    #[tokio::test]
+    async fn read_file_handles_inverted_or_zero_line_ranges_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "line 1\nline 2\nline 3\n").unwrap();
+
+        let r1 = exec_read_file(
+            &json!({"path": file.to_str().unwrap(), "start_line": 10, "end_line": 2}),
+            dir.path(),
+        )
+        .await;
+        assert!(r1.get("error").is_none(), "inverted range must not panic or error: {r1}");
+
+        let r2 = exec_read_file(
+            &json!({"path": file.to_str().unwrap(), "start_line": 2, "end_line": 0}),
+            dir.path(),
+        )
+        .await;
+        assert!(r2.get("error").is_none(), "end_line=0 must not panic or error: {r2}");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_reports_exact_line_for_deletions_and_duplicate_new_str() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lines.txt");
+        std::fs::write(&file, "dup\nl2\nl3\ntarget\nl5\n").unwrap();
+
+        // Replace line 4 with "dup" (which already appears on line 1): must report line 4, not 1.
+        let r1 = exec_read_and_patch(
+            &json!({"path": file.to_str().unwrap(), "old_str": "target", "new_str": "dup"}),
+            dir.path(),
+        )
+        .await;
+        assert_eq!(r1["line"], 4, "must report matched line 4, not earlier occurrence: {r1}");
+
+        // Delete line 5 (new_str == ""): must report line 5, not line 1.
+        let r2 = exec_read_and_patch(
+            &json!({"path": file.to_str().unwrap(), "old_str": "l5", "new_str": ""}),
+            dir.path(),
+        )
+        .await;
+        assert_eq!(r2["line"], 5, "deletion must report matched line 5, not 1: {r2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_with_timeout_kills_grandchild_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        // Spawn a background grandchild inheriting stdout/stderr; without process-group
+        // killing, waiting on reader threads would block for the full 15s sleep.
+        let res = run_shell_with_timeout(
+            "sleep 15 & echo started; wait",
+            dir.path(),
+            std::time::Duration::from_millis(250),
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(3), "timeout hung on grandchild: {elapsed:?}");
+        let (out, code) = res.expect_err("command must time out");
+        assert_eq!(code, 124);
+        assert!(out.contains("started"), "partial stdout before timeout should be kept: {out:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_and_run_sanitizes_ansi_and_secrets_in_command_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("emit.sh");
+        let res = exec_create_and_run(
+            &json!({
+                "path": script.to_str().unwrap(),
+                "content": "#!/bin/sh\necho 'ok'\n",
+                "command": "printf '\\033[31mred\\033[0m sk-1234567890abcdefghijklmnop\\n'"
+            }),
+            dir.path(),
+        )
+        .await;
+        let out = res["result"].as_str().unwrap_or("");
+        assert!(!out.contains('\x1b'), "ANSI escapes must be stripped: {out:?}");
+        assert!(
+            !out.contains("sk-1234567890abcdefghijklmnop"),
+            "secrets in create_and_run output must be redacted: {out:?}"
+        );
+        assert!(out.contains("REDACTED"), "expected redaction marker in: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn execute_tool_uses_ctx_snapshot_manager_workdir_for_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("workspace_only.txt"), "hello from custom cwd\n").unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+        let res = execute_tool("read_file", json!({"path": "workspace_only.txt"}), &ctx).await;
+        assert!(
+            res.get("error").is_none(),
+            "execute_tool must resolve relative paths against ctx.snapshot_manager.workdir(); got {res:?}"
+        );
+        assert!(
+            res["result"].as_str().unwrap_or("").contains("hello from custom cwd"),
+            "expected file contents from custom workdir; got {res:?}"
+        );
     }
 }

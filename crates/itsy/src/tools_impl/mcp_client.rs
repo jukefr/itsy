@@ -19,6 +19,11 @@ pub fn set_mcp_server_mode(enabled: bool) {
     MCP_SERVER_MODE.store(enabled, Ordering::SeqCst);
 }
 
+/// True when the current process is acting as an `--mcp` JSON-RPC server over stdio.
+pub fn is_mcp_server_mode() -> bool {
+    MCP_SERVER_MODE.load(Ordering::SeqCst)
+}
+
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -98,6 +103,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 struct Inner {
     proc: Option<Child>,
     pending: PendingMap,
+    reader_closed: Arc<AtomicBool>,
     tools: Vec<McpToolDef>,
     resources: Vec<McpResource>,
     prompts: Vec<McpPrompt>,
@@ -118,6 +124,7 @@ impl McpClient {
             inner: Mutex::new(Inner {
                 proc: None,
                 pending: Arc::new(Mutex::new(HashMap::new())),
+                reader_closed: Arc::new(AtomicBool::new(true)),
                 tools: Vec::new(),
                 resources: Vec::new(),
                 prompts: Vec::new(),
@@ -192,6 +199,8 @@ impl McpClient {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .env_clear();
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in &env_map {
             cmd.env(k, v);
         }
@@ -199,7 +208,10 @@ impl McpClient {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let pending = self.inner.lock().pending.clone();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let reader_closed = Arc::new(AtomicBool::new(false));
+        let reader_pending = Arc::clone(&pending);
+        let reader_closed_task = Arc::clone(&reader_closed);
 
         // Shared line demuxer: every line is parsed and dispatched to the
         // matching waiter by id. Unknown lines are dropped silently.
@@ -208,7 +220,7 @@ impl McpClient {
             while let Ok(Some(line)) = reader.next_line().await {
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(id) = v.get("id").and_then(|n| n.as_u64()) {
-                    let waiter = pending.lock().remove(&id);
+                    let waiter = reader_pending.lock().remove(&id);
                     if let Some(tx) = waiter {
                         if v.get("error").is_some() {
                             // Surface errors as Null result; callers see no result.
@@ -221,12 +233,19 @@ impl McpClient {
                 // Notifications (no id) are accepted but ignored — we don't
                 // yet route server->client requests like sampling/createMessage.
             }
+            // Server exited or closed stdout: mark closed and wake all pending
+            // callers immediately instead of letting them hang until timeout.
+            let mut p = reader_pending.lock();
+            reader_closed_task.store(true, Ordering::SeqCst);
+            p.clear();
         });
 
         *self.stdin_tx.lock().await = Some(stdin);
         {
             let mut inner = self.inner.lock();
             inner.proc = Some(child);
+            inner.pending = pending;
+            inner.reader_closed = reader_closed;
             inner.connected = false;
         }
 
@@ -247,7 +266,7 @@ impl McpClient {
             .await;
 
         let Some(init_result) = init else {
-            self.disconnect();
+            self.disconnect_async().await;
             return Err(anyhow!("MCP initialize failed for {}", self.name));
         };
 
@@ -316,12 +335,20 @@ impl McpClient {
         let (tx, rx) = oneshot::channel();
         let (id, pending_map, request_line) = {
             let mut inner = self.inner.lock();
+            let pending_map = inner.pending.clone();
+            let reader_closed = inner.reader_closed.clone();
             let id = inner.next_id;
             inner.next_id += 1;
             let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
             let line = format!("{}\n", serde_json::to_string(&req).ok()?);
-            inner.pending.lock().insert(id, tx);
-            (id, inner.pending.clone(), line)
+            {
+                let mut p = pending_map.lock();
+                if reader_closed.load(Ordering::SeqCst) {
+                    return None;
+                }
+                p.insert(id, tx);
+            }
+            (id, pending_map, line)
         };
 
         {
@@ -371,7 +398,9 @@ impl McpClient {
                 continue;
             }
 
-            let result = self.call("tools/call", json!({"name": name, "arguments": args})).await;
+            let prefix = format!("mcp__{}__", self.name);
+            let wire_name = name.strip_prefix(&prefix).unwrap_or(name);
+            let result = self.call("tools/call", json!({"name": wire_name, "arguments": args})).await;
             if let Some(v) = result {
                 // Extract text content + isError flag, mirroring JS.
                 let content = v.get("content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
@@ -498,8 +527,13 @@ impl McpClient {
     }
 
     pub fn is_mcp_tool(&self, name: &str) -> bool {
+        let prefix = format!("mcp__{}__", self.name);
+        if let Some(stripped) = name.strip_prefix(&prefix) {
+            let tools = &self.inner.lock().tools;
+            return tools.is_empty() || tools.iter().any(|t| t.name == stripped);
+        }
         if name.starts_with("mcp__") {
-            return true;
+            return false;
         }
         self.inner.lock().tools.iter().any(|t| t.name == name)
     }
@@ -512,7 +546,7 @@ impl McpClient {
         let inner = self.inner.lock();
         McpStatus {
             name: self.name.clone(),
-            connected: inner.connected,
+            connected: inner.connected && !inner.reader_closed.load(Ordering::SeqCst),
             command: self.command.clone(),
             tools: inner.tools.iter().map(|t| t.name.clone()).collect(),
             resources: inner.resources.iter().map(|r| r.uri.clone()).collect(),
@@ -526,11 +560,15 @@ impl McpClient {
         let child_opt = {
             let mut inner = self.inner.lock();
             inner.connected = false;
-            inner.pending.lock().clear();
+            {
+                let mut p = inner.pending.lock();
+                inner.reader_closed.store(true, Ordering::SeqCst);
+                p.clear();
+            }
             inner.proc.take()
         };
         if let Some(mut child) = child_opt {
-            let _ = child.start_kill();
+            kill_mcp_child_group(&mut child);
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
     }
@@ -539,14 +577,38 @@ impl McpClient {
         if let Ok(mut guard) = self.stdin_tx.try_lock() {
             *guard = None;
         }
-        let mut inner = self.inner.lock();
-        if let Some(mut child) = inner.proc.take() {
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+        let child_opt = {
+            let mut inner = self.inner.lock();
+            inner.connected = false;
+            {
+                let mut p = inner.pending.lock();
+                inner.reader_closed.store(true, Ordering::SeqCst);
+                p.clear();
+            }
+            inner.proc.take()
+        };
+        if let Some(mut child) = child_opt {
+            kill_mcp_child_group(&mut child);
+            if child.try_wait().ok().flatten().is_none() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    });
+                }
+            }
         }
-        inner.connected = false;
-        inner.pending.lock().clear();
     }
+}
+
+fn kill_mcp_child_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
 }
 
 impl Drop for McpClient {
@@ -565,5 +627,86 @@ mod tests {
         assert!(McpClient::is_self_reference("/usr/local/bin/itsy", &["--classic".into(), "--mcp".into()]));
         assert!(!McpClient::is_self_reference("itsy", &["--version".into()]));
         assert!(!McpClient::is_self_reference("node", &["server.js".into(), "--mcp".into()]));
+    }
+
+    #[test]
+    fn is_mcp_tool_isolates_prefixes_per_server() {
+        let a = McpClient::new("alpha", "echo", Vec::new());
+        a.inner.lock().tools.push(McpToolDef {
+            name: "search".into(),
+            description: "desc".into(),
+            input_schema: Value::Null,
+        });
+        assert!(a.is_mcp_tool("mcp__alpha__search"));
+        assert!(a.is_mcp_tool("search"));
+        assert!(!a.is_mcp_tool("mcp__beta__search"), "must not claim another server's mcp__ tool");
+        assert!(!a.is_mcp_tool("mcp__alpha__unknown"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_tool_strips_server_prefix_on_the_wire() {
+        // Minimal stdio MCP echo server implemented with a short inline bash loop.
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{"tools":{}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"ping"}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s\n' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"called:%s"}]}}\n' "$id" "$tool"
+      ;;
+  esac
+done
+"#;
+        let client = McpClient::new("demo", "bash", vec!["-c".into(), script.into()]);
+        client.start().await.unwrap();
+        let defs = client.get_tool_defs();
+        assert_eq!(defs[0]["function"]["name"], "mcp__demo__ping");
+        let out = client.call_tool("mcp__demo__ping", json!({})).await.unwrap();
+        assert_eq!(out["result"], "called:ping", "wire tool name must have mcp__demo__ stripped");
+        client.disconnect_async().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_returns_promptly_when_server_exits_without_replying() {
+        // Server completes initialize, then exits immediately on the next request without replying.
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *)
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let client = McpClient::new("crasher", "bash", vec!["-c".into(), script.into()]);
+        client.start().await.unwrap();
+        let started = std::time::Instant::now();
+        let res = client.call("ping", json!({})).await;
+        assert!(res.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "in-flight call must fail immediately on stdout EOF, not wait 10s REQUEST_TIMEOUT; took {:?}",
+            started.elapsed()
+        );
+        // Subsequent call after EOF must also fail immediately, and status must reflect disconnected.
+        assert!(!client.status().connected, "status().connected must be false after server EOF");
+        let started2 = std::time::Instant::now();
+        assert!(client.call("ping", json!({})).await.is_none());
+        assert!(started2.elapsed() < Duration::from_secs(1));
+        client.disconnect_async().await;
     }
 }

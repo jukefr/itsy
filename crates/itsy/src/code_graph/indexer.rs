@@ -295,7 +295,11 @@ fn call_target_name(node: &Node, source: &str) -> Option<String> {
 fn slice_text<'a>(source: &'a str, node: &Node) -> Option<&'a str> {
     let start = node.start_byte();
     let end = node.end_byte();
-    if end > source.len() || start > end {
+    if end > source.len()
+        || start > end
+        || !source.is_char_boundary(start)
+        || !source.is_char_boundary(end)
+    {
         return None;
     }
     Some(&source[start..end])
@@ -305,7 +309,7 @@ fn slice_text<'a>(source: &'a str, node: &Node) -> Option<&'a str> {
 fn first_line_signature(source: &str, node: &Node) -> Option<String> {
     let start = node.start_byte();
     let end = node.end_byte().min(source.len());
-    if start >= end {
+    if start >= end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
         return None;
     }
     let chunk = &source[start..end];

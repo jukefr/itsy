@@ -16,9 +16,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -77,13 +77,13 @@ impl BootstrapDetector {
             return None;
         }
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock();
             if let Some(cached) = cache.as_ref() {
                 return cached.clone();
             }
         }
         let result = scan(&self.opts.workdir);
-        *self.cache.lock().unwrap() = Some(result.clone());
+        *self.cache.lock() = Some(result.clone());
         result
     }
 
@@ -102,7 +102,7 @@ impl BootstrapDetector {
     }
 
     pub fn invalidate(&self) {
-        *self.cache.lock().unwrap() = None;
+        *self.cache.lock() = None;
     }
 }
 
@@ -189,14 +189,14 @@ fn scan_node(cwd: &Path, parts: &mut BootstrapParts) {
         None => "Node".to_string(),
     });
 
-    parts.pm = Some(if exists(cwd, "pnpm-lock.yaml") {
-        "pnpm".into()
+    let pm: &str = if exists(cwd, "pnpm-lock.yaml") {
+        "pnpm"
     } else if exists(cwd, "yarn.lock") {
-        "yarn".into()
+        "yarn"
     } else {
-        "npm".into()
-    });
-    let pm = parts.pm.clone().unwrap();
+        "npm"
+    };
+    parts.pm = Some(pm.into());
 
     if let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) {
         if scripts.contains_key("build") {
@@ -288,13 +288,34 @@ fn scan_rust(cwd: &Path, parts: &mut BootstrapParts) {
     parts.build = Some("cargo build".into());
     parts.test = Some("cargo test".into());
     let cargo = read(cwd, "Cargo.toml");
-    static BIN_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)""#).expect("valid regex literal"));
-    if let Some(c) = BIN_RE.captures(&cargo) {
-        parts.entry = Some(format!("src/{}.rs", &c[1]));
-    } else if exists(cwd, "src/main.rs") {
+    if let Ok(doc) = toml::from_str::<toml::Value>(&cargo) {
+        if let Some(bins) = doc.get("bin").and_then(|v| v.as_array()) {
+            for bin in bins {
+                if let Some(path) = bin.get("path").and_then(|v| v.as_str()) {
+                    if cwd.join(path).is_file() {
+                        parts.entry = Some(path.to_string());
+                        return;
+                    }
+                }
+                if let Some(name) = bin.get("name").and_then(|v| v.as_str()) {
+                    for candidate in [
+                        format!("src/bin/{name}.rs"),
+                        format!("src/bin/{name}/main.rs"),
+                        "src/main.rs".to_string(),
+                        format!("src/{name}.rs"),
+                    ] {
+                        if cwd.join(&candidate).is_file() {
+                            parts.entry = Some(candidate);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cwd.join("src/main.rs").is_file() {
         parts.entry = Some("src/main.rs".into());
-    } else if exists(cwd, "src/lib.rs") {
+    } else if cwd.join("src/lib.rs").is_file() {
         parts.entry = Some("src/lib.rs".into());
     }
 }
@@ -586,5 +607,33 @@ mod tests {
         assert!(ctx.contains("Project:"));
         assert!(ctx.to_lowercase().contains("django"),
             "must report Django framework; got {ctx:?}");
+    }
+
+    #[test]
+    fn scan_rust_respects_explicit_bin_path_and_never_hallucinates_missing_file() {
+        // Explicit `path = "src/bin/mycli.rs"` must be used when present.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+        std::fs::write(dir.path().join("src/bin/mycli.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"mycli\"\npath = \"src/bin/mycli.rs\"\n",
+        )
+        .unwrap();
+        let res = scan(dir.path()).unwrap();
+        assert_eq!(res.parts.entry.as_deref(), Some("src/bin/mycli.rs"));
+
+        // When `[[bin]]` names a binary without an existing file, fall back to src/lib.rs
+        // rather than inventing a nonexistent `src/<name>.rs`.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir2.path().join("src")).unwrap();
+        std::fs::write(dir2.path().join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(
+            dir2.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"ghost\"\n",
+        )
+        .unwrap();
+        let res2 = scan(dir2.path()).unwrap();
+        assert_eq!(res2.parts.entry.as_deref(), Some("src/lib.rs"));
     }
 }
