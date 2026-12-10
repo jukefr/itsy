@@ -1,12 +1,12 @@
 # Terminal-Bench 2.1 benchmarks
 
-`itsy` is benchmarked against Harbor's [Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2) (`NovitaAI/tb21-code-debug`) using a local 9B model on Ollama with a 32k context window and sequential execution (`--n-concurrent 1`) so results reflect a single consumer GPU setup.
+`itsy` is benchmarked against Harbor's [Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2) datasets (`NovitaAI/tb21-code-debug`, `NovitaAI/tb21-file-recovery`, `NovitaAI/tb21-systems-security`, and `NovitaAI/tb21-data-science`) using a local 9B model on Ollama with a 32k context window and sequential execution (`--n-concurrent 1`) so results reflect a single consumer GPU setup.
 
 No task-specific prompts, command workarounds, or per-task tuning are used.
 
 ## Test environment
 
-- Agent binary: static `itsy v0.2.9` (`x86_64-unknown-linux-musl`; `v0.2.10` startup indexing bounds and `v0.2.11` Windows packaging and updater made no agent-loop changes)
+- Agent binary: static `itsy` (`x86_64-unknown-linux-musl`), compared across `v0.2.0`, `v0.2.7`, `v0.2.9`, and post-`v0.2.11` `main` (`1cba1e6`; `v0.2.10` startup indexing bounds and `v0.2.11` Windows packaging and updater made no agent-loop changes)
 - Model: `mimo-v2.6:latest` (9.0B Q4_K_M GGUF, 5.8 GiB VRAM)
 - Server: local Ollama (`OLLAMA_CONTEXT_LENGTH=32768`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `LLAMA_ARG_CACHE_RAM=0`)
 - Hardware: AMD Radeon RX 9070 / 9070 XT (16 GB VRAM, ROCm)
@@ -25,35 +25,53 @@ Runs 3 tasks x 1 attempt (120s per-trial cap) to catch runtime, tool, or protoco
 
 ## Release suite (5 difficulty tiers x 2 attempts)
 
-Runs 5 tasks spanning Easy to Hard x 2 attempts = 10 sequential trials (210s per-trial cap, 15m 44s total wall clock, 0 exceptions). Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/), and [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/).
+Runs 5 tasks spanning Easy to Hard x 2 attempts = 10 sequential trials (210s per-trial cap, 0 exceptions). Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/), and [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/).
 
 For context, the table includes published scores from [`Doorman11991/smallcode`](https://github.com/Doorman11991/smallcode) (5 attempts per task on Terminal-Bench 2.0 using a 4x larger 35B MoE model, `Qwen3.6-35B-A3B` IQ2_XXS). Because the models, dataset revisions, and attempt counts differ, treat the reference column as directional context rather than an apples-to-apples comparison.
 
-| Task | Difficulty | `itsy v0.2.0` (9B, 2x) | `itsy v0.2.7` (9B, 2x) | `itsy v0.2.9` (9B, 2x) | `v0.2.9` trial times | `smallcode` ref (35B, 5x) |
-| --- | --- | --- | --- | --- | --- | --- |
-| `fix-git` | Easy | 1/2 (50%) | **2/2 (100%)** | **2/2 (100%)** | 22.7s pass, 29.2s pass | 4/5 (80%) |
-| `git-leak-recovery` | Easy-Medium | 2/2 (100%) | 1/2 (50%) | **2/2 (100%)** | 12.8s pass, 15.1s pass | 5/5 (100%) |
-| `pypi-server` | Medium | 1/2 (50%) | **2/2 (100%)** | 1/2 (50%) | 81.5s pass, 210.1s timeout | 5/5 (100%) |
-| `cobol-modernization` | Medium-Hard | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 116.5s fail, 210.1s timeout | 4/5 (80%) |
-| `kv-store-grpc` | Hard | 2/2 (100%) | **2/2 (100%)** | **2/2 (100%)** | 22.3s pass, 42.2s pass | 2/5 (40%) |
-| **Overall** | | **6/10 (60.0%), Pass@2 80.0%** (24m 51s) | **7/10 (70.0%), Pass@2 80.0%** (24m 29s) | **7/10 (70.0%), Pass@2 80.0%** (15m 44s) | **0 exceptions** | **20/25 (80.0%)** |
+| Task | Difficulty | `v0.2.0` (9B, 2x) | `v0.2.7` (9B, 2x) | `v0.2.9` (9B, 2x) | `main` `1cba1e6` (9B, 2x) | `1cba1e6` trial times | `smallcode` ref (35B, 5x) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `fix-git` | Easy | 1/2 (50%) | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 37.8s pass, 47.9s pass | 4/5 (80%) |
+| `git-leak-recovery` | Easy-Medium | 2/2 (100%) | 1/2 (50%) | **2/2 (100%)** | **2/2 (100%)** | 93.9s pass, 23.8s pass | 5/5 (100%) |
+| `pypi-server` | Medium | 1/2 (50%) | **2/2 (100%)** | 1/2 (50%) | **2/2 (100%)** | 96.8s pass, 52.9s pass | 5/5 (100%) |
+| `cobol-modernization` | Medium-Hard | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 210.1s timeout, 210.1s timeout | 4/5 (80%) |
+| `kv-store-grpc` | Hard | 2/2 (100%) | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 50.0s pass, 29.7s pass | 2/5 (40%) |
+| **Overall** | | **6/10 (60.0%), Pass@2 80.0%** (24m 51s) | **7/10 (70.0%), Pass@2 80.0%** (24m 29s) | **7/10 (70.0%), Pass@2 80.0%** (15m 44s) | **8/10 (80.0%), Pass@2 80.0%** (17m 04s) | **0 exceptions** | **20/25 (80.0%)** |
 
-Total wall-clock time on the 10-trial release suite dropped from 24m 29s in `v0.2.7` to 15m 44s in `v0.2.9` (36% faster), with `git-leak-recovery` solving in 12.8s and 15.1s and `kv-store-grpc` solving in 22.3s and 42.2s.
+On post-`v0.2.11` `main` (`1cba1e6`), all four non-COBOL tiers passed 2/2 (8/10 overall, `+0.100` vs `v0.2.9`, 0 exceptions). Total wall-clock time remains roughly 30% faster than `v0.2.7` (17m 04s vs 24m 29s).
 
-## Broader 32-task sweep and timeout escalations
+## Full 89-task Terminal-Bench 2.1 sweep and timeout escalations
 
-During the `v0.2.9` benchmark cycle, all 27 remaining unseen tasks in `NovitaAI/tb21-code-debug` were also run at 300s to 360s, with selected timeouts escalated to 450s, 600s, and 720s to separate harness bugs from 9B model capability limits:
+All 89 unique tasks across all four Harbor Terminal-Bench 2.1 datasets have been exercised sequentially on local 9B `mimo-v2.6:latest` at 300s to 360s, with selected timeouts escalated to 450s, 600s, and 720s to separate `itsy` harness defects from 9B capability limits:
 
-- Additional unseen tasks passed on 9B `mimo-v2.6:latest`: `headless-terminal` (passed after loop and startup fixes), `build-pmars` (passed at 300s), and `prove-plus-comm` (passed in 218.7s when escalated from 300s to 450s).
-- Confirmed 9B capability limits after escalating timeouts with zero crashes or harness errors: `cobol-modernization` (600s), `build-cython-ext` (479.1s at 720s cap), `overfull-hbox` (514.9s at 720s cap), `custom-memory-heap-crash` (669.8s at 720s cap), and `polyglot-rust-c` (720s), alongside hard compiler, ML-parallelism, and reverse-engineering tasks in the broader dataset.
+| Dataset | Tasks | Unique passed on 9B | Passed tasks |
+| --- | --- | --- | --- |
+| `NovitaAI/tb21-code-debug` | 32 | 7/32 | `fix-git`, `git-leak-recovery`, `pypi-server`, `kv-store-grpc`, `headless-terminal`, `build-pmars`, `prove-plus-comm` |
+| `NovitaAI/tb21-file-recovery` | 9 | 2/9 | `log-summary-date-ranges`, `multi-source-data-merger` |
+| `NovitaAI/tb21-systems-security` | 22 | 4/22 | `nginx-request-logging`, `openssl-selfsigned-cert`, `constraints-scheduling`, `largest-eigenval` |
+| `NovitaAI/tb21-data-science` | 26 | 3/26 | `modernize-scientific-stack`, `mteb-retrieve`, `portfolio-optimization` |
+| **Total** | **89** | **16/89** | |
+
+- Tasks unblocked after general-purpose fixes and timeout escalations: `prove-plus-comm` (218.7s at 450s), `multi-source-data-merger` (142.2s at 450s after shell stdin isolation cut 60s shell hangs from 8 to 0), and `constraints-scheduling` (77.6s at 450s).
+- Confirmed 9B capability limits after escalating timeouts to 600s–720s with zero `itsy` crashes: `cobol-modernization` (600s), `build-cython-ext` (479.1s at 720s), `overfull-hbox` (514.9s at 720s), `custom-memory-heap-crash` (669.8s at 720s), `polyglot-rust-c` (720s), `extract-elf` (600s), `financial-document-processor` (93.2s at 600s), `filter-js-from-html` (298.3s at 600s), `adaptive-rejection-sampler` (6/9 tests at 600s), `sparql-university` (2/3 tests at 600s), `query-optimize` (3/6 tests at 600s), `train-fasttext` (183.6s at 600s), and `video-processing` (329.3s at 600s).
 
 ## Failure notes and variance
 
-Across all 10 trials in `tb21-release-v0.2.9`, there were zero crashes, zero Harbor exceptions, and zero harness-induced failures.
+Across all 10 trials in `tb21-release-post-v0.2.11` and `tb21-release-v0.2.9`, there were zero crashes, zero Harbor exceptions, and zero harness-induced failures. Across 122 post-`v0.2.11` sequential trials covering 62 unique tasks, only one Harbor exception occurred (`NonZeroAgentExitCodeError`, exit 137 on `hf-model-inference` at 600s, where the agent's own `/proc` killer script matched `"sentiment"` in `itsy`'s `-p` prompt string and sent `SIGKILL` to `itsy`).
 
 - `cobol-modernization` (0/2): `mimo-v2.6` compiles and runs GnuCOBOL and inspects the binary `.DAT` layout, but does not finish a byte-identical Python port even when given a 600s timeout.
-- `pypi-server` (1/2 in `tb21-release-v0.2.9`, 2/2 in an earlier `v0.2.9` candidate run): attempt 2 passed in 81.5s, while attempt 1 timed out at 210.1s due to model CLI-flag confusion. In an earlier 10-trial run on the same `v0.2.9` branch, all four non-COBOL tiers scored 2/2 (8/9 scored = 88.9%, with 1 verifier timeout on `cobol-modernization`).
-- Run-to-run variance: a 9B model on small suites (3 or 10 trials) has real sampling variance. Across clean `v0.2.9` fast runs, 3-task runs landed at both 3/3 (3m 24s) and 2/3 (4m 25s, 0 exceptions) depending on whether the model mixed up `pypiserver` CLI flags within the 120s cap.
+- Run-to-run variance: a 9B model has substantial sampling variance on small suites and single-attempt slices. On the exact same `1cba1e6` binary that scored 8/10 (2/2 on `fix-git`, `git-leak-recovery`, `pypi-server`, and `kv-store-grpc`) on the release suite, two 3-task fast runs at 120s landed at 2/3 (5m 26s, `pypi-server` timeout) and 1/3 (4m 12s, `fix-git` picked the wrong dangling commit and `pypi-server` timed out), while an earlier post-`v0.2.11` candidate (`d36ba6c`) scored 3/3 in 3m 06s. A 13-task final re-check across the three non-`code-debug` suites on `1cba1e6` at 300s passed 4/13 (`log-summary-date-ranges`, `nginx-request-logging`, `modernize-scientific-stack`, `portfolio-optimization`) with 0 exceptions.
+
+## Changes after `v0.2.11` (unreleased `main` `1fbc32e`..`1cba1e6`)
+
+General-purpose fixes uncovered during the 89-task Terminal-Bench 2.1 sweep:
+
+- Isolated Unix persistent-shell commands from `bash`'s command pipe via private `0600` temp scripts sourced with `</dev/null` and RAII cleanup, so stdin-reading children (`ffmpeg`, `apt-get`, `cat`, `read`, `ssh`) and unclosed quotes can no longer swallow the sentinel line and hang for 60s (`shell_session.rs`).
+- Linearized `ShellSession::drain()` from `O(N^2)` to incremental scanning with 8 KiB chunked reads and UTF-8 multi-byte carryover, and capped oversized output before regex sanitization (`shell_session.rs`).
+- Rejected identical no-op replacements (`old_str == new_str`) in `read_and_patch`, gave `exec_bash` a 5s grace margin when a command's explicit `timeout N` is near `bash_timeout`, clarified killed-command and `timeout 180` guidance on bash timeouts, and aligned `exec_run`'s interactive-stdin check with `exec_bash` (`executor.rs`).
+- Disclosed live secret redaction with an explicit footer (and line numbers for `read_file`) only when redaction actually occurs, keeping secret redaction intact without misleading the agent into thinking disk files are already sanitized (`security.rs`, `executor.rs`).
+- Normalized common built-in tool argument aliases (`file_path`/`file`/`filename` -> `path`, `cmd` -> `command`, `old_string`/`new_string` -> `old_str`/`new_str`) without touching MCP/plugin tools, and reported received keys when `path` is missing (`executor.rs`, `itsy.rs`).
+- Fixed agent-loop control flow: excluded empty responses from cycle detection and deduplicated empty-response retries, added a mid-task unfinished-intent guard so short announcements without tool calls do not end turns early, banned exact digit-normalized stagnant bash sweeps after 4 identical-output calls (cleared on workspace edits), and stopped `check_no_progress` / `check_workspace_progress` from suggesting wrap-up when the latest batch errored (`agent_loop.rs`, `itsy.rs`).
 
 ## Changes between `v0.2.7` and `v0.2.9`
 

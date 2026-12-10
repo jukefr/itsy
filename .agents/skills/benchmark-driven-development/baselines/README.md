@@ -12,6 +12,7 @@ baselines/
   tb21-release-v0.2.7/      # v0.2.7 release baseline (7/10, 24m 29s)
   tb21-fast-v0.2.9/         # v0.2.9 fast regression baseline (3/3, 3m 24s)
   tb21-release-v0.2.9/      # v0.2.9 release baseline (7/10, 15m 44s)
+  tb21-release-post-v0.2.11/ # post-v0.2.11 main (1cba1e6) release baseline (8/10, 17m 04s)
 ```
 
 ## Snapshot a run

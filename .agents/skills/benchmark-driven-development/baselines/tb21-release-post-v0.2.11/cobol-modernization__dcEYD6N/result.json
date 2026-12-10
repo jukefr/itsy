@@ -1,0 +1,130 @@
+{
+    "schema_version": 1,
+    "id": "7e9412cc-e4b9-451a-a156-eae8f796f257",
+    "task_name": "terminal-bench/cobol-modernization",
+    "trial_name": "cobol-modernization__dcEYD6N",
+    "trial_uri": "file:///home/user/Projects/tools/itsy/jobs/tb21-release-iter12/cobol-modernization__dcEYD6N",
+    "task_id": {
+        "org": "terminal-bench",
+        "name": "cobol-modernization",
+        "ref": "sha256:e03aa03965eee48c9f772d566ff9bcd741fceeac9693123f82a13fdd46be0d88"
+    },
+    "source": "NovitaAI/tb21-code-debug",
+    "task_checksum": "5e3806427eaaaa9f0f756a2a87d4f7f50ec1c8a0d329b26bab7dc09657b937cf",
+    "config": {
+        "schema_version": 1,
+        "task": {
+            "path": null,
+            "git_url": null,
+            "git_commit_id": null,
+            "name": "terminal-bench/cobol-modernization",
+            "ref": "sha256:e03aa03965eee48c9f772d566ff9bcd741fceeac9693123f82a13fdd46be0d88",
+            "overwrite": false,
+            "download_dir": null,
+            "source": "NovitaAI/tb21-code-debug"
+        },
+        "trial_name": "cobol-modernization__dcEYD6N",
+        "trials_dir": "/home/user/Projects/tools/itsy/jobs/tb21-release-iter12",
+        "install_only": false,
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "itsy_agent:ItsyAgent",
+            "import_path": null,
+            "model_name": "mimo-v2.6:latest",
+            "base_url": null,
+            "model_api_key_name": null,
+            "model_api_format": null,
+            "skip_model_parsing": false,
+            "n_concurrent": null,
+            "concurrency_group": null,
+            "skills": [],
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "resume_trajectory": false,
+            "load_trajectory": null,
+            "extra_allowed_hosts": [],
+            "kwargs": {},
+            "mcp_servers": []
+        },
+        "user_agent": null,
+        "environment": {
+            "type": "podman",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "stream": false,
+            "record": false,
+            "cpu_enforcement_policy": "auto",
+            "memory_enforcement_policy": "auto",
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "override_tpu": null,
+            "mounts": null,
+            "extra_docker_compose": [],
+            "kwargs": {},
+            "extra_allowed_hosts": []
+        },
+        "verifier": {
+            "override_timeout_sec": null,
+            "max_timeout_sec": null,
+            "disable": false
+        },
+        "override_error_policy": {},
+        "artifacts": [],
+        "extra_instruction_paths": [],
+        "extra_instructions": [],
+        "job_id": "c1f1e862-a9a5-4d6e-b3ca-8515011392a0",
+        "source_trial": null
+    },
+    "agent_info": {
+        "name": "itsy",
+        "version": "0.2.11",
+        "model_info": {
+            "name": "mimo-v2.6:latest",
+            "provider": null
+        }
+    },
+    "agent_result": {
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null,
+        "model_usage": null,
+        "rollout_details": null,
+        "metadata": {}
+    },
+    "verifier_result": {
+        "rewards": {
+            "reward": 0.0
+        }
+    },
+    "verifier_environment_mode": "shared",
+    "exception_info": null,
+    "started_at": "2026-12-10T21:31:53.936560Z",
+    "finished_at": "2026-12-10T21:35:41.224199Z",
+    "environment_setup": {
+        "started_at": "2026-12-10T21:31:53.938133Z",
+        "finished_at": "2026-12-10T21:31:54.951154Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-12-10T21:31:54.951176Z",
+        "finished_at": "2026-12-10T21:31:55.422000Z"
+    },
+    "agent_execution": {
+        "started_at": "2026-12-10T21:31:55.422066Z",
+        "finished_at": "2026-12-10T21:35:25.537099Z"
+    },
+    "verifier": {
+        "started_at": "2026-12-10T21:35:25.865297Z",
+        "finished_at": "2026-12-10T21:35:30.735548Z"
+    },
+    "step_results": null,
+    "reward_valid": true
+}
