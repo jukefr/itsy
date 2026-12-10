@@ -8,7 +8,14 @@ os="$(uname -s)"
 arch="$(uname -m)"
 
 if [ "$os" != "Linux" ]; then
-    echo "itsy prebuilt binaries currently support Linux only (detected: $os)." >&2
+    case "$os" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "Detected Windows ($os). Run the PowerShell installer instead:" >&2
+            echo "  irm https://raw.githubusercontent.com/${REPO}/main/install.ps1 | iex" >&2
+            exit 1
+            ;;
+    esac
+    echo "itsy install.sh supports Linux only (detected: $os)." >&2
     echo "Build from source instead:" >&2
     echo "  cargo install --git https://github.com/${REPO}.git --root ~/.local" >&2
     exit 1

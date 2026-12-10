@@ -25,11 +25,15 @@ podman run --rm \
 Output binary: `target/x86_64-unknown-linux-musl/release/itsy`.
 
 ## Release Asset Contract
-Both `install.sh` and `crates/itsy/src/updater.rs` (`select_newer_release`, `verify_sha256`) expect GitHub Release assets named:
-- Tarball: `itsy-v<X.Y.Z>-x86_64-unknown-linux-musl.tar.gz` containing the `itsy` binary.
-- Checksums: `SHA256SUMS.txt` in GNU `sha256sum` format (`<hex>  <tarball_name>`).
+`install.sh`, `install.ps1`, and `crates/itsy/src/updater.rs` (`select_newer_release`, `verify_sha256`) expect GitHub Release assets named:
+- Linux tarball: `itsy-v<X.Y.Z>-x86_64-unknown-linux-musl.tar.gz` containing the `itsy` binary.
+- Windows zip: `itsy-v<X.Y.Z>-x86_64-pc-windows-msvc.zip` containing the static-CRT `itsy.exe` binary.
+- Checksums: `SHA256SUMS.txt` in GNU `sha256sum` format (`<hex>  <asset_name>`), covering all release archives.
 
-Package locally before attaching to a release:
+## Build Both Linux + Windows Locally (No GitHub Actions)
+Run `./scripts/release-local.sh` (builds Linux musl in `rust:alpine` and static-CRT Windows MSVC in `ghcr.io/rust-cross/cargo-xwin:latest`, and writes unified `SHA256SUMS.txt` under `/tmp/itsy-release-v<X.Y.Z>`). Pass `--publish` to upload to GitHub Releases.
+
+Or package Linux manually:
 ```bash
 VERSION="v$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
 ASSET="itsy-${VERSION}-x86_64-unknown-linux-musl.tar.gz"

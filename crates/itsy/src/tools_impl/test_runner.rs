@@ -552,6 +552,7 @@ fn build_command_with_pattern(
     cwd: &Path,
 ) -> (String, Command) {
     let display = apply_pattern(d, pattern);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut c = if needs_shell_eval(&d.command) {
         let mut sh = if cfg!(windows) {
             let mut m = Command::new("cmd.exe");

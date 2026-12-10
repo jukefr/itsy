@@ -1,9 +1,10 @@
 //! Self-updater backed by GitHub Releases.
 //!
 //! Checks `jukefr/itsy` releases for a newer SemVer tag with a matching
-//! prebuilt Linux tarball, verifies its SHA-256 digest against `SHA256SUMS.txt`
-//! and ELF header, smoke-tests `--version`, and atomically swaps the installed
-//! binary via a sibling temp file + `rename` (avoiding `ETXTBSY`).
+//! prebuilt Linux tarball or Windows zip archive, verifies its SHA-256 digest
+//! against `SHA256SUMS.txt` and ELF/PE header, smoke-tests `--version`, and
+//! atomically swaps the installed binary via a sibling temp file + `rename`
+//! (avoiding `ETXTBSY` on Linux and locked-exe replacement errors on Windows).
 
 use std::cmp::Ordering;
 use std::fs::File;
@@ -151,15 +152,23 @@ struct GitHubAsset {
 }
 
 /// Ordered candidate target triples for the running platform. Prefers static
-/// `musl` binaries on Linux and falls back to `gnu`.
+/// `musl` binaries on Linux (falling back to `gnu`) and `msvc` on Windows
+/// (falling back to `gnu`).
 pub fn preferred_target_triples() -> &'static [&'static str] {
-    if !cfg!(target_os = "linux") {
-        return &[];
-    }
-    match std::env::consts::ARCH {
-        "x86_64" => &["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"],
-        "aarch64" => &["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"],
-        _ => &[],
+    if cfg!(target_os = "linux") {
+        match std::env::consts::ARCH {
+            "x86_64" => &["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"],
+            "aarch64" => &["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"],
+            _ => &[],
+        }
+    } else if cfg!(target_os = "windows") {
+        match std::env::consts::ARCH {
+            "x86_64" => &["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"],
+            "aarch64" => &["aarch64-pc-windows-msvc"],
+            _ => &[],
+        }
+    } else {
+        &[]
     }
 }
 
@@ -196,13 +205,20 @@ pub fn select_newer_release(
 
     fn find_matching_asset<'a>(rel: &'a GitHubRelease, targets: &[&str]) -> Option<&'a GitHubAsset> {
         for target in targets {
-            let suffix = format!("{target}.tar.gz");
-            if let Some(a) = rel
-                .assets
-                .iter()
-                .find(|a| a.name.ends_with(&suffix) && !a.browser_download_url.is_empty())
-            {
-                return Some(a);
+            let exts: &[&str] = if target.contains("windows") {
+                &[".zip", ".tar.gz"]
+            } else {
+                &[".tar.gz"]
+            };
+            for ext in exts {
+                let suffix = format!("{target}{ext}");
+                if let Some(a) = rel
+                    .assets
+                    .iter()
+                    .find(|a| a.name.ends_with(&suffix) && !a.browser_download_url.is_empty())
+                {
+                    return Some(a);
+                }
             }
         }
         None
@@ -414,25 +430,13 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
 
     let extract_dir = work_dir.join("extract");
     std::fs::create_dir_all(&extract_dir)?;
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .arg("-xzf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&extract_dir)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let tar_out = tokio::time::timeout(Duration::from_secs(60), tar_cmd.output())
-        .await
-        .context("tar extraction timed out")?
-        .context("failed to run tar to unpack release archive")?;
-    if !tar_out.status.success() {
-        let stderr = String::from_utf8_lossy(&tar_out.stderr);
-        bail!("failed to extract release archive: {}", stderr.trim());
-    }
+    extract_release_archive(&tarball_path, safe_asset_name, &extract_dir).await?;
 
     let extracted_bin = find_extracted_binary(&extract_dir)
         .context("itsy executable not found inside downloaded release archive")?;
+    #[cfg(target_os = "windows")]
+    verify_pe_executable(&extracted_bin)?;
+    #[cfg(not(target_os = "windows"))]
     verify_elf_executable(&extracted_bin)?;
 
     #[cfg(unix)]
@@ -458,8 +462,15 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
         );
     }
 
-    // Atomic replacement via sibling temp file avoids ETXTBSY on Linux.
-    let staged_path = target_dir.join(format!(".itsy.update.{}.{stamp}", std::process::id()));
+    // Atomic replacement via sibling temp file avoids ETXTBSY on Linux; on
+    // Windows a running `.exe` cannot be overwritten directly, so rename it to
+    // `.old` first and swap the staged binary into place.
+    let staged_name = if cfg!(target_os = "windows") {
+        format!(".itsy.update.{}.{stamp}.exe", std::process::id())
+    } else {
+        format!(".itsy.update.{}.{stamp}", std::process::id())
+    };
+    let staged_path = target_dir.join(staged_name);
     if let Err(e) = std::fs::copy(&extracted_bin, &staged_path) {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             bail!("Cannot write to {} (permission denied)", target_dir.display());
@@ -475,16 +486,113 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
             let _ = std::fs::remove_file(&staged_path);
             return Err(e.into());
         }
-    }
-    if let Err(e) = std::fs::rename(&staged_path, target_exe) {
-        let _ = std::fs::remove_file(&staged_path);
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            bail!("Cannot overwrite {} (permission denied)", target_exe.display());
+        if let Err(e) = std::fs::rename(&staged_path, target_exe) {
+            let _ = std::fs::remove_file(&staged_path);
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                bail!("Cannot overwrite {} (permission denied)", target_exe.display());
+            }
+            return Err(e).with_context(|| format!("failed to replace {}", target_exe.display()));
         }
-        return Err(e).with_context(|| format!("failed to replace {}", target_exe.display()));
+    }
+    #[cfg(not(unix))]
+    {
+        let backup_path = target_exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(&backup_path);
+        let moved_old = target_exe.exists() && std::fs::rename(target_exe, &backup_path).is_ok();
+        if let Err(e) = std::fs::rename(&staged_path, target_exe) {
+            let _ = std::fs::remove_file(&staged_path);
+            if moved_old {
+                let _ = std::fs::rename(&backup_path, target_exe);
+            }
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                bail!("Cannot overwrite {} (permission denied)", target_exe.display());
+            }
+            return Err(e).with_context(|| format!("failed to replace {}", target_exe.display()));
+        }
+        let _ = std::fs::remove_file(&backup_path);
     }
 
     Ok(target_exe.to_path_buf())
+}
+
+async fn extract_release_archive(
+    archive_path: &Path,
+    asset_name: &str,
+    extract_dir: &Path,
+) -> Result<()> {
+    let is_zip = asset_name.ends_with(".zip");
+    let mut tar_cmd = Command::new("tar");
+    if is_zip {
+        tar_cmd.arg("-xf");
+    } else {
+        tar_cmd.arg("-xzf");
+    }
+    tar_cmd
+        .arg(archive_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let tar_res = tokio::time::timeout(Duration::from_secs(60), tar_cmd.output()).await;
+    match tar_res {
+        Ok(Ok(out)) if out.status.success() => return Ok(()),
+        Ok(Ok(out)) if !is_zip => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("failed to extract release archive: {}", stderr.trim());
+        }
+        Err(_) if !is_zip => bail!("tar extraction timed out"),
+        Ok(Err(e)) if !is_zip => {
+            return Err(e).context("failed to run tar to unpack release archive");
+        }
+        _ => {}
+    }
+
+    // Fallback for `.zip` when `tar` lacks zip support (e.g. older Windows / GNU tar).
+    #[cfg(target_os = "windows")]
+    {
+        let mut ps_cmd = Command::new("powershell");
+        ps_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+            ])
+            .arg(archive_path)
+            .arg(extract_dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let ps_out = tokio::time::timeout(Duration::from_secs(60), ps_cmd.output())
+            .await
+            .context("Expand-Archive extraction timed out")?
+            .context("failed to run PowerShell Expand-Archive to unpack release zip")?;
+        if !ps_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ps_out.stderr);
+            bail!("failed to extract release zip: {}", stderr.trim());
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut unzip_cmd = Command::new("unzip");
+        unzip_cmd
+            .arg("-qo")
+            .arg(archive_path)
+            .arg("-d")
+            .arg(extract_dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let unzip_out = tokio::time::timeout(Duration::from_secs(60), unzip_cmd.output())
+            .await
+            .context("unzip extraction timed out")?
+            .context("failed to run unzip to unpack release zip")?;
+        if !unzip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&unzip_out.stderr);
+            bail!("failed to extract release zip: {}", stderr.trim());
+        }
+        Ok(())
+    }
 }
 
 async fn download_to_file(url: &str, dest: &Path) -> Result<()> {
@@ -544,7 +652,12 @@ fn is_regular_non_symlink_file(path: &Path) -> bool {
 }
 
 fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join("itsy");
+    let bin_name = if cfg!(target_os = "windows") {
+        "itsy.exe"
+    } else {
+        "itsy"
+    };
+    let direct = dir.join(bin_name);
     if is_regular_non_symlink_file(&direct) {
         return Some(direct);
     }
@@ -555,7 +668,7 @@ fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false);
         if is_real_dir {
-            let nested = path.join("itsy");
+            let nested = path.join(bin_name);
             if is_regular_non_symlink_file(&nested) {
                 return Some(nested);
             }
@@ -574,6 +687,20 @@ pub fn verify_elf_executable(path: &Path) -> Result<()> {
     f.read_exact(&mut magic)?;
     if &magic != b"\x7fELF" {
         bail!("downloaded itsy binary is not a valid Linux ELF executable");
+    }
+    Ok(())
+}
+
+pub fn verify_pe_executable(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() < 64 {
+        bail!("downloaded itsy binary is incomplete or invalid");
+    }
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)?;
+    if &magic != b"MZ" {
+        bail!("downloaded itsy binary is not a valid Windows PE executable");
     }
     Ok(())
 }
@@ -666,6 +793,51 @@ mod tests {
         let bad = dir.path().join("bad");
         std::fs::write(&bad, vec![b'N'; 128]).unwrap();
         assert!(verify_elf_executable(&bad).is_err());
+    }
+
+    #[test]
+    fn verify_pe_executable_checks_mz_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.exe");
+        let mut bytes = vec![b'M', b'Z'];
+        bytes.resize(128, 0);
+        std::fs::write(&good, bytes).unwrap();
+        assert!(verify_pe_executable(&good).is_ok());
+
+        let bad = dir.path().join("bad.exe");
+        std::fs::write(&bad, vec![0x7f, b'E', b'L', b'F', 0, 0]).unwrap();
+        assert!(verify_pe_executable(&bad).is_err());
+    }
+
+    #[test]
+    fn select_newer_release_matches_windows_zip_assets() {
+        let json = r###"[
+            {
+                "tag_name": "v0.2.11",
+                "draft": false,
+                "html_url": "https://example.com/v0.2.11",
+                "body": "- Windows prebuilt binary\n",
+                "assets": [
+                    { "name": "itsy-v0.2.11-x86_64-unknown-linux-musl.tar.gz", "browser_download_url": "https://example.com/linux.tar.gz" },
+                    { "name": "itsy-v0.2.11-x86_64-pc-windows-msvc.zip", "browser_download_url": "https://example.com/win.zip" },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt" }
+                ]
+            }
+        ]"###;
+        let info = select_newer_release(
+            json,
+            "0.2.10",
+            &["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"],
+        )
+        .unwrap()
+        .expect("should find Windows zip asset");
+        assert_eq!(info.latest_version, "0.2.11");
+        assert_eq!(info.asset_name, "itsy-v0.2.11-x86_64-pc-windows-msvc.zip");
+        assert_eq!(info.asset_url, "https://example.com/win.zip");
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://example.com/SHA256SUMS.txt")
+        );
     }
 
     #[cfg(unix)]

@@ -4,7 +4,7 @@ A Rust terminal coding agent with a fullscreen TUI built specifically for small 
 
 [![Release](https://img.shields.io/github/v/release/jukefr/itsy?style=flat-square&color=2EA44F)](https://github.com/jukefr/itsy/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Linux-FCC624?style=flat-square&logo=linux&logoColor=black)](https://kernel.org/)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-FCC624?style=flat-square&logo=linux&logoColor=black)](https://github.com/jukefr/itsy/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/itsy/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
 
@@ -12,10 +12,16 @@ A Rust terminal coding agent with a fullscreen TUI built specifically for small 
 
 ## Install
 
-Prebuilt static Linux (`x86_64`) binary with SHA-256 verification:
+Linux (`x86_64` static binary with SHA-256 verification):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jukefr/itsy/main/install.sh | sh
+```
+
+Windows (`x86_64` PowerShell installer with SHA-256 verification):
+
+```powershell
+irm https://raw.githubusercontent.com/jukefr/itsy/main/install.ps1 | iex
 ```
 
 Or build from source with Cargo (Rust 1.85+, edition 2024):
@@ -57,7 +63,7 @@ Inside the TUI, type `/` for commands, press `Ctrl+,` to change providers, model
 
 ## Requirements
 
-- Linux (`x86_64` prebuilt static binary, or build from source with Rust 1.85+)
+- Linux or Windows (`x86_64` prebuilt binaries, or build from source with Rust 1.85+)
 - A running local model server (Ollama, LM Studio, llama.cpp, vLLM, Jan) or an OpenAI-compatible cloud API key
 
 ## License
