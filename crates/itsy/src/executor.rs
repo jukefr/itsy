@@ -210,6 +210,18 @@ pub fn normalize_tool_args(name: &str, args: &mut Value) {
     }
 }
 
+fn missing_path_error(tool: &str, args: &Value) -> Value {
+    let keys: Vec<&str> = args
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if keys.is_empty() {
+        json!({"error": format!("{tool} rejected: path missing (expected {{\"path\": \"...\"}})")})
+    } else {
+        json!({"error": format!("{tool} rejected: path missing (got keys: [{}]; expected \"path\")", keys.join(", "))})
+    }
+}
+
 fn extract_path_arg(args: &Value) -> Option<&str> {
     args.get("path")
         .or_else(|| args.get("file_path"))
@@ -259,7 +271,7 @@ async fn exec_read_file(args: &Value, cwd: &Path) -> Value {
 
 async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "read_file rejected: path missing"});
+        return missing_path_error("read_file", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,
@@ -389,7 +401,7 @@ async fn exec_read_original(args: &Value, cwd: &Path) -> Value {
 
 async fn exec_read_original_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "read_original rejected: path missing"});
+        return missing_path_error("read_original", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,
@@ -420,7 +432,7 @@ async fn exec_read_original_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exec
 
 async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "write_file rejected: path missing"});
+        return missing_path_error("write_file", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,
@@ -493,7 +505,7 @@ async fn exec_append_file(args: &Value, cwd: &Path) -> Value {
 
 async fn exec_append_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "append_file rejected: path missing"});
+        return missing_path_error("append_file", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,
@@ -1507,7 +1519,7 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
 
 async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "read_and_patch rejected: path missing"});
+        return missing_path_error("read_and_patch", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,
@@ -1678,7 +1690,7 @@ async fn exec_create_and_run(args: &Value, cwd: &Path) -> Value {
 
 async fn exec_create_and_run_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<'_>>) -> Value {
     let Some(path) = extract_path_arg(args) else {
-        return json!({"error": "create_and_run rejected: path missing"});
+        return missing_path_error("create_and_run", args);
     };
     let safe = match safe_resolve_path(path, cwd, PathOptions::default()) {
         Ok(s) => s,

@@ -284,6 +284,10 @@ pub struct TurnState {
     /// stagnation spirals (e.g. tweaking a digit or grep pattern 4+ times
     /// while getting identical output).
     pub recent_bash_steps: std::collections::VecDeque<(String, u64)>,
+    /// Digit-normalized bash command patterns banned after stagnation detection
+    /// (4 consecutive near-identical commands with identical output) until a
+    /// real workspace file edit occurs.
+    pub blocked_stagnant_patterns: Vec<String>,
 }
 
 impl TurnState {
@@ -317,6 +321,7 @@ impl TurnState {
             recent_response_keys: std::collections::VecDeque::with_capacity(12),
             blocked_cycle_keys: HashSet::new(),
             recent_bash_steps: std::collections::VecDeque::with_capacity(8),
+            blocked_stagnant_patterns: Vec::new(),
         }
     }
 
@@ -344,6 +349,7 @@ impl TurnState {
         self.recent_response_keys.clear();
         self.blocked_cycle_keys.clear();
         self.recent_bash_steps.clear();
+        self.blocked_stagnant_patterns.clear();
         self.thinking_cooldown_turns = 0;
         self.consecutive_thinking_aborts = 0;
         self.recovery_temp = None;
@@ -398,6 +404,7 @@ impl TurnState {
         &mut self,
         batch_wrote_workspace: bool,
         total_workspace_edits: u32,
+        batch_had_error: bool,
         history: &mut Vec<Value>,
     ) -> Option<GuardAction> {
         if batch_wrote_workspace {
@@ -415,9 +422,9 @@ impl TurnState {
         if self.turns_without_workspace_edit >= THRESHOLD {
             let count = self.turns_without_workspace_edit;
             self.turns_without_workspace_edit = 0;
-            let content = if total_workspace_edits == 0 {
+            let content = if total_workspace_edits == 0 || batch_had_error {
                 format!(
-                    "[SYSTEM] You have taken {count} tool rounds without modifying any workspace files yet. \
+                    "[SYSTEM] You have taken {count} tool rounds without modifying any workspace files. \
                      Stop exploring or running scratch probes — apply your concrete implementation or fix \
                      in the workspace now (write_file / read_and_patch / workspace command) and verify it."
                 )
@@ -463,11 +470,37 @@ impl TurnState {
             *oh == anchor_out && commands_are_near_duplicates(anchor_cmd, cmd)
         });
         if stagnant {
+            let pattern = anchor_cmd.clone();
+            if !self
+                .blocked_stagnant_patterns
+                .iter()
+                .any(|p| commands_are_near_duplicates(p, &pattern))
+            {
+                self.blocked_stagnant_patterns.push(pattern);
+            }
             self.recent_bash_steps.clear();
             true
         } else {
             false
         }
+    }
+
+    /// Return `true` when `name == "bash"` and `args.command` matches a
+    /// previously banned stagnant command pattern (and is not a workspace write).
+    pub fn is_bash_stagnation_blocked(&self, name: &str, args: &Value) -> bool {
+        if name != "bash" || self.blocked_stagnant_patterns.is_empty() {
+            return false;
+        }
+        if crate::tools_impl::dedup::bash_writes_workspace_file(args) {
+            return false;
+        }
+        let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let norm = normalize_bash_for_stagnation(cmd);
+        self.blocked_stagnant_patterns
+            .iter()
+            .any(|p| commands_are_near_duplicates(p, &norm))
     }
 
     /// Record a model response signature and detect either a period-1 repeat
@@ -661,6 +694,7 @@ impl TurnState {
         batch_had_mutating: bool,
         batch_had_active_bash: bool,
         batch_had_fresh_read: bool,
+        batch_had_error: bool,
         session: &crate::runtime::agent_loop::AgentSession,
     ) -> Option<GuardAction> {
         if !batch_had_mutating && !batch_had_active_bash && !batch_had_fresh_read {
@@ -675,11 +709,11 @@ impl TurnState {
             if count >= threshold {
                 guard.readonly_turn_count = 0;
                 drop(guard);
-                let content = if total_mutations == 0 {
+                let content = if total_mutations == 0 || batch_had_error {
                     format!(
                         "[SYSTEM] You have spent {} consecutive rounds on read-only inspection \
-                         without making any changes. You likely have enough context to act now — \
-                         make your next concrete edit or command directly.",
+                         without making any changes. Do NOT wrap up while a check is still failing — \
+                         make your next concrete edit or command directly to fix the issue.",
                         count
                     )
                 } else {
@@ -695,7 +729,7 @@ impl TurnState {
                     "role": "user",
                     "content": content,
                 }));
-                let msg = if total_mutations == 0 {
+                let msg = if total_mutations == 0 || batch_had_error {
                     format!("no-progress nudge: {count} read-only batches — pushing model to act")
                 } else {
                     format!("no-progress nudge: {count} read-only checks after edits — prompting wrap-up")
@@ -780,6 +814,23 @@ impl TurnState {
             }));
             return Some(GuardAction::Inject {
                 message: format!("cycle-blocked: {name} re-entered a banned repeating cycle"),
+            });
+        }
+
+        if self.is_bash_stagnation_blocked(name, args) {
+            let msg = format!(
+                "[LOOP DETECTED] `{name}`{target_preview} is BANNED because near-identical \
+                 variations of this command already produced identical output 4 times in a row. \
+                 Do NOT tweak numbers/flags on this same command again — inspect source files, \
+                 read `--help`, change approach, or make a concrete file edit."
+            );
+            history.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": serde_json::to_string(&json!({"result": msg})).unwrap_or_default(),
+            }));
+            return Some(GuardAction::Inject {
+                message: format!("stagnation-blocked: {name} matched a banned stagnant command pattern"),
             });
         }
 
@@ -871,6 +922,72 @@ fn commands_are_near_duplicates(a: &str, b: &str) -> bool {
         .count();
     let threshold = (min_len * 3 / 4).max(20);
     shared_prefix >= threshold
+}
+
+/// Return `true` when a short text-only assistant reply on an action task
+/// merely announces an upcoming action (e.g. `"Now I'll configure foo.cfg."`,
+/// `"Let me edit the file next."`) without calling any tool or claiming
+/// completion. Used to steer the model to actually execute its announced step
+/// instead of ending the turn prematurely.
+pub fn looks_like_unfinished_intent(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains('?') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const COMPLETION_OR_REFUSAL_CUES: &[&str] = &[
+        "done",
+        "complete",
+        "completed",
+        "finished",
+        "verified",
+        "summary",
+        "all set",
+        "already",
+        "no changes",
+        "nothing to",
+        "cannot",
+        "can't",
+        "unable",
+        "failed",
+        "error:",
+        "fixed",
+        "created",
+        "updated",
+        "installed",
+    ];
+    if COMPLETION_OR_REFUSAL_CUES.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    const INTENT_PREFIXES: &[&str] = &[
+        "now i'll ",
+        "now i will ",
+        "now let me ",
+        "i'll now ",
+        "i will now ",
+        "i'll ",
+        "i will ",
+        "let me ",
+        "next, i'll ",
+        "next i'll ",
+        "next, i will ",
+        "next i will ",
+        "next, let me ",
+        "first, i'll ",
+        "first i'll ",
+        "i'm going to ",
+        "i am going to ",
+    ];
+    if INTENT_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const INTENT_MID: &[&str] = &[
+        ". now i'll ",
+        ". now i will ",
+        ". i'll now ",
+        ". let me ",
+    ];
+    INTENT_MID.iter().any(|p| lower.contains(p))
 }
 
 #[cfg(test)]
@@ -1348,5 +1465,92 @@ mod tests {
 
         s.clear_cycle_state_after_file_edit();
         assert_eq!(s.try_consume_stuck_recovery(), None, "file edit must not bypass total turn cap");
+    }
+
+    #[test]
+    fn looks_like_unfinished_intent_catches_plan_only_replies_without_false_positives() {
+        // Real mid-task plan-announcement replies without tool calls:
+        assert!(looks_like_unfinished_intent("Now I'll configure mailman.cfg with the required settings."));
+        assert!(looks_like_unfinished_intent("Let me edit the config file next."));
+        assert!(looks_like_unfinished_intent("I'll inspect /etc/nginx/nginx.conf next."));
+        assert!(looks_like_unfinished_intent("Found the issue. Now I will patch main.rs."));
+
+        // Must NOT trigger on completed summaries, questions, refusals, or empty text:
+        assert!(!looks_like_unfinished_intent(""));
+        assert!(!looks_like_unfinished_intent("Done. Configured mailman.cfg and restarted the service."));
+        assert!(!looks_like_unfinished_intent("All tests are verified and passing."));
+        assert!(!looks_like_unfinished_intent("Already configured — no changes needed."));
+        assert!(!looks_like_unfinished_intent("Should I update mailman.cfg now?"));
+        assert!(!looks_like_unfinished_intent("I'll let you know that the fix is complete and verified."));
+        assert!(!looks_like_unfinished_intent("Cannot proceed without root privileges."));
+        assert!(!looks_like_unfinished_intent(&format!("I'll {}", "a".repeat(300))));
+    }
+
+    #[test]
+    fn bash_stagnation_bans_subsequent_parameter_sweeps_until_file_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = fresh_state();
+        let mut sess = fresh_mutable(tmp.path());
+
+        for n in [100, 120, 140] {
+            assert!(!s.record_bash_outcome(
+                &format!("strings /usr/bin/qemu | grep -A{n} -B{n} vnc | head -40"),
+                "same_output",
+            ));
+        }
+        assert!(
+            s.record_bash_outcome(
+                "strings /usr/bin/qemu | grep -A160 -B160 vnc | head -40",
+                "same_output",
+            ),
+            "4th near-identical command with identical output must trigger stagnation"
+        );
+
+        // 5th parameter sweep must be blocked immediately by check_loop_detection.
+        let blocked = s.check_loop_detection(
+            "bash",
+            &json!({"command": "strings /usr/bin/qemu | grep -A180 -B180 vnc | head -40"}),
+            "call_5",
+            &mut sess,
+        );
+        assert!(
+            matches!(blocked, Some(GuardAction::Inject { ref message }) if message.contains("stagnation-blocked")),
+            "5th sweep variation must be stagnation-blocked: {blocked:?}"
+        );
+
+        // A genuinely different command must remain allowed.
+        let other = s.check_loop_detection(
+            "bash",
+            &json!({"command": "qemu-system-x86_64 --help | head -30"}),
+            "call_6",
+            &mut sess,
+        );
+        assert!(other.is_none(), "different command must not be blocked: {other:?}");
+
+        // After a real workspace edit, the ban clears.
+        s.clear_cycle_state_after_file_edit();
+        let after_edit = s.check_loop_detection(
+            "bash",
+            &json!({"command": "strings /usr/bin/qemu | grep -A180 -B180 vnc | head -40"}),
+            "call_7",
+            &mut sess,
+        );
+        assert!(after_edit.is_none(), "workspace edit must clear stagnation bans: {after_edit:?}");
+    }
+
+    #[test]
+    fn workspace_progress_nudge_never_prompts_wrap_up_when_batch_errored() {
+        let mut s = fresh_state();
+        let mut history = Vec::new();
+        for _ in 0..13 {
+            assert!(s.check_workspace_progress(false, 2, false, &mut history).is_none());
+        }
+        let action = s.check_workspace_progress(false, 2, true, &mut history);
+        assert!(action.is_some());
+        let injected = history.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            !injected.contains("stop calling tools"),
+            "must not suggest wrapping up when latest batch errored: {injected:?}"
+        );
     }
 }

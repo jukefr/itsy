@@ -737,6 +737,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             // the model is legitimately reacting to a state change, not looping.
             // Keyed off the FileStateTracker's "unchanged" signal in the result text.
             let mut batch_had_fresh_read = false;
+            let mut batch_had_error = false;
             // Widen the tool set on subsequent calls unless the model picked a
             // category via select_category (in which case it'll set it below).
             let first_tool_name = tool_calls
@@ -768,6 +769,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                                         .and_then(|v| v.as_str())
                                         .is_some_and(|p| locked.mutated_paths.contains(p));
                                 state.blocked_cycle_keys.contains(&k)
+                                    || state.is_bash_stagnation_blocked(n, &parsed)
                                     || (!fresh_mutated_read
                                         && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2)
                             })
@@ -1012,6 +1014,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     if result.get("error").is_none() {
                         s.record_success(&name, task_type, elapsed_ms);
                     } else {
+                        batch_had_error = true;
                         let err = result
                             .get("error")
                             .and_then(|v| v.as_str())
@@ -1465,6 +1468,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             if let Some(GuardAction::Inject { ref message }) = state.check_no_progress(
                 batch_had_mutating,
                 batch_had_active_bash, batch_had_fresh_read,
+                batch_had_error,
                 session,
             ) {
                 emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
@@ -1475,6 +1479,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     state.check_workspace_progress(
                         batch_wrote_workspace,
                         total_edits,
+                        batch_had_error,
                         &mut locked.history,
                     )
                 };
@@ -1620,6 +1625,40 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     locked.history.push(json!({
                         "role": "user",
                         "content": "[SYSTEM] You responded without using any tools. This task requires file operations. Use the appropriate tools (read_file, write_file, read_and_patch, etc.) — actually do it.",
+                    }));
+                    continue;
+                }
+            }
+        }
+
+        // Mid-task unfinished-intent guard: if the model emits a short text-only
+        // announcement of what it plans to do next ("Now I'll configure ...",
+        // "Let me update ...") on an action task instead of calling a tool
+        // (common right after a thinking-disabled retry), steer it to act rather
+        // than mistaking the plan sentence for a final answer.
+        if state.current_category.as_deref() != Some("respond")
+            && matches!(task_type, "coding" | "editing" | "backend" | "debugging" | "multi_step")
+            && content_opt
+                .as_deref()
+                .is_some_and(itsy::runtime::agent_loop::looks_like_unfinished_intent)
+        {
+            const MAX_INTENT_RETRIES: u32 = 2;
+            let n = *state
+                .per_turn_repeats
+                .entry("__unfinished_intent".into())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            if n <= MAX_INTENT_RETRIES {
+                if let Some(content) = &content_opt {
+                    emit_line(
+                        session,
+                        &format!("  \x1b[33m⚠ Model announced an action without calling a tool — steering to act ({n}/{MAX_INTENT_RETRIES})\x1b[0m"),
+                    );
+                    let mut locked = session.mutable.lock();
+                    locked.history.push(json!({"role": "assistant", "content": content}));
+                    locked.history.push(json!({
+                        "role": "user",
+                        "content": "[SYSTEM] You announced what you plan to do next without calling any tool. Do not stop after stating a plan — immediately call the concrete tool (write_file, read_and_patch, bash, etc.) to execute it.",
                     }));
                     continue;
                 }
