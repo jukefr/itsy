@@ -471,11 +471,7 @@ impl TurnState {
         });
         if stagnant {
             let pattern = anchor_cmd.clone();
-            if !self
-                .blocked_stagnant_patterns
-                .iter()
-                .any(|p| commands_are_near_duplicates(p, &pattern))
-            {
+            if !self.blocked_stagnant_patterns.iter().any(|p| p == &pattern) {
                 self.blocked_stagnant_patterns.push(pattern);
             }
             self.recent_bash_steps.clear();
@@ -486,7 +482,11 @@ impl TurnState {
     }
 
     /// Return `true` when `name == "bash"` and `args.command` matches a
-    /// previously banned stagnant command pattern (and is not a workspace write).
+    /// previously banned stagnant command pattern verbatim after digit
+    /// normalization (and is not a workspace write). Requiring exact
+    /// digit-normalized equality avoids false-blocking commands where the model
+    /// genuinely edited the tail of a script while still catching pure numeric
+    /// sweeps (`-A160 -> -A180`, `/tmp/run4.py -> /tmp/run5.py` with identical body).
     pub fn is_bash_stagnation_blocked(&self, name: &str, args: &Value) -> bool {
         if name != "bash" || self.blocked_stagnant_patterns.is_empty() {
             return false;
@@ -498,9 +498,7 @@ impl TurnState {
             return false;
         };
         let norm = normalize_bash_for_stagnation(cmd);
-        self.blocked_stagnant_patterns
-            .iter()
-            .any(|p| commands_are_near_duplicates(p, &norm))
+        self.blocked_stagnant_patterns.iter().any(|p| p == &norm)
     }
 
     /// Record a model response signature and detect either a period-1 repeat
@@ -1526,6 +1524,27 @@ mod tests {
             &mut sess,
         );
         assert!(other.is_none(), "different command must not be blocked: {other:?}");
+
+        // Editing the logic at the tail of a long script must NOT be falsely
+        // blocked even if the first 75% shares the same prefix.
+        let mut s2 = fresh_state();
+        let mut sess2 = fresh_mutable(tmp.path());
+        for i in 1..=4 {
+            let cmd = format!(
+                "cat > /tmp/run{i}.py <<'EOF'\nimport json, math, sys\ndata = [1, 2, 3, 4, 5]\nprint(sum(data))\nEOF\npython3 /tmp/run{i}.py"
+            );
+            let _ = s2.record_bash_outcome(&cmd, "15");
+        }
+        let identical_sweep = "cat > /tmp/run5.py <<'EOF'\nimport json, math, sys\ndata = [1, 2, 3, 4, 5]\nprint(sum(data))\nEOF\npython3 /tmp/run5.py";
+        assert!(
+            s2.check_loop_detection("bash", &json!({"command": identical_sweep}), "c_dup", &mut sess2).is_some(),
+            "identical-body numeric sweep must still be blocked"
+        );
+        let edited_tail = "cat > /tmp/run6.py <<'EOF'\nimport json, math, sys\ndata = [1, 2, 3, 4, 5]\nprint(len(data))\nEOF\npython3 /tmp/run6.py";
+        assert!(
+            s2.check_loop_detection("bash", &json!({"command": edited_tail}), "c_edit", &mut sess2).is_none(),
+            "script with genuinely edited tail logic must NOT be stagnation-blocked"
+        );
 
         // After a real workspace edit, the ban clears.
         s.clear_cycle_state_after_file_edit();

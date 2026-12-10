@@ -1074,10 +1074,13 @@ fn compute_bash_timeout_secs(command: &str, base_timeout_secs: u64) -> u64 {
 }
 
 fn format_bash_timeout_output(trimmed: &str) -> String {
+    const KILLED_NOTE: &str = "[note: the timed-out command and its child processes were killed and are no longer running — do not sleep waiting for them. For genuinely slow builds/installs (>60s), wrap the command with an explicit `timeout 180 <cmd>` (honored up to 300s) or drop buffering pipes like `| tail` to see live progress.]";
     if trimmed.is_empty() {
-        "(no output before timeout — note: pipes like `| tail` buffer output until EOF, and foreground servers or prompts block until timeout; background daemons with `>/tmp/out.log 2>&1 </dev/null &` or drop buffering pipes to inspect progress)".to_string()
+        format!(
+            "(no output before timeout — note: pipes like `| tail` buffer output until EOF, and foreground servers block until timeout; background daemons with `>/tmp/out.log 2>&1 </dev/null &`)\n{KILLED_NOTE}"
+        )
     } else {
-        trimmed.to_string()
+        format!("{trimmed}\n{KILLED_NOTE}")
     }
 }
 
@@ -3450,5 +3453,15 @@ mod tests {
         let mut canonical = json!({"path": "real.txt", "file_path": "ignored.txt"});
         normalize_tool_args("read_file", &mut canonical);
         assert_eq!(canonical["path"], "real.txt", "canonical key must take precedence");
+    }
+
+    #[test]
+    fn format_bash_timeout_output_clarifies_process_killed_and_explicit_timeout_option() {
+        let empty = format_bash_timeout_output("");
+        assert!(empty.contains("were killed"), "got {empty:?}");
+        assert!(empty.contains("timeout 180"), "got {empty:?}");
+        let partial = format_bash_timeout_output("Compiling foo...");
+        assert!(partial.starts_with("Compiling foo..."), "got {partial:?}");
+        assert!(partial.contains("were killed"), "got {partial:?}");
     }
 }
