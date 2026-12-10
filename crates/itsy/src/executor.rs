@@ -188,6 +188,14 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
     get_read_tracker().record_read(&safe.full_path, cwd);
     let content = match fs::read_to_string(&safe.full_path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bytes = fs::metadata(&safe.full_path).map(|m| m.len()).unwrap_or(0);
+            return json!({
+                "error": format!(
+                    "Cannot read binary/non-UTF-8 file '{path}' ({bytes} bytes) with read_file. Use bash (e.g. file/hexdump/python) to inspect binary or image files."
+                )
+            });
+        }
         Err(e) => return json!({"error": e.to_string()}),
     };
     let lines: Vec<&str> = content.split('\n').collect();
@@ -425,9 +433,6 @@ fn has_interactive_stdin_call(content: &str) -> bool {
         .expect("valid regex")
     });
 
-    if other_re.is_match(content) {
-        return true;
-    }
     for line in content.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('#')
@@ -439,9 +444,66 @@ fn has_interactive_stdin_call(content: &str) -> bool {
         {
             continue;
         }
-        if py_re.is_match(trimmed) {
+        if other_re.is_match(trimmed) || py_re.is_match(trimmed) {
             return true;
         }
+    }
+    false
+}
+
+/// Return `true` if a script appears to inspect CLI arguments (meaning an
+/// interactive stdin fallback like `sys.stdin.read()` or `input()` may only
+/// execute when invoked without arguments).
+fn script_accepts_cli_args(content: &str) -> bool {
+    content.contains("sys.argv")
+        || content.contains("argparse")
+        || content.contains("optparse")
+        || content.contains("process.argv")
+        || content.contains("ARGV")
+}
+
+/// Return `true` if the shell clause after the matched script path passes at
+/// least one non-redirection argument (e.g. `python3 interp.py /tmp/t.scm`).
+fn command_passes_script_args(command: &str, match_end: usize) -> bool {
+    let rest = &command[match_end.min(command.len())..];
+    // Strip closing quote if the script path itself was quoted.
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let clause_end = rest
+        .find("&&")
+        .into_iter()
+        .chain(rest.find("||"))
+        .chain(rest.find(';'))
+        .chain(rest.find('|'))
+        .chain(rest.find('\n'))
+        .min()
+        .unwrap_or(rest.len());
+    let clause = &rest[..clause_end];
+    let mut skip_next = false;
+    for tok in clause.split_whitespace() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if tok == "&" {
+            break;
+        }
+        // Skip shell redirections (`>`, `>>`, `2>&1`, `2>/dev/null`, `<`, `<<<`, `&>>`).
+        if matches!(
+            tok,
+            ">" | ">>" | "<" | "<<<" | "1>" | "2>" | "1>>" | "2>>" | "&>" | "&>>"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if tok.starts_with('>')
+            || tok.starts_with('<')
+            || tok.starts_with("1>")
+            || tok.starts_with("2>")
+            || tok.starts_with("&>")
+        {
+            continue;
+        }
+        return true;
     }
     false
 }
@@ -518,6 +580,160 @@ fn has_blocking_server_loop(content: &str) -> bool {
     false
 }
 
+/// Replace characters inside single- or double-quoted shell strings with spaces
+/// (preserving newlines) so regex scans for command invocations do not match
+/// text inside quoted string literals like `echo "; timeout 300"`.
+fn mask_shell_quotes(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+                out.push(' ');
+            } else if ch == '\n' {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        } else if in_double {
+            if escaped {
+                escaped = false;
+                out.push(' ');
+            } else if ch == '\\' {
+                escaped = true;
+                out.push(' ');
+            } else if ch == '"' {
+                in_double = false;
+                out.push(' ');
+            } else if ch == '\n' {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        } else if escaped {
+            escaped = false;
+            out.push(ch);
+        } else if ch == '\\' {
+            escaped = true;
+            out.push(ch);
+        } else if ch == '\'' {
+            in_single = true;
+            out.push(' ');
+        } else if ch == '"' {
+            in_double = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Strip heredoc bodies and mask characters inside single/double-quoted shell
+/// strings so command/timeout/background regexes never match literal text
+/// inside heredoc file writes or quoted string arguments.
+fn mask_command_for_scan(command: &str) -> String {
+    let no_heredoc = crate::tools_impl::dedup::strip_heredoc_bodies(command);
+    mask_shell_quotes(&no_heredoc)
+}
+
+/// Parse an explicit GNU `timeout [flags] <duration> <cmd>` duration (in seconds)
+/// from a shell command so `itsy` does not prematurely kill a user/agent command
+/// that already asked for a longer bounded timeout (capped at 300s).
+fn parse_explicit_timeout_secs(command: &str) -> Option<u64> {
+    static RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"(?:^|[;&|\n(]\s*)timeout\s+(?:(?:-v|--verbose|--foreground|--preserve-status)\s+|(?:-[ks]|--kill-after|--signal)(?:=|\s+)\S+\s+|-[ks]\S+\s+)*(\d+(?:\.\d+)?)([smhd])?\b",
+        )
+        .expect("valid regex literal")
+    });
+    let masked = mask_command_for_scan(command);
+    let mut max_secs: Option<u64> = None;
+    for caps in RE.captures_iter(&masked) {
+        let Ok(n) = caps[1].parse::<f64>() else {
+            continue;
+        };
+        if !n.is_finite() || n <= 0.0 {
+            continue;
+        }
+        let mult = match caps.get(2).map(|m| m.as_str()) {
+            Some("m") => 60.0,
+            Some("h") => 3600.0,
+            Some("d") => 86400.0,
+            _ => 1.0,
+        };
+        let raw = (n * mult).ceil();
+        let secs = if raw >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            raw as u64
+        };
+        if secs > 0 {
+            max_secs = Some(max_secs.map_or(secs, |cur| cur.max(secs)));
+        }
+    }
+    max_secs
+}
+
+/// Find a unique line-aligned slice of `content` matching `needle` when trailing
+/// horizontal whitespace (`' '`, `'\t'`) on each line is ignored. Returns the
+/// exact original slice from `content` iff there is a single unique match.
+fn find_unique_trailing_ws_match<'a>(content: &'a str, needle: &str) -> Option<&'a str> {
+    fn trim_hws(s: &str) -> &str {
+        s.trim_end_matches([' ', '\t', '\r'])
+    }
+
+    let has_trailing_nl = needle.ends_with('\n');
+    let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
+    // Only match needles that contain at least one non-whitespace line.
+    let needle_lines: Vec<&str> = needle_body.split('\n').collect();
+    if needle_lines.is_empty() || needle_lines.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+    // Split `content` into `(byte_start, byte_end, line_without_nl)` tuples.
+    let mut file_lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw in content.split('\n') {
+        let start = offset;
+        let end = start + raw.len();
+        file_lines.push((start, end, raw));
+        offset = end + 1;
+    }
+    let win_len = needle_lines.len();
+    if file_lines.len() < win_len {
+        return None;
+    }
+    let mut found: Option<(usize, usize)> = None;
+    for start in 0..=file_lines.len() - win_len {
+        let matches = (0..win_len)
+            .all(|j| trim_hws(file_lines[start + j].2) == trim_hws(needle_lines[j]));
+        if !matches {
+            continue;
+        }
+        let byte_start = file_lines[start].0;
+        let last_line = file_lines[start + win_len - 1];
+        let mut byte_end = last_line.1;
+        if has_trailing_nl {
+            if content.as_bytes().get(byte_end) != Some(&b'\n') {
+                continue;
+            }
+            byte_end += 1;
+        } else if !needle.ends_with('\r') && last_line.2.ends_with('\r') {
+            // Preserve the CRLF line ending's `\r` outside the matched slice
+            // so replacing with an LF-style `new_str` never strips `\r` before `\n`.
+            byte_end -= 1;
+        }
+        if found.is_some() {
+            return None; // Ambiguous — refuse fuzzy replacement.
+        }
+        found = Some((byte_start, byte_end));
+    }
+    found.map(|(s, e)| &content[s..e])
+}
+
 async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return json!({"error": "bash: command missing"});
@@ -525,26 +741,32 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let command = rtk_rewrite(command);
 
     static BLOCKING_SERVER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?i)^(node|python|python3|ruby|php|go run|deno run|bun run)\s+.*\b(server\.(js|py|rb|php|ts)|app\.(js|py|rb|php|ts))\b")
+        regex::Regex::new(r"(?i)(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_]\w*=\S+\s+|exec\s+)*)(node|python|python3|ruby|php|go run|deno run|bun run)\s+[^;&|\n]*\b(server\.(js|py|rb|php|ts)|app\.(js|py|rb|php|ts))\b")
             .expect("valid regex literal")
     });
     static EXPLICIT_SERVER_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?i)\b(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(http\.server|flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger)\b")
+        regex::Regex::new(r"(?i)(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_]\w*=\S+\s+|exec\s+)*)(uvicorn|gunicorn|rails\s+s|npm\s+start|yarn\s+start|npm\s+run\s+dev|python3?\s+-m\s+(http\.server|flask|django|uvicorn|aiohttp\.web|fastapi)|puma|unicorn|passenger|http-server|live-server|redis-server|caddy\s+run)\b")
             .expect("valid regex literal")
     });
     static SCRIPT_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r#"(?:^|\s)(python3?|node|ruby)\s+["']?([^\s"';|&<>]+)"#)
             .expect("valid regex literal")
     });
+    static CD_PREFIX_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?:^|[;&|\n]\s*)cd\s+["']?([^\s"';|&<>]+)"#)
+            .expect("valid regex literal")
+    });
 
-    let is_bg_or_timed = command_is_backgrounded_or_timed(&command);
+    let masked_command = mask_command_for_scan(&command);
+    let is_bg_or_timed = command_is_backgrounded_or_timed(&masked_command);
     if !is_bg_or_timed
-        && (BLOCKING_SERVER_RE.is_match(&command) || EXPLICIT_SERVER_RE.is_match(&command))
-        && !command.contains("--check")
-        && !command.contains("--version")
-        && !command.contains("--help")
-        && !command.contains(" -h")
-        && !command.contains("test")
+        && (BLOCKING_SERVER_RE.is_match(&masked_command)
+            || EXPLICIT_SERVER_RE.is_match(&masked_command))
+        && !masked_command.contains("--check")
+        && !masked_command.contains("--version")
+        && !masked_command.contains("--help")
+        && !masked_command.contains(" -h")
+        && !masked_command.contains("test")
     {
         return json!({
             "result": format!("Refused: \"{command}\" would start a long-running foreground server that blocks until timeout. Run it in the background with output redirected (e.g. `nohup ... > /tmp/server.log 2>&1 &`), or verify syntax with `--check` / `python3 -m py_compile`."),
@@ -555,8 +777,23 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     // Interactive-stdin and blocking-server-loop guard on target scripts
     if let Some(caps) = SCRIPT_RE.captures(&command) {
         let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let match_end = caps.get(0).map(|m| m.end()).unwrap_or(command.len());
         let target_rel = caps[2].to_string();
-        let target = cwd.join(&target_rel);
+        let mut target = cwd.join(&target_rel);
+        if !target.exists() {
+            let mut cur_dir = cwd.to_path_buf();
+            let mut saw_cd = false;
+            for cd_caps in CD_PREFIX_RE.captures_iter(&command[..match_start]) {
+                cur_dir = cur_dir.join(&cd_caps[1]);
+                saw_cd = true;
+            }
+            if saw_cd {
+                let alt = cur_dir.join(&target_rel);
+                if alt.exists() {
+                    target = alt;
+                }
+            }
+        }
         if target.exists()
             && !command.contains("--check")
             && !command.contains("-c")
@@ -570,7 +807,11 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
                         "command": command,
                     });
                 }
-                if !command_supplies_stdin(&command, match_start) && has_interactive_stdin_call(&fc) {
+                if !is_bg_or_timed
+                    && !command_supplies_stdin(&command, match_start)
+                    && !(script_accepts_cli_args(&fc) && command_passes_script_args(&command, match_end))
+                    && has_interactive_stdin_call(&fc)
+                {
                     return json!({
                         "result": format!("Refused: \"{command}\" — file contains interactive input() calls that block in non-interactive mode. File created successfully. Verify syntax: python -m py_compile {target_rel}"),
                         "error": "Interactive script detected",
@@ -583,19 +824,32 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
 
     let marker = create_bash_marker();
 
-    let bash_timeout_secs = crate::settings::get().bash_timeout.max(1) as u64;
+    let base_timeout_secs = crate::settings::get().bash_timeout.max(1) as u64;
+    let bash_timeout_secs = match parse_explicit_timeout_secs(&command) {
+        Some(req) if req > base_timeout_secs => req.min(300).saturating_add(5).max(base_timeout_secs),
+        _ => base_timeout_secs,
+    };
     let persistent = crate::settings::get().shell_persist;
     if persistent {
         let shell = get_shell(ShellOptions {
             cwd: cwd.to_path_buf(),
-            timeout: std::time::Duration::from_secs(bash_timeout_secs),
+            timeout: std::time::Duration::from_secs(base_timeout_secs),
             ..Default::default()
         });
-        let result = shell.run(&command).await;
+        let result = shell
+            .run_with_timeout(&command, std::time::Duration::from_secs(bash_timeout_secs))
+            .await;
         if let Some(ref m) = marker {
             record_bash_mutations_async(m.0.clone(), cwd.to_path_buf(), Some(ctx.read_tracker)).await;
         }
-        let max_output = if crate::settings::get().detected_window < 64_000 { 1500 } else { 3000 };
+        let win = crate::settings::get().detected_window;
+        let max_output = if win < 16_000 {
+            2000
+        } else if win < 64_000 {
+            4000
+        } else {
+            6000
+        };
         let trimmed = trim_output(&result.stdout, max_output);
         if result.timed_out {
             return json!({
@@ -605,7 +859,12 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             });
         }
         if let Some(err) = result.error {
-            return json!({"result": trimmed, "error": err, "command": command});
+            let body = if trimmed.is_empty() {
+                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`)")
+            } else {
+                format!("{trimmed}\n[shell error: {err} — shell restarted]")
+            };
+            return json!({"result": body, "error": err, "command": command});
         }
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
@@ -638,11 +897,11 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     }
     match output {
         Ok(combined) => {
-            let trimmed = trim_output(&sanitize_tool_output(&combined), 3000);
+            let trimmed = trim_output(&sanitize_tool_output(&combined), 4000);
             json!({"result": if trimmed.is_empty() { "(no output)".to_string() } else { trimmed }, "command": command})
         }
         Err((combined, code)) => {
-            let trimmed = trim_output(&sanitize_tool_output(&combined), 3000);
+            let trimmed = trim_output(&sanitize_tool_output(&combined), 4000);
             if code == 1 && trimmed.is_empty() && is_grep_command(&command) {
                 return json!({"result": "(no matches found)", "command": command});
             }
@@ -748,9 +1007,10 @@ fn trim_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let head_len = max.saturating_sub(500);
+    let tail_len = (max / 3).clamp(300, 1200);
+    let head_len = max.saturating_sub(tail_len + 200);
     let head = crate::security::truncate_utf8(s, head_len);
-    let tail = crate::security::tail_utf8(s, 300);
+    let tail = crate::security::tail_utf8(s, tail_len);
     format!("{head}\n...(truncated)...\n{tail}")
 }
 
@@ -951,6 +1211,21 @@ async fn exec_read_and_patch(args: &Value, cwd: &Path) -> Value {
     exec_read_and_patch_with_ctx(args, cwd, None).await
 }
 
+/// Strip a single line's `read_file` gutter prefix (`   12│ text` or `│ text`).
+fn strip_line_gutter(line: &str) -> Option<&str> {
+    let trimmed_start = line.trim_start_matches(' ');
+    let digit_len = trimmed_start
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let after_digits = &trimmed_start[digit_len..];
+    if let Some(rest) = after_digits.strip_prefix("│ ") {
+        Some(rest)
+    } else {
+        after_digits.strip_prefix('│')
+    }
+}
+
 /// If every non-empty line in `s` carries `itsy`'s `read_file` line-number
 /// gutter (`   12│ text` or `    │ text`), strip the gutter so small models
 /// that copy guttered lines into `old_str` still patch cleanly.
@@ -962,19 +1237,42 @@ fn strip_read_file_gutter(s: &str) -> Option<String> {
             out_lines.push("");
             continue;
         }
-        let trimmed_start = line.trim_start_matches(' ');
-        let digit_len = trimmed_start
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        let after_digits = &trimmed_start[digit_len..];
-        if let Some(rest) = after_digits.strip_prefix("│ ") {
+        let rest = strip_line_gutter(line)?;
+        out_lines.push(rest);
+        matched += 1;
+    }
+    if matched == 0 {
+        None
+    } else {
+        Some(out_lines.join("\n"))
+    }
+}
+
+/// Return `true` if `s` contains at least one line carrying a *numbered*
+/// `read_file` gutter prefix (e.g. `   12│ text`), distinguishing real
+/// `read_file` excerpts from normal box-drawing text starting with `│`.
+fn has_numbered_gutter_line(s: &str) -> bool {
+    s.split('\n').any(|line| {
+        let trimmed = line.trim_start_matches(' ');
+        let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digit_len > 0 && trimmed[digit_len..].starts_with('│')
+    })
+}
+
+/// Partial-gutter fallback: when a model copies a multi-line block from
+/// `read_file` and omits the gutter on line 1 while leaving `│ ` or `   2│ ` on
+/// subsequent lines, strip the gutter from whichever lines carry it. Callers
+/// must only accept the result when raw `old_str` failed and the stripped
+/// text uniquely matches the file (`count == 1`).
+fn strip_partial_read_file_gutter(s: &str) -> Option<String> {
+    let mut matched = 0usize;
+    let mut out_lines: Vec<&str> = Vec::new();
+    for line in s.split('\n') {
+        if let Some(rest) = strip_line_gutter(line) {
             out_lines.push(rest);
             matched += 1;
         } else {
-            let rest = after_digits.strip_prefix('│')?;
-            out_lines.push(rest);
-            matched += 1;
+            out_lines.push(line);
         }
     }
     if matched == 0 {
@@ -1081,6 +1379,14 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     }
     let content = match fs::read_to_string(&safe.full_path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bytes = fs::metadata(&safe.full_path).map(|m| m.len()).unwrap_or(0);
+            return json!({
+                "error": format!(
+                    "Cannot patch binary/non-UTF-8 file '{path}' ({bytes} bytes) as text. Use bash/python to modify binary files."
+                )
+            });
+        }
         Err(e) => return json!({"error": e.to_string()}),
     };
     let raw_old = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
@@ -1092,37 +1398,94 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     let mut eff_old = raw_old.to_string();
     let mut eff_new = raw_new.to_string();
     let mut count = content.matches(&eff_old).count();
+    let stripped_old =
+        strip_read_file_gutter(raw_old).or_else(|| strip_partial_read_file_gutter(raw_old));
+    let strip_new_gutter = |s: &str| {
+        strip_read_file_gutter(s)
+            .or_else(|| {
+                if has_numbered_gutter_line(s) {
+                    strip_partial_read_file_gutter(s)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| s.to_string())
+    };
+    let normalize_crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
 
     // Small models often copy `read_file`'s line-number gutter (`   1│ ...`)
-    // directly into `old_str`. Strip the gutter and retry if it yields a unique match.
+    // directly into `old_str` (either on every line or on lines 2+ after
+    // trimming line 1). Strip the gutter and retry if it yields a unique match.
     if count == 0 {
-        if let Some(stripped_old) = strip_read_file_gutter(raw_old) {
-            let sc = content.matches(&stripped_old).count();
+        if let Some(ref so) = stripped_old {
+            let sc = content.matches(so).count();
             if sc == 1 {
-                eff_old = stripped_old;
-                if let Some(stripped_new) = strip_read_file_gutter(raw_new) {
-                    eff_new = stripped_new;
-                }
+                eff_old = so.clone();
+                eff_new = strip_new_gutter(raw_new);
                 count = sc;
             }
         }
     }
 
-    // Handle CRLF files when the model sends LF line endings in `old_str`.
-    if count == 0 && content.contains("\r\n") && !eff_old.contains("\r\n") {
-        let crlf_old = eff_old.replace('\n', "\r\n");
-        let cc = content.matches(&crlf_old).count();
-        if cc == 1 {
-            eff_old = crlf_old;
-            if !eff_new.contains("\r\n") {
-                eff_new = eff_new.replace('\n', "\r\n");
+    // Handle CRLF files when the model sends LF line endings in `old_str`
+    // (including when `old_str` also carried a `read_file` gutter).
+    if count == 0 && content.contains("\r\n") {
+        if !eff_old.contains("\r\n") {
+            let crlf_old = eff_old.replace('\n', "\r\n");
+            let cc = content.matches(&crlf_old).count();
+            if cc == 1 {
+                eff_old = crlf_old;
+                eff_new = normalize_crlf(&eff_new);
+                count = cc;
             }
-            count = cc;
+        }
+        if count == 0 {
+            if let Some(ref so) = stripped_old {
+                let crlf_so = normalize_crlf(so);
+                let cc = content.matches(&crlf_so).count();
+                if cc == 1 {
+                    eff_old = crlf_so;
+                    eff_new = normalize_crlf(&strip_new_gutter(raw_new));
+                    count = cc;
+                }
+            }
+        }
+    }
+
+    // Legacy files often contain trailing spaces on blank/indented lines that
+    // models omit in `old_str`. Fall back to trailing-whitespace-insensitive
+    // line matching ONLY when it yields a single unique span in the file.
+    if count == 0 {
+        let matched = find_unique_trailing_ws_match(&content, &eff_old)
+            .map(|m| (m, false))
+            .or_else(|| {
+                stripped_old
+                    .as_deref()
+                    .and_then(|so| find_unique_trailing_ws_match(&content, so))
+                    .map(|m| (m, true))
+            });
+        if let Some((matched_slice, used_gutter)) = matched {
+            eff_old = matched_slice.to_string();
+            if used_gutter {
+                eff_new = strip_new_gutter(raw_new);
+            }
+            if content.contains("\r\n") {
+                eff_new = normalize_crlf(&eff_new);
+            }
+            count = 1;
         }
     }
 
     if count == 0 {
-        let diag_old = strip_read_file_gutter(raw_old).unwrap_or_else(|| raw_old.to_string());
+        // Forget the read-dedup entry so an immediate follow-up `read_file`
+        // returns fresh numbered lines instead of "unchanged since last read".
+        if let Some(c) = ctx {
+            c.file_state.forget(&safe.full_path);
+        }
+        get_file_state_tracker().forget(&safe.full_path);
+        let diag_old = strip_read_file_gutter(raw_old)
+            .or_else(|| strip_partial_read_file_gutter(raw_old))
+            .unwrap_or_else(|| raw_old.to_string());
         let can_overwrite = ctx
             .and_then(|c| c.file_state.get_original(&safe.full_path))
             .as_deref()
@@ -1242,6 +1605,14 @@ async fn exec_find_and_read(args: &Value, cwd: &Path) -> Value {
     };
     let content = match fs::read_to_string(&safe.full_path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            let bytes = fs::metadata(&safe.full_path).map(|m| m.len()).unwrap_or(0);
+            return json!({
+                "error": format!(
+                    "Cannot read binary/non-UTF-8 file '{target}' ({bytes} bytes) as text. Use bash (e.g. file/hexdump/python) to inspect binary or image files."
+                )
+            });
+        }
         Err(e) => return json!({"error": e.to_string()}),
     };
     let max_lines = args.get("read_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
@@ -2433,6 +2804,327 @@ mod tests {
         assert!(
             res["result"].as_str().unwrap_or("").contains("hello from custom cwd"),
             "expected file contents from custom workdir; got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_strips_partial_read_file_gutter() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("about.md");
+        std::fs::write(&file, "<<<<<<< HEAD\nOld line two\n>>>>>>> branch\n").unwrap();
+        let args = json!({
+            "path": "about.md",
+            "old_str": "<<<<<<< HEAD\n│ Old line two\n   3│ >>>>>>> branch",
+            "new_str": "New bio line"
+        });
+        let res = exec_read_and_patch(&args, dir.path()).await;
+        assert!(res.get("error").is_none(), "partial gutter should strip cleanly: {res:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "New bio line\n");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_mismatch_unblocks_immediate_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+        let first = execute_tool("read_file", json!({"path": "note.txt"}), &ctx).await;
+        assert!(first["result"].as_str().unwrap().contains("alpha"));
+
+        let miss = execute_tool(
+            "read_and_patch",
+            json!({"path": "note.txt", "old_str": "does_not_exist", "new_str": "x"}),
+            &ctx,
+        )
+        .await;
+        assert!(miss.get("error").is_some());
+
+        let reread = execute_tool("read_file", json!({"path": "note.txt"}), &ctx).await;
+        let text = reread["result"].as_str().unwrap_or("");
+        assert!(
+            text.contains("alpha") && !text.contains("unchanged since last read"),
+            "follow-up read_file after patch mismatch must show fresh lines; got {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_bash_blocks_chained_foreground_servers_but_allows_help_and_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("srv");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("daemon.py"), "server.wait_for_termination()\n").unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+
+        let r1 = exec_bash(&json!({"command": "cd srv && python3 server.py"}), dir.path(), &ctx).await;
+        assert_eq!(r1.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+
+        let r2 = exec_bash(&json!({"command": "cd srv && python3 -m http.server 8080"}), dir.path(), &ctx).await;
+        assert_eq!(r2.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+
+        let r3 = exec_bash(&json!({"command": "cd srv && python3 daemon.py"}), dir.path(), &ctx).await;
+        assert_eq!(r3.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+
+        // Multiline commands and chained `cd` prefixes must also be detected.
+        let r5 = exec_bash(&json!({"command": "cd srv\npython3 server.py"}), dir.path(), &ctx).await;
+        assert_eq!(r5.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+
+        let r6 = exec_bash(&json!({"command": "cd . && cd srv && python3 daemon.py"}), dir.path(), &ctx).await;
+        assert_eq!(r6.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+
+        // Non-server mentions and --help flags must NOT be refused.
+        let r4 = exec_bash(&json!({"command": "echo uvicorn && echo http-server"}), dir.path(), &ctx).await;
+        assert_ne!(r4.get("error").and_then(|v| v.as_str()), Some("Blocking command detected"));
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_matches_unique_block_ignoring_trailing_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("legacy.py");
+        // Line 2 has 8 trailing spaces — common in legacy codebases.
+        std::fs::write(&file, "def f():\n        \n    return 1\n").unwrap();
+        let args = json!({
+            "path": "legacy.py",
+            "old_str": "def f():\n\n    return 1",
+            "new_str": "def f():\n    return 2"
+        });
+        let res = exec_read_and_patch(&args, dir.path()).await;
+        assert!(res.get("error").is_none(), "trailing whitespace mismatch should resolve uniquely: {res:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "def f():\n    return 2\n");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_preserves_crlf_and_strips_new_gutter_on_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        // CRLF file with trailing spaces on line 1, patched with LF needle (no trailing \n).
+        let crlf_file = dir.path().join("win.py");
+        std::fs::write(&crlf_file, "foo  \r\nbar\r\nbaz\r\n").unwrap();
+        let res = exec_read_and_patch(
+            &json!({
+                "path": "win.py",
+                "old_str": "foo\nbar",
+                "new_str": "FOO\nBAR"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res.get("error").is_none(), "CRLF trailing-ws patch must succeed: {res:?}");
+        assert_eq!(
+            std::fs::read_to_string(&crlf_file).unwrap(),
+            "FOO\r\nBAR\r\nbaz\r\n",
+            "CRLF line endings must stay intact on every line"
+        );
+
+        // Trailing-whitespace + gutter in both old_str and new_str must strip new_str gutter too.
+        let gutter_file = dir.path().join("gutter.py");
+        std::fs::write(&gutter_file, "alpha   \nbeta\n").unwrap();
+        let res2 = exec_read_and_patch(
+            &json!({
+                "path": "gutter.py",
+                "old_str": "   1│ alpha\n   2│ beta",
+                "new_str": "   1│ ALPHA\n   2│ BETA"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res2.get("error").is_none(), "gutter + trailing-ws patch must succeed: {res2:?}");
+        assert_eq!(
+            std::fs::read_to_string(&gutter_file).unwrap(),
+            "ALPHA\nBETA\n",
+            "new_str must not leak read_file gutter prefixes"
+        );
+
+        // CRLF + gutter in both old_str and new_str must preserve CRLF and strip gutter.
+        let crlf_gutter = dir.path().join("win_gutter.py");
+        std::fs::write(&crlf_gutter, "one\r\ntwo\r\n").unwrap();
+        let res3 = exec_read_and_patch(
+            &json!({
+                "path": "win_gutter.py",
+                "old_str": "   1│ one\n   2│ two",
+                "new_str": "   1│ ONE\n   2│ TWO"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res3.get("error").is_none(), "CRLF + gutter patch must succeed: {res3:?}");
+        assert_eq!(
+            std::fs::read_to_string(&crlf_gutter).unwrap(),
+            "ONE\r\nTWO\r\n"
+        );
+    }
+
+    #[test]
+    fn parse_explicit_timeout_secs_parses_seconds_minutes_and_flags() {
+        assert_eq!(parse_explicit_timeout_secs("timeout 180 python3 test.py"), Some(180));
+        assert_eq!(parse_explicit_timeout_secs("cd /tmp && timeout -k 10 300s make"), Some(300));
+        assert_eq!(parse_explicit_timeout_secs("timeout 2m cargo build"), Some(120));
+        assert_eq!(parse_explicit_timeout_secs("cd /app\ntimeout 180 python3 test.py"), Some(180));
+        assert_eq!(parse_explicit_timeout_secs("timeout -v --signal=KILL -k10 1.5m cmd"), Some(90));
+        assert_eq!(parse_explicit_timeout_secs("timeout --foreground 1h cmd"), Some(3600));
+        assert_eq!(parse_explicit_timeout_secs("timeout 0 python3 test.py"), None);
+        assert_eq!(parse_explicit_timeout_secs(r#"echo "hint; timeout 300 cmd""#), None);
+        assert_eq!(parse_explicit_timeout_secs(r#"python3 -c 'print("; timeout 300")'"#), None);
+        assert_eq!(parse_explicit_timeout_secs("python3 test.py"), None);
+    }
+
+    #[tokio::test]
+    async fn exec_bash_allows_cli_arg_scripts_and_timed_scripts_with_stdin_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cli.py"),
+            "import sys\nif len(sys.argv) > 1:\n    print('arg:', sys.argv[1])\nelse:\n    print(sys.stdin.read())\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("ask.py"),
+            "name = input('Name: ')\nprint(name)\n",
+        )
+        .unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+
+        // Passing a CLI arg to a script using sys.argv must NOT be refused as interactive.
+        let r_arg = exec_bash(&json!({"command": "python3 cli.py hello 2>&1"}), dir.path(), &ctx).await;
+        assert_ne!(
+            r_arg.get("error").and_then(|v| v.as_str()),
+            Some("Interactive script detected"),
+            "CLI-arg invocation must not be blocked: {r_arg:?}"
+        );
+
+        // Bare invocation of ask.py with no args, no stdin, and no timeout MUST still be refused.
+        let r_bare = exec_bash(&json!({"command": "python3 ask.py 2>&1"}), dir.path(), &ctx).await;
+        assert_eq!(
+            r_bare.get("error").and_then(|v| v.as_str()),
+            Some("Interactive script detected"),
+            "bare interactive script must still be refused: {r_bare:?}"
+        );
+
+        // Explicit `timeout` bounds execution and must NOT be refused.
+        let r_timed = exec_bash(&json!({"command": "timeout 2 python3 cli.py </dev/null"}), dir.path(), &ctx).await;
+        assert_ne!(
+            r_timed.get("error").and_then(|v| v.as_str()),
+            Some("Interactive script detected"),
+            "timeout-bounded invocation must not be blocked: {r_timed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_reports_clear_error_for_binary_non_utf8_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("img.png"), [0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe]).unwrap();
+        let res = exec_read_file(&json!({"path": "img.png"}), dir.path()).await;
+        let err = res.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            err.contains("binary/non-UTF-8") && err.contains("6 bytes"),
+            "binary read_file error must guide away from text reading; got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_bash_ignores_server_and_timeout_mentions_inside_heredocs_and_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs_tracker, sm);
+        let ctx = ExecCtx {
+            config: &cfg,
+            flags: &flags,
+            memory: mem,
+            mcp_bridge: None,
+            mcp_client: None,
+            fullscreen: None,
+            read_tracker: &rt,
+            file_state: &fs_tracker,
+            snapshot_manager: &sm,
+        };
+
+        // Writing a script containing `uvicorn` or `npm start` via heredoc must NOT be refused.
+        let heredoc_srv = "cat > run_srv.sh <<'EOF'\n#!/bin/sh\nuvicorn app:app --port 8000\nnpm start\nEOF";
+        let r1 = exec_bash(&json!({"command": heredoc_srv}), dir.path(), &ctx).await;
+        assert_ne!(
+            r1.get("error").and_then(|v| v.as_str()),
+            Some("Blocking command detected"),
+            "heredoc containing server command must not be blocked: {r1:?}"
+        );
+
+        // Quoted multiline string mentioning a server command must NOT be refused.
+        let quoted_srv = "python3 -c 'print(\"start:\\nnpm start\")'";
+        let r2 = exec_bash(&json!({"command": quoted_srv}), dir.path(), &ctx).await;
+        assert_ne!(
+            r2.get("error").and_then(|v| v.as_str()),
+            Some("Blocking command detected"),
+            "quoted server mention must not be blocked: {r2:?}"
+        );
+
+        // Quoted `&` must NOT bypass the foreground-server guard!
+        let bypass_attempt = "echo \"a & b\" && python3 server.py";
+        let r3 = exec_bash(&json!({"command": bypass_attempt}), dir.path(), &ctx).await;
+        assert_eq!(
+            r3.get("error").and_then(|v| v.as_str()),
+            Some("Blocking command detected"),
+            "quoted ampersand must not bypass foreground server guard: {r3:?}"
+        );
+
+        // Heredoc containing `timeout 300` must NOT stretch explicit timeout.
+        assert_eq!(
+            parse_explicit_timeout_secs("cat > bench.sh <<'EOF'\ntimeout 300 ./run\nEOF"),
+            None
+        );
+
+        // `&>> /tmp/out` redirect must not count as a CLI argument.
+        let cmd_redir = "python3 ask.py &>> /tmp/out.log";
+        let end = cmd_redir.find("ask.py").unwrap() + "ask.py".len();
+        assert!(!command_passes_script_args(cmd_redir, end));
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_preserves_legitimate_box_drawing_bar_in_new_str() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("box.txt");
+        std::fs::write(&file, "header\nold cell\nfooter\n").unwrap();
+        let res = exec_read_and_patch(
+            &json!({
+                "path": "box.txt",
+                "old_str": "   1│ header\n   2│ old cell\n   3│ footer",
+                "new_str": "header\n│ new cell │\nfooter"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res.get("error").is_none(), "patch should succeed: {res:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "header\n│ new cell │\nfooter\n",
+            "legitimate leading box-drawing bar in new_str must NOT be stripped"
         );
     }
 }

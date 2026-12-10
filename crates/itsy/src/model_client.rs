@@ -137,8 +137,10 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
     let max_tokens = if explicit_cap > 0 {
         explicit_cap
+    } else if ctx.force_disable_thinking {
+        4096
     } else {
-        tokens.saturating_add(4096).max(4096)
+        tokens.saturating_add(4096).max(if is_reasoning { 6144 } else { 4096 })
     };
 
     let url = format!("{}/chat/completions", ctx.base_url);
@@ -170,18 +172,18 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         /* disable = */ ctx.force_disable_thinking,
     );
 
-    // For reasoning models with an active thinking budget, stream SSE internally
-    // so runaway thinking spirals can be aborted client-side (closing the socket
-    // to cancel local GPU inference immediately) instead of burning all
-    // `max_tokens` waiting for `finish_reason=length`. Non-SSE JSON responses
-    // are still parsed transparently.
-    let use_sse_guard = tokens > 0 && !ctx.force_disable_thinking && is_reasoning;
-    let reasoning_char_cap = if use_sse_guard {
+    // For reasoning models, stream SSE internally so runaway thinking spirals
+    // AND repetitive output/tool-arg degeneration loops can be aborted
+    // client-side (closing the socket to cancel local GPU inference immediately)
+    // instead of burning all `max_tokens` waiting for `finish_reason=length`.
+    // Non-SSE JSON responses are still parsed transparently.
+    let use_sse_stream = tokens > 0 && is_reasoning;
+    let reasoning_char_cap = if use_sse_stream && !ctx.force_disable_thinking {
         compute_reasoning_char_cap(tokens, max_tokens)
     } else {
         0
     };
-    if use_sse_guard {
+    if use_sse_stream {
         body["stream"] = json!(true);
         let url_lower = ctx.base_url.to_ascii_lowercase();
         if !url_lower.contains("anthropic.com") && !url_lower.contains("claude") {
@@ -196,6 +198,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let mut attempt: u32 = 0;
     let mut net_retries: u32 = 0;
     let mut length_retried = false;
+    let mut output_loop_retried = false;
+    let mut thinking_overflowed = false;
     loop {
         attempt += 1;
         let res = match HTTP_CLIENT
@@ -213,6 +217,12 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 {
                     net_retries += 1;
                     let backoff_ms = if net_retries == 1 { 500 } else { 1500 };
+                    crate::runtime::logger::debug(
+                        "model_client",
+                        &format!(
+                            "transient transport error ({e}), retry {net_retries}/{MAX_TRANSIENT_RETRIES} in {backoff_ms}ms"
+                        ),
+                    );
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
@@ -265,18 +275,28 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
 
         let mut value: Value = if is_sse_resp {
             let cap = if length_retried { 0 } else { reasoning_char_cap };
-            match read_sse_completion(res, &body, ctx.model_name, cap, &mut |_| {}).await {
+            let detect_output_loop = !output_loop_retried;
+            match read_sse_completion(res, &body, ctx.model_name, cap, detect_output_loop, &mut |_| {}).await {
                 Some(SseCompletion::Complete(v)) => v,
-                Some(SseCompletion::ThinkingBudgetExceeded { reasoning_chars })
-                    if !length_retried =>
-                {
+                Some(SseCompletion::ThinkingBudgetExceeded {
+                    reasoning_chars,
+                    is_looping,
+                    partial_reasoning,
+                }) if !length_retried => {
                     length_retried = true;
+                    thinking_overflowed = true;
+                    let label = if is_looping {
+                        "thinking degeneration loop detected"
+                    } else {
+                        "thinking exceeded budget"
+                    };
                     emit_client_stderr(&format!(
-                        "  \x1b[33m⚠ thinking exceeded budget (~{} tokens with no output) — \
+                        "  \x1b[33m⚠ {label} (~{} tokens with no output) — \
                          retrying with thinking disabled\x1b[0m",
                         reasoning_chars / 4
                     ));
-                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
+                    let carry = (!is_looping).then_some(partial_reasoning.as_str());
+                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true, carry);
                     continue;
                 }
                 Some(SseCompletion::StalledStream { elapsed_secs }) if !length_retried => {
@@ -285,7 +305,17 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                         "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
                          retrying with thinking disabled\x1b[0m"
                     ));
-                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
+                    prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false, None);
+                    continue;
+                }
+                Some(SseCompletion::OutputLoopDetected { chars }) if !output_loop_retried => {
+                    output_loop_retried = true;
+                    emit_client_stderr(&format!(
+                        "  \x1b[33m⚠ output degeneration loop detected (~{} tokens) — \
+                         retrying at higher temperature\x1b[0m",
+                        chars / 4
+                    ));
+                    prepare_output_loop_retry(&mut body, ctx.base_url, tokens);
                     continue;
                 }
                 _ => return None,
@@ -305,13 +335,23 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             .pointer("/choices/0/finish_reason")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if finish_reason == "length" && tokens > 0 && !length_retried {
+        if finish_reason == "length"
+            && tokens > 0
+            && !ctx.force_disable_thinking
+            && !length_retried
+        {
             length_retried = true;
+            thinking_overflowed = true;
             emit_client_stderr(
                 "  \x1b[33m⚠ finish_reason=length with thinking enabled — \
                  retrying with thinking disabled\x1b[0m",
             );
-            prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true);
+            let partial = value
+                .pointer("/choices/0/message/reasoning_content")
+                .or_else(|| value.pointer("/choices/0/message/reasoning"))
+                .and_then(|v| v.as_str())
+                .filter(|r| !reasoning_is_looping(r));
+            prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true, partial);
             continue;
         }
 
@@ -370,7 +410,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
             }
         }
 
-        if length_retried {
+        if thinking_overflowed {
             value["_itsy_thinking_aborted"] = json!(true);
         }
         return Some(value);
@@ -431,8 +471,10 @@ pub async fn chat_completion_streaming(
     let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
     let max_tokens = if explicit_cap > 0 {
         explicit_cap
+    } else if ctx.force_disable_thinking {
+        4096
     } else {
-        tokens.saturating_add(4096).max(4096)
+        tokens.saturating_add(4096).max(if is_reasoning { 6144 } else { 4096 })
     };
 
     let mut body = json!({
@@ -462,6 +504,8 @@ pub async fn chat_completion_streaming(
 
     let url = format!("{}/chat/completions", ctx.base_url);
     let mut thinking_retried = false;
+    let mut output_loop_retried = false;
+    let mut thinking_overflowed = false;
 
     let mut value = loop {
         let res = match HTTP_CLIENT
@@ -494,18 +538,28 @@ pub async fn chat_completion_streaming(
         }
 
         let cap = if thinking_retried { 0 } else { reasoning_char_cap };
-        match read_sse_completion(res, &body, ctx.model_name, cap, &mut on_event).await {
+        let detect_output_loop = !output_loop_retried;
+        match read_sse_completion(res, &body, ctx.model_name, cap, detect_output_loop, &mut on_event).await {
             Some(SseCompletion::Complete(v)) => break v,
-            Some(SseCompletion::ThinkingBudgetExceeded { reasoning_chars })
-                if !thinking_retried =>
-            {
+            Some(SseCompletion::ThinkingBudgetExceeded {
+                reasoning_chars,
+                is_looping,
+                partial_reasoning,
+            }) if !thinking_retried => {
                 thinking_retried = true;
+                thinking_overflowed = true;
+                let label = if is_looping {
+                    "thinking degeneration loop detected"
+                } else {
+                    "thinking exceeded budget"
+                };
                 emit_client_stderr(&format!(
-                    "  \x1b[33m⚠ thinking exceeded budget (~{} tokens with no output) — \
+                    "  \x1b[33m⚠ {label} (~{} tokens with no output) — \
                      retrying with thinking disabled\x1b[0m",
                     reasoning_chars / 4
                 ));
-                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false);
+                let carry = (!is_looping).then_some(partial_reasoning.as_str());
+                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false, carry);
                 continue;
             }
             Some(SseCompletion::StalledStream { elapsed_secs }) if !thinking_retried => {
@@ -514,7 +568,17 @@ pub async fn chat_completion_streaming(
                     "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
                      retrying with thinking disabled\x1b[0m"
                 ));
-                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false);
+                prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, false, None);
+                continue;
+            }
+            Some(SseCompletion::OutputLoopDetected { chars }) if !output_loop_retried => {
+                output_loop_retried = true;
+                emit_client_stderr(&format!(
+                    "  \x1b[33m⚠ output degeneration loop detected (~{} tokens) — \
+                     retrying at higher temperature\x1b[0m",
+                    chars / 4
+                ));
+                prepare_output_loop_retry(&mut body, ctx.base_url, tokens);
                 continue;
             }
             _ => return None,
@@ -532,8 +596,9 @@ pub async fn chat_completion_streaming(
         }
     }
 
-    crate::model::chat_log::record(&body, &value, if thinking_retried { 2 } else { 1 });
-    if thinking_retried {
+    let attempts = 1 + u32::from(thinking_retried) + u32::from(output_loop_retried);
+    crate::model::chat_log::record(&body, &value, attempts);
+    if thinking_overflowed {
         value["_itsy_thinking_aborted"] = json!(true);
     }
     Some(value)
@@ -545,12 +610,16 @@ pub async fn chat_completion_streaming(
 /// Disables thinking, gently raises greedy temperatures to at least `0.3`
 /// (only when the body already carries `temperature`, preserving endpoints
 /// that forbid it), and appends a transient `[SYSTEM]` steer telling the model
-/// not to repeat its immediately preceding tool call.
+/// not to repeat its immediately preceding tool call. When genuine non-looping
+/// `partial_reasoning` is supplied, its concise tail is carried over inside
+/// the transient steer so the retry executes the reasoning it just completed
+/// instead of restarting cold.
 fn prepare_thinking_disabled_retry(
     body: &mut Value,
     base_url: &str,
     tokens: u32,
     strip_stream: bool,
+    partial_reasoning: Option<&str>,
 ) {
     if strip_stream {
         if let Some(obj) = body.as_object_mut() {
@@ -565,10 +634,77 @@ fn prepare_thinking_disabled_retry(
         /* disable = */ true,
     );
     if let Some(temp) = body.get("temperature").and_then(|v| v.as_f64()) {
-        if temp < 0.3 {
-            body["temperature"] = json!(0.3);
+        if temp < 0.35 {
+            body["temperature"] = json!(0.35);
         }
     }
+    cap_retry_max_tokens(body, 4096);
+    if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
+        let already_steered = msgs
+            .last()
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.starts_with("[SYSTEM]"))
+            .unwrap_or(false);
+        if !already_steered {
+            let carryover = partial_reasoning
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && has_lexical_variety(r.as_bytes()))
+                .map(|r| {
+                    let raw_tail = crate::security::tail_utf8(r, 1_500);
+                    let clean_tail = if raw_tail.len() < r.len() {
+                        raw_tail
+                            .find('\n')
+                            .or_else(|| raw_tail.find(' '))
+                            .map(|idx| raw_tail[idx + 1..].trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(raw_tail)
+                    } else {
+                        raw_tail
+                    };
+                    format!(
+                        "\nHere is where your reasoning left off:\n<partial_reasoning>\n{clean_tail}\n</partial_reasoning>\n"
+                    )
+                })
+                .unwrap_or_default();
+            msgs.push(json!({
+                "role": "user",
+                "content": format!(
+                    "[SYSTEM] Your internal reasoning exceeded the step budget before producing an action, so thinking is disabled for this retry.{carryover} Do NOT repeat your previous tool call. Take the next concrete step now (edit a file, run a different command, or give your final answer)."
+                ),
+            }));
+        }
+    }
+}
+
+/// Cap `max_tokens` / `max_completion_tokens` on a thinking-disabled retry so
+/// a degenerate follow-up cannot burn 6k+ tokens.
+fn cap_retry_max_tokens(body: &mut Value, ceiling: u64) {
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(cur) = body.get(key).and_then(|v| v.as_u64()) {
+            if cur > ceiling {
+                body[key] = json!(ceiling);
+            }
+        }
+    }
+}
+
+/// Mutate an outgoing request body for a streaming retry after visible content
+/// or tool-call arguments entered a repetitive token degeneration loop.
+/// Keeps `stream: true` active so the retry stays guarded, raises sampling
+/// temperature to escape the greedy repetition attractor, and disables thinking.
+fn prepare_output_loop_retry(body: &mut Value, base_url: &str, tokens: u32) {
+    crate::model::thinking_budget::apply_thinking_budget(
+        body,
+        base_url,
+        tokens,
+        /* disable = */ true,
+    );
+    if let Some(temp) = body.get("temperature").and_then(|v| v.as_f64()) {
+        let bumped = (temp + 0.45).clamp(0.6, 0.85);
+        body["temperature"] = json!(bumped);
+    }
+    cap_retry_max_tokens(body, 4096);
     if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
         let already_steered = msgs
             .last()
@@ -579,7 +715,7 @@ fn prepare_thinking_disabled_retry(
         if !already_steered {
             msgs.push(json!({
                 "role": "user",
-                "content": "[SYSTEM] Your internal reasoning exceeded the step budget before producing an action, so thinking is disabled for this retry. Do NOT repeat your previous tool call. Take the next concrete step now (edit a file, run a different command, or give your final answer).",
+                "content": "[SYSTEM] Your previous generation entered a repetitive token loop and was aborted. Do NOT repeat the same pattern or command. Emit one clean, concise tool call or give your final answer.",
             }));
         }
     }
@@ -588,8 +724,122 @@ fn prepare_thinking_disabled_retry(
 #[derive(Debug)]
 enum SseCompletion {
     Complete(Value),
-    ThinkingBudgetExceeded { reasoning_chars: usize },
+    ThinkingBudgetExceeded {
+        reasoning_chars: usize,
+        is_looping: bool,
+        partial_reasoning: String,
+    },
     StalledStream { elapsed_secs: u64 },
+    OutputLoopDetected { chars: usize },
+}
+
+/// Return true if `bytes` contains at least `min_distinct` distinct
+/// non-whitespace byte values.
+fn has_distinct_non_ws(bytes: &[u8], min_distinct: usize) -> bool {
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    for &b in bytes {
+        if !b.is_ascii_whitespace() && !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+            if distinct >= min_distinct {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return true if `bytes` contains at least `min_distinct` distinct
+/// ASCII alphabetic letters (case-insensitive). Filters out numeric arrays
+/// (`0, 0, ...`), hex arrays (`0x00, ...`), binary escape padding (`\x00...`),
+/// and Markdown table rules (`| --- |`).
+fn has_distinct_ascii_alpha(bytes: &[u8], min_distinct: usize) -> bool {
+    let mut seen = [false; 26];
+    let mut distinct = 0usize;
+    for &b in bytes {
+        let lower = b.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+            let idx = (lower - b'a') as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                distinct += 1;
+                if distinct >= min_distinct {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return true if `bytes` contains at least 6 distinct non-whitespace ASCII/UTF-8
+/// byte values (filtering out single-character runs, zero-padding, dashes, or
+/// fixed-width record diagrams like `"000000..."` or `"    ..."`).
+fn has_lexical_variety(bytes: &[u8]) -> bool {
+    has_distinct_non_ws(bytes, 6)
+}
+
+/// Detect repetitive token degeneration in visible `content` or streamed
+/// `tool_calls` arguments (e.g. `|port|port|port|port...` or a repeated
+/// sentence/JSON key). Checks only the tail of `text` so it is O(1) per chunk
+/// and avoids false positives on normal code, numeric/hex/null arrays,
+/// Markdown tables, or whitespace/ASCII dividers.
+fn output_is_degenerating(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if n < 240 {
+        return false;
+    }
+    // Short token loops (4..=31 bytes, e.g. `|port`, `,"x":1`): require at least
+    // 12 contiguous back-to-back repeats spanning >= 240 bytes with >= 3 distinct
+    // non-whitespace bytes and >= 2 distinct ASCII letters so numeric/hex/null
+    // arrays (`0, 0, ...`, `0x00, ...`, `\x00...`), Markdown table rules
+    // (`| --- |`), and short boolean/None lists never false-trigger.
+    for win in 4..=31usize {
+        let needed = 240usize.div_ceil(win).max(12);
+        if n < win * needed {
+            continue;
+        }
+        let unit = &bytes[n - win..n];
+        if !has_distinct_non_ws(unit, 3) || !has_distinct_ascii_alpha(unit, 2) {
+            continue;
+        }
+        let mut ok = true;
+        for k in 2..=needed {
+            if &bytes[n - k * win..n - (k - 1) * win] != unit {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    // Medium/long phrase loops (32..=160 bytes): >= 5 contiguous repeats spanning
+    // >= 240 bytes with real lexical & alphabetic variety so 4 identical code or
+    // table lines never false-trigger.
+    for win in 32..=160usize {
+        let needed = 240usize.div_ceil(win).max(5);
+        if n < win * needed {
+            continue;
+        }
+        let unit = &bytes[n - win..n];
+        if !has_lexical_variety(unit) || !has_distinct_ascii_alpha(unit, 3) {
+            continue;
+        }
+        let mut ok = true;
+        for k in 2..=needed {
+            if &bytes[n - k * win..n - (k - 1) * win] != unit {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Compute the destructive client-side SSE reasoning abort ceiling (in bytes).
@@ -607,27 +857,83 @@ fn compute_reasoning_char_cap(tokens: u32, max_tokens: u32) -> usize {
     generous.min(max_safe)
 }
 
-/// Detect true degeneration loops inside reasoning text: a contiguous 32..160-byte
-/// block repeated 3 times back-to-back at the tail of reasoning (avoiding false
-/// positives when the model cites the same filename/URL/snippet across different
-/// paragraphs while comparing diffs).
+/// Count non-overlapping occurrences of `needle` inside `haystack`.
+fn count_non_overlapping(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if &haystack[i..i + needle.len()] == needle {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Detect true degeneration loops inside reasoning text, catching both short
+/// sentence loops and paragraph-length / prefix-varied loops (e.g. repeating a
+/// 220-500 byte thought verbatim or alternating `"Wait, ..."` / `"Hmm, ..."`
+/// around an identical 120+ byte core 3+ times), while avoiding false positives
+/// when the model legitimately quotes a traceback or before/after code block
+/// twice during analysis.
 fn reasoning_is_looping(reasoning: &str) -> bool {
-    if reasoning.len() < 2000 {
+    if reasoning.len() < 1500 {
         return false;
     }
     let bytes = reasoning.as_bytes();
     let n = bytes.len();
-    for win in 32..=160usize {
+
+    // Pass A: exact 3× contiguous tail repeat (32..=600 bytes).
+    for win in 32..=600usize {
         if n < win * 3 {
             break;
         }
         let a = &bytes[n - win..n];
         let b = &bytes[n - 2 * win..n - win];
         let c = &bytes[n - 3 * win..n - 2 * win];
-        if a == b && b == c {
+        if a == b && b == c && has_lexical_variety(a) {
             return true;
         }
     }
+
+    // Pass B: exact 2× contiguous tail repeat for long paragraphs (220..=1200 bytes).
+    for win in 220..=1200usize {
+        if n < win * 2 {
+            break;
+        }
+        let a = &bytes[n - win..n];
+        let b = &bytes[n - 2 * win..n - win];
+        if a == b && has_lexical_variety(a) && has_distinct_ascii_alpha(a, 8) {
+            return true;
+        }
+    }
+
+    // Pass C: non-contiguous / prefix-varied paragraph loops in the tail window.
+    // Require 3× occurrences of a 120-byte lexical core in the last 2400 bytes
+    // so quoting a traceback or code snippet twice (e.g. before vs after patch)
+    // never false-triggers while 3× "Wait, ..." / "Hmm, ..." / "Actually, ..."
+    // loops are still caught promptly.
+    let tail2400 = &bytes[n.saturating_sub(2400)..n];
+    for offset in [0usize, 50] {
+        let end = n.saturating_sub(offset);
+        if end < 120 {
+            continue;
+        }
+        let anchor = &bytes[end - 120..end];
+        if has_lexical_variety(anchor)
+            && has_distinct_ascii_alpha(anchor, 8)
+            && count_non_overlapping(tail2400, anchor) >= 3
+        {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -640,6 +946,7 @@ async fn read_sse_completion(
     body: &Value,
     fallback_model: &str,
     reasoning_char_cap: usize,
+    detect_output_loop: bool,
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Option<SseCompletion> {
     let mut stream = res.bytes_stream();
@@ -657,10 +964,11 @@ async fn read_sse_completion(
     // Per-chunk idle guard when `reasoning_char_cap > 0` (attempt 1 only;
     // attempt 2 passes `cap = 0` so genuinely slow CPU servers still complete
     // under the full request timeout). Catches servers like Ollama silently
-    // buffering a degenerate/unclosed `<tool_call>` block for 60+ seconds with
-    // zero SSE deltas until `finish_reason=length`.
-    const FIRST_CHUNK_STALL_SECS: u64 = 40;
-    const MID_STREAM_STALL_SECS: u64 = 25;
+    // buffering a degenerate/unclosed `<tool_call>` block for 90+ seconds with
+    // zero SSE deltas until `finish_reason=length`, while giving legitimate
+    // large server-buffered `write_file` tool calls enough headroom to finish.
+    const FIRST_CHUNK_STALL_SECS: u64 = 60;
+    const MID_STREAM_STALL_SECS: u64 = 60;
 
     'sse: loop {
         let next_item = if reasoning_char_cap > 0 {
@@ -805,12 +1113,38 @@ async fn read_sse_completion(
             if reasoning_char_cap > 0
                 && content.trim().is_empty()
                 && tool_calls_acc.is_empty()
-                && (reasoning.len() > reasoning_char_cap || reasoning_is_looping(&reasoning))
             {
-                drop(stream);
-                return Some(SseCompletion::ThinkingBudgetExceeded {
-                    reasoning_chars: reasoning.len(),
-                });
+                let is_looping = reasoning_is_looping(&reasoning);
+                if reasoning.len() > reasoning_char_cap || is_looping {
+                    drop(stream);
+                    let partial_reasoning = if is_looping {
+                        String::new()
+                    } else {
+                        reasoning.clone()
+                    };
+                    return Some(SseCompletion::ThinkingBudgetExceeded {
+                        reasoning_chars: reasoning.len(),
+                        is_looping,
+                        partial_reasoning,
+                    });
+                }
+            }
+
+            if detect_output_loop {
+                if output_is_degenerating(&content) {
+                    drop(stream);
+                    return Some(SseCompletion::OutputLoopDetected {
+                        chars: content.len(),
+                    });
+                }
+                if let Some(bad_len) = tool_calls_acc
+                    .values()
+                    .find(|tc| output_is_degenerating(&tc.arguments))
+                    .map(|tc| tc.arguments.len())
+                {
+                    drop(stream);
+                    return Some(SseCompletion::OutputLoopDetected { chars: bad_len });
+                }
             }
         }
         if eof {
@@ -2577,6 +2911,59 @@ mod tests {
         assert!(reasoning_is_looping(&looping), "3x contiguous repeat must trip loop detector");
     }
 
+    #[test]
+    fn reasoning_is_looping_catches_paragraph_and_prefix_varied_loops() {
+        let prefix: String = (0..40)
+            .map(|i| format!("Check {i}: verify field length {} and encoding.\n", i * 11))
+            .collect();
+
+        // 2x verbatim 220+ byte paragraph repeat (previously missed by 160-byte cap).
+        let para = "Let me check whether the lock is being released and re-acquired with a race condition in the worker loop. Actually the lock is acquired before sleeping inside the body, which should bound concurrency to two active workers reliably.\n\n";
+        assert!(para.len() >= 220);
+        let two_x = format!("{prefix}{para}{para}");
+        assert!(
+            reasoning_is_looping(&two_x),
+            "2x verbatim 220+ byte paragraph repeat must be caught"
+        );
+
+        // 3x prefix-varied paragraph loop ("Wait, ..." / "Hmm, ..." / "Actually, ...").
+        let core = "the destructor runs after shutdown and frees memory allocated from the custom arena, causing a segfault in the library teardown path.\n\n";
+        let varied_prefix = format!(
+            "{prefix}Wait, but {core}Hmm, but {core}Actually, {core}"
+        );
+        assert!(
+            reasoning_is_looping(&varied_prefix),
+            "3x prefix-varied paragraph loop must be caught"
+        );
+
+        // Legitimate reasoning that quotes a 220-byte traceback or code block TWICE
+        // non-contiguously (e.g. comparing before/after) must NOT false-trigger.
+        let traceback = "Traceback (most recent call last):\n  File \"/app/server.py\", line 42, in serve\n    servicer.add_generic_rpc_handlers((generic_handler,))\nAttributeError: type object 'KVStoreServicer' has no attribute 'add_generic_rpc_handlers'\n";
+        assert!(traceback.len() > 200);
+        let legit_compare = format!(
+            "{prefix}Looking at the failure:\n{traceback}\nLet me inspect the generated pb2_grpc helper signature and compare how we called it.\nWait, the error specifically says:\n{traceback}\nSo we must pass the grpc.Server instance as the second argument instead of the servicer class.\n"
+        );
+        assert!(
+            !reasoning_is_looping(&legit_compare),
+            "quoting a 220-byte traceback twice non-contiguously must NOT false-trigger"
+        );
+
+        // Non-ASCII UTF-8 looping text must be handled safely without panicking.
+        let utf8_para = "Vérification détaillée du comportement réseau — l'état interne reste cohérent après redémarrage du démon.\n";
+        let utf8_loop = format!("{prefix}{}", utf8_para.repeat(4));
+        assert!(
+            reasoning_is_looping(&utf8_loop),
+            "UTF-8 multi-byte 4x repeat must be detected without panicking"
+        );
+
+        // Low-entropy repeated hex/zero blocks must NOT false-trigger.
+        let zeros = format!("{prefix}{}", "00000000000000000000000000000000\n".repeat(40));
+        assert!(
+            !reasoning_is_looping(&zeros),
+            "low-entropy zero padding must not trigger reasoning_is_looping"
+        );
+    }
+
     #[tokio::test]
     async fn chat_completion_allows_genuine_1500_token_reasoning_without_abort() {
         let server = MockServer::start().await;
@@ -2680,7 +3067,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let req_body = json!({});
-        let completion = read_sse_completion(res, &req_body, "test-model", 0, &mut |_| {})
+        let completion = read_sse_completion(res, &req_body, "test-model", 0, true, &mut |_| {})
             .await
             .expect("must return completion");
         assert!(
@@ -2813,6 +3200,257 @@ mod tests {
             val.pointer("/choices/0/message/content").and_then(|v| v.as_str()),
             Some("visible reply")
         );
+    }
+
+    #[test]
+    fn reasoning_is_looping_ignores_low_entropy_padding_runs() {
+        let mut with_zeros: String = (0..60)
+            .map(|i| format!("Inspecting fixed record field {i} at offset {}.\n", i * 12))
+            .collect();
+        with_zeros.push_str(&"0".repeat(140));
+        assert!(with_zeros.len() > 2000);
+        assert!(
+            !reasoning_is_looping(&with_zeros),
+            "fixed-width zero padding must not false-trigger reasoning loop detector"
+        );
+
+        let mut with_dashes = with_zeros[..2100].to_string();
+        with_dashes.push_str(&"- ".repeat(80));
+        assert!(
+            !reasoning_is_looping(&with_dashes),
+            "repeated divider punctuation must not false-trigger reasoning loop detector"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_carries_over_non_looping_partial_reasoning_on_budget_retry() {
+        let server = MockServer::start().await;
+        // Emit >6400 bytes of varied, non-looping reasoning with a distinctive conclusion near the end.
+        let mut sse = String::new();
+        for i in 0..110 {
+            let chunk = format!(
+                "Step {i}: verified field offset {} and confirmed checksum alignment. ",
+                i * 19
+            );
+            sse.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning\":{}}}}}]}}\n",
+                serde_json::to_string(&chunk).unwrap()
+            ));
+        }
+        sse.push_str("data: [DONE]\n");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "applied"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55}
+            })))
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"port layout"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        let resp = chat_completion(&ctx).await.expect("must recover on retry");
+        assert_eq!(resp["choices"][0]["message"]["content"], "applied");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+        let retry_body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        let steer = retry_body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            steer.contains("<partial_reasoning>"),
+            "non-looping reasoning overflow should carry over reasoning tail: {steer}"
+        );
+        assert!(
+            steer.contains("confirmed checksum alignment"),
+            "carried tail should contain late reasoning content: {steer}"
+        );
+    }
+
+    #[test]
+    fn output_is_degenerating_catches_short_and_long_loops_without_false_positives() {
+        // Short repetitive token spiral like `|port|port|port...` in grep args.
+        let mut short_loop = "python3 -m tool --help | grep -i \"host".to_string();
+        for _ in 0..55 {
+            short_loop.push_str("|port");
+        }
+        assert!(
+            output_is_degenerating(&short_loop),
+            "repeated |port spiral must be caught as output degeneration"
+        );
+
+        // Long phrase loop (5x back-to-back).
+        let phrase = "Checking the exact configuration field again before proceeding. ";
+        let long_loop = phrase.repeat(5);
+        assert!(
+            output_is_degenerating(&long_loop),
+            "5x contiguous prose repeat must be caught as output degeneration"
+        );
+
+        // Legitimate structured code, numeric/hex/null buffers, Markdown tables,
+        // boolean/None arrays, and 4 identical table/code lines must NOT trigger.
+        let zero_array = format!("buf = [{}0]", "0, ".repeat(64));
+        assert!(!output_is_degenerating(&zero_array), "zero array literal must not trigger");
+
+        let hex_array = format!("const uint8_t key[32] = {{{}0x00}};", "0x00, ".repeat(32));
+        assert!(!output_is_degenerating(&hex_array), "hex byte array must not trigger");
+
+        let null_escape = format!("payload = b\"{}\"", "\\x00".repeat(80));
+        assert!(!output_is_degenerating(&null_escape), "binary null-escape fixture must not trigger");
+
+        let md_table = format!("{}|", "| --- ".repeat(40));
+        assert!(!output_is_degenerating(&md_table), "wide markdown table rule must not trigger");
+
+        let bool_array = format!("flags = [{}false]", "false, ".repeat(31));
+        assert!(!output_is_degenerating(&bool_array), "32-element boolean array must not trigger");
+
+        let four_rows = "| Column Name | Default Value | Description |\n".repeat(4);
+        assert!(!output_is_degenerating(&four_rows), "4 identical table rows must not trigger");
+
+        let normal_code = format!(
+            "def f(xs):\n    return [0, 0, 0, 0, 0, 0, 0, 0]\n    # {}\n    x = '0000000000000000000000000000000000000000000000000000000000000000'\n    return x\n",
+            "-".repeat(120)
+        );
+        assert!(
+            !output_is_degenerating(&normal_code),
+            "normal code with zero-strings and dash dividers must not trigger"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_aborts_degenerating_tool_arg_stream_and_retries_hotter() {
+        let server = MockServer::start().await;
+        // Attempt 1: streams a tool call whose arguments degenerate into `|port|port...`.
+        let mut sse = String::new();
+        sse.push_str(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"tool --help | grep -i \\\\\\\"host\"}}]}}]}\n",
+        );
+        for _ in 0..55 {
+            sse.push_str(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"|port\"}}]}}]}\n",
+            );
+        }
+        sse.push_str("data: [DONE]\n");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Attempt 2: clean recovery response.
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "recovered"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 4, "total_tokens": 34}
+            })))
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"check flags"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        let resp = chat_completion(&ctx).await.expect("must recover from output degeneration");
+        assert_eq!(resp["choices"][0]["message"]["content"], "recovered");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "must abort degenerating stream and retry once");
+        let retry_body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(retry_body["stream"], true, "output-loop retry must stay SSE-guarded");
+        assert!(retry_body["temperature"].as_f64().unwrap_or(0.0) >= 0.6);
+        assert!(retry_body["max_tokens"].as_u64().unwrap_or(99999) <= 4096);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_never_returns_none_when_attempt_two_is_repetitive() {
+        let server = MockServer::start().await;
+        // Both attempts stream a repetitive body; attempt 1 retries hotter,
+        // and attempt 2 MUST complete cleanly (detect_output_loop=false) rather
+        // than aborting into `None`.
+        let mut sse = String::new();
+        for _ in 0..60 {
+            sse.push_str(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"|port\"}}]}\n",
+            );
+        }
+        sse.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n");
+        sse.push_str("data: [DONE]\n");
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"write repetitive fixture"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        let resp = chat_completion(&ctx)
+            .await
+            .expect("attempt 2 must finish instead of returning None");
+        assert!(
+            resp["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("|port")
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chat_completion_skips_thinking_retry_when_thinking_already_disabled() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "partial"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 4096, "total_tokens": 4116}
+            })))
+            .mount(&server)
+            .await;
+
+        let convo = vec![json!({"role":"user","content":"write long output"})];
+        let uri = server.uri();
+        let mut ctx = chat_ctx(&uri, vec![], &convo);
+        ctx.model_name = "mimo-v2.6:latest";
+        ctx.force_disable_thinking = true;
+        let resp = chat_completion(&ctx).await.expect("must return response");
+        assert_eq!(resp["choices"][0]["message"]["content"], "partial");
+        assert!(resp.get("_itsy_thinking_aborted").is_none());
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "must not retry thinking-disabled when already disabled");
     }
 }
 

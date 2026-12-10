@@ -72,6 +72,8 @@ struct Inner {
     queue: Vec<PendingCmd>,
     dead: bool,
     generation: u64,
+    active_readers: usize,
+    bytes_read: u64,
 }
 
 pub struct ShellSession {
@@ -96,6 +98,8 @@ impl ShellSession {
                 queue: Vec::new(),
                 dead: true,
                 generation: 0,
+                active_readers: 0,
+                bytes_read: 0,
             }),
             notify: Arc::new(Notify::new()),
         }
@@ -153,6 +157,7 @@ impl ShellSession {
         };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let reader_count = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
 
         let generation = {
             let mut inner = self.inner.lock();
@@ -164,6 +169,8 @@ impl ShellSession {
             inner.stdin = Some(stdin);
             inner.buffer.clear();
             inner.dead = false;
+            inner.active_readers = reader_count;
+            inner.bytes_read = 0;
             inner.generation
         };
 
@@ -204,6 +211,7 @@ impl ShellSession {
                         return;
                     }
                     inner.buffer.push_str(&line);
+                    inner.bytes_read = inner.bytes_read.saturating_add(line.len() as u64);
                     // Hard cap on buffered output (4x the configured max).
                     // Trim from the start on a UTF-8 char boundary, keeping
                     // the tail intact so we don't slice through a sentinel.
@@ -221,17 +229,70 @@ impl ShellSession {
                 strong.notify.notify_waiters();
             }
             if let Some(strong) = weak.upgrade() {
-                // Fail any waiting commands promptly, but only if this reader still
-                // belongs to the active shell generation.
-                strong.kill_and_reset_if_gen(generation, "shell exited");
-                strong.notify.notify_waiters();
+                // Wait for both stdout and stderr readers to reach EOF before
+                // resetting on shell exit so stderr diagnostics (e.g. bash
+                // syntax errors or multi-KB error output) finish draining into
+                // `inner.buffer`. If a grandchild holds the sibling pipe open
+                // after bash exited and no new bytes arrive for 25ms, fall back
+                // to killing and resetting so the command never hangs.
+                let (last_reader, mut prev_bytes) = {
+                    let mut inner = strong.inner.lock();
+                    if inner.generation != generation {
+                        (false, 0)
+                    } else {
+                        inner.active_readers = inner.active_readers.saturating_sub(1);
+                        (inner.active_readers == 0, inner.bytes_read)
+                    }
+                };
+                let should_reset = if last_reader {
+                    true
+                } else {
+                    let mut reset = false;
+                    for _ in 0..20 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let mut inner = strong.inner.lock();
+                        if inner.generation != generation || inner.active_readers == 0 {
+                            break;
+                        }
+                        if inner.bytes_read > prev_bytes {
+                            // Sibling reader is still actively draining pipe data.
+                            prev_bytes = inner.bytes_read;
+                            continue;
+                        }
+                        let exited = inner
+                            .proc
+                            .as_mut()
+                            .and_then(|p| p.try_wait().ok().flatten())
+                            .is_some();
+                        if exited {
+                            reset = true;
+                        }
+                        break;
+                    }
+                    reset
+                };
+                if should_reset {
+                    strong.drain();
+                    strong.kill_and_reset_if_gen(generation, "shell exited");
+                    strong.notify.notify_waiters();
+                }
             }
         });
     }
 
-    /// Run a command in the persistent shell. Output is sanitized
-    /// (ANSI stripped, secrets redacted) before returning.
+    /// Run a command in the persistent shell using the configured default timeout.
+    /// Output is sanitized (ANSI stripped, secrets redacted) before returning.
     pub async fn run(self: &Arc<Self>, command: &str) -> ShellResult {
+        self.run_with_timeout(command, self.options.timeout).await
+    }
+
+    /// Run a command in the persistent shell with an explicit per-call timeout
+    /// without resetting the persistent shell session.
+    pub async fn run_with_timeout(
+        self: &Arc<Self>,
+        command: &str,
+        timeout: Duration,
+    ) -> ShellResult {
         // Containment check first — never even writes to the shell.
         if self.options.contain_cwd {
             if let Err(msg) = self.check_containment(command) {
@@ -297,7 +358,7 @@ impl ShellSession {
         // Sentinel may have arrived between push and write — drain once more.
         self.drain();
 
-        match tokio::time::timeout(self.options.timeout, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => ShellResult {
                 exit_code: -1,
@@ -418,12 +479,16 @@ impl ShellSession {
             kill_child_tree(child);
         }
         inner.stdin = None;
+        let captured = sanitize_tool_output(inner.buffer.trim_end_matches(['\n', '\r']));
         inner.buffer.clear();
         inner.dead = true;
+        inner.active_readers = 0;
+        inner.bytes_read = 0;
         let queue = std::mem::take(&mut inner.queue);
         drop(inner);
-        for pending in queue {
+        for (idx, pending) in queue.into_iter().enumerate() {
             let _ = pending.tx.send(ShellResult {
+                stdout: if idx == 0 { captured.clone() } else { String::new() },
                 exit_code: -1,
                 error: Some(reason.into()),
                 ..Default::default()
@@ -813,6 +878,76 @@ mod tests {
             next.stdout.contains("alive_after_respawn"),
             "expected output from respawned shell; got {:?}",
             next.stdout
+        );
+        shell.stop();
+    }
+
+    #[tokio::test]
+    async fn unexpected_shell_exit_preserves_stderr_and_respawns_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        let res = shell.run("echo fatal_stderr_detail >&2; exit 2").await;
+        assert_eq!(res.error.as_deref(), Some("shell exited"));
+        assert!(
+            res.stdout.contains("fatal_stderr_detail"),
+            "stderr printed right before shell exit must be preserved; got {res:?}"
+        );
+
+        let next = shell.run("echo recovered_shell").await;
+        assert_eq!(next.exit_code, 0, "shell must respawn cleanly after exit: {next:?}");
+        assert!(next.stdout.contains("recovered_shell"));
+        shell.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_shell_exit_preserves_multi_kb_stderr_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        // Emit >80KB to stderr followed by a distinct tail marker and exit immediately.
+        let cmd = "i=0; while [ $i -lt 1500 ]; do printf 'err_line_%04d_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i >&2; i=$((i+1)); done; echo FINAL_STDERR_MARKER >&2; exit 2";
+        let res = shell.run(cmd).await;
+        assert_eq!(res.error.as_deref(), Some("shell exited"));
+        assert!(
+            res.stdout.contains("FINAL_STDERR_MARKER"),
+            "final line of multi-KB stderr before exit must not be truncated; tail={:?}",
+            res.stdout.chars().rev().take(200).collect::<String>().chars().rev().collect::<String>()
+        );
+        shell.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_shell_exit_with_grandchild_holding_stdout_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        let started = std::time::Instant::now();
+        // Background grandchild inherits stdout while stderr closes and bash exits.
+        let res = shell.run("(sleep 30 2>/dev/null) & echo grandchild_err >&2; exit 2").await;
+        let elapsed = started.elapsed();
+        assert_eq!(res.error.as_deref(), Some("shell exited"));
+        assert!(
+            res.stdout.contains("grandchild_err"),
+            "stderr must be preserved even when grandchild holds stdout open: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shell exit with grandchild holding stdout must not hang until 5s timeout (took {elapsed:?})"
         );
         shell.stop();
     }

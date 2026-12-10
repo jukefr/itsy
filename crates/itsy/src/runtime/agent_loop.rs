@@ -135,6 +135,58 @@ pub fn prune_trailing_loop_blocks(history: &mut Vec<Value>) -> usize {
     removed
 }
 
+/// Collapse consecutive identical trailing `assistant(tool_calls)` + `tool`
+/// exchanges down to the first copy so stuck-loop recovery does not leave
+/// back-to-back duplicate assistant calls acting as a copy-paste attractor.
+pub fn prune_duplicate_trailing_calls(history: &mut Vec<Value>) -> usize {
+    fn trailing_exchange(history: &[Value]) -> Option<(usize, String)> {
+        let mut idx = history.len();
+        let mut saw_tool = false;
+        while idx > 0 {
+            if history[idx - 1].get("role").and_then(|v| v.as_str()) == Some("tool") {
+                saw_tool = true;
+                idx -= 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_tool || idx == 0 {
+            return None;
+        }
+        let a_idx = idx - 1;
+        let msg = &history[a_idx];
+        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            return None;
+        }
+        let calls = msg.get("tool_calls")?.as_array()?;
+        if calls.is_empty() {
+            return None;
+        }
+        let mut sig = String::new();
+        for tc in calls {
+            sig.push_str(tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or(""));
+            sig.push(':');
+            sig.push_str(tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or(""));
+            sig.push('|');
+        }
+        Some((a_idx, sig))
+    }
+
+    let mut removed = 0usize;
+    while let Some((last_start, last_sig)) = trailing_exchange(history) {
+        let Some((_, prev_sig)) = trailing_exchange(&history[..last_start]) else {
+            break;
+        };
+        if last_sig == prev_sig {
+            history.truncate(last_start);
+            removed += 1;
+        } else {
+            break;
+        }
+    }
+    removed
+}
+
 /// Stable repeat-detection key for a `(tool_name, args)` pair.
 pub fn tool_repeat_key(name: &str, args: &Value) -> String {
     use sha2::{Digest, Sha256};
@@ -194,6 +246,19 @@ pub struct TurnState {
     /// One-shot elevated temperature on stuck/loop recovery turns to shatter
     /// greedy repetition attractors on small local models.
     pub recovery_temp: Option<f64>,
+    /// Remaining turns to keep `recovery_temp` elevated (cleared early on a
+    /// real workspace edit) so one unblocked probe doesn't snap right back to
+    /// greedy decoding mid-recovery.
+    pub recovery_temp_turns: u32,
+    /// Consecutive tool-call batches with zero workspace mutations (neither
+    /// file-editing tools nor workspace-writing bash) on action tasks.
+    pub turns_without_workspace_edit: u32,
+    /// Stuck-cycle recoveries consumed since the last workspace edit (capped
+    /// at 3 so an unedited loop still terminates promptly).
+    pub stuck_recoveries_since_edit: u32,
+    /// Total stuck-cycle recoveries consumed across the entire turn (hard cap
+    /// of 6 so edit-then-loop spirals still terminate cleanly).
+    pub total_stuck_recoveries: u32,
     pub had_mutating_call: bool,
     pub empty_retry_injected: bool,
 
@@ -214,6 +279,11 @@ pub struct TurnState {
     /// Tool-call keys banned after being caught in a repeating cycle; cleared
     /// only when a real file-editing tool succeeds.
     pub blocked_cycle_keys: HashSet<String>,
+    /// Recent `(digit_normalized_cmd, output_hash)` pairs for consecutive
+    /// `bash` calls without workspace file edits, to catch near-duplicate
+    /// stagnation spirals (e.g. tweaking a digit or grep pattern 4+ times
+    /// while getting identical output).
+    pub recent_bash_steps: std::collections::VecDeque<(String, u64)>,
 }
 
 impl TurnState {
@@ -232,6 +302,10 @@ impl TurnState {
             consecutive_thinking_aborts: 0,
             thinking_cooldown_turns: 0,
             recovery_temp: None,
+            recovery_temp_turns: 0,
+            turns_without_workspace_edit: 0,
+            stuck_recoveries_since_edit: 0,
+            total_stuck_recoveries: 0,
             had_mutating_call: false,
             empty_retry_injected: false,
             edited_files: Vec::new(),
@@ -242,6 +316,7 @@ impl TurnState {
             recent_response_sigs: std::collections::VecDeque::with_capacity(12),
             recent_response_keys: std::collections::VecDeque::with_capacity(12),
             blocked_cycle_keys: HashSet::new(),
+            recent_bash_steps: std::collections::VecDeque::with_capacity(8),
         }
     }
 
@@ -268,8 +343,131 @@ impl TurnState {
         self.recent_response_sigs.clear();
         self.recent_response_keys.clear();
         self.blocked_cycle_keys.clear();
+        self.recent_bash_steps.clear();
         self.thinking_cooldown_turns = 0;
         self.consecutive_thinking_aborts = 0;
+        self.recovery_temp = None;
+        self.recovery_temp_turns = 0;
+        self.turns_without_workspace_edit = 0;
+        self.stuck_recoveries_since_edit = 0;
+    }
+
+    /// Consume one stuck-recovery attempt if both the per-segment (without a
+    /// workspace edit, max 3) and whole-turn (max 6) budgets still have room.
+    /// Returns `Some((used_since_edit, max_since_edit))` when recovery may
+    /// proceed, or `None` when the turn should terminate.
+    pub fn try_consume_stuck_recovery(&mut self) -> Option<(u32, u32)> {
+        const MAX_WITHOUT_EDIT: u32 = 3;
+        const MAX_TOTAL: u32 = 6;
+        if self.stuck_recoveries_since_edit >= MAX_WITHOUT_EDIT
+            || self.total_stuck_recoveries >= MAX_TOTAL
+        {
+            return None;
+        }
+        self.stuck_recoveries_since_edit += 1;
+        self.total_stuck_recoveries += 1;
+        Some((self.stuck_recoveries_since_edit, MAX_WITHOUT_EDIT))
+    }
+
+    /// Engage or escalate recovery temperature for `turns` upcoming LLM calls.
+    pub fn set_recovery_temp(&mut self, temp: f64, turns: u32) {
+        let next = self.recovery_temp.map(|cur| cur.max(temp)).unwrap_or(temp);
+        self.recovery_temp = Some(next.clamp(0.3, 0.85));
+        self.recovery_temp_turns = self.recovery_temp_turns.max(turns);
+    }
+
+    /// Consume one turn of elevated recovery temperature (returns the override
+    /// to use on this LLM call, clearing once the counter reaches 0).
+    pub fn take_turn_recovery_temp(&mut self) -> Option<f64> {
+        let t = self.recovery_temp;
+        if self.recovery_temp_turns > 0 {
+            self.recovery_temp_turns -= 1;
+            if self.recovery_temp_turns == 0 {
+                self.recovery_temp = None;
+            }
+        } else {
+            self.recovery_temp = None;
+        }
+        t
+    }
+
+    /// Track consecutive tool-call batches that did not modify any workspace
+    /// file on action tasks (catching prolonged `/tmp/` scratch or inspection
+    /// loops where `bash_is_read_only` is false). Fires every 14 turns.
+    pub fn check_workspace_progress(
+        &mut self,
+        batch_wrote_workspace: bool,
+        total_workspace_edits: u32,
+        history: &mut Vec<Value>,
+    ) -> Option<GuardAction> {
+        if batch_wrote_workspace {
+            self.turns_without_workspace_edit = 0;
+            return None;
+        }
+        if !matches!(
+            self.task_type,
+            "coding" | "editing" | "backend" | "debugging" | "multi_step"
+        ) {
+            return None;
+        }
+        self.turns_without_workspace_edit += 1;
+        const THRESHOLD: u32 = 14;
+        if self.turns_without_workspace_edit >= THRESHOLD {
+            let count = self.turns_without_workspace_edit;
+            self.turns_without_workspace_edit = 0;
+            let content = if total_workspace_edits == 0 {
+                format!(
+                    "[SYSTEM] You have taken {count} tool rounds without modifying any workspace files yet. \
+                     Stop exploring or running scratch probes — apply your concrete implementation or fix \
+                     in the workspace now (write_file / read_and_patch / workspace command) and verify it."
+                )
+            } else {
+                format!(
+                    "[SYSTEM] You have taken {count} tool rounds since your last workspace edit. \
+                     Either apply the remaining fix in the workspace now or, if everything is already \
+                     verified, stop calling tools and present your concise summary."
+                )
+            };
+            history.push(json!({"role": "user", "content": content}));
+            return Some(GuardAction::Inject {
+                message: format!(
+                    "workspace-progress nudge: {count} tool rounds without workspace edits"
+                ),
+            });
+        }
+        None
+    }
+
+    /// Record a `bash` command and its sanitized output to detect near-duplicate
+    /// stagnation spirals (4 consecutive near-identical commands that all yield
+    /// the exact same output with no workspace file edits in between).
+    /// Returns `true` when stagnation is detected (and clears the buffer).
+    pub fn record_bash_outcome(&mut self, command: &str, output: &str) -> bool {
+        use std::hash::{Hash, Hasher};
+        let norm = normalize_bash_for_stagnation(command);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        output.trim().hash(&mut h);
+        let out_hash = h.finish();
+
+        const WINDOW: usize = 4;
+        self.recent_bash_steps.push_back((norm, out_hash));
+        while self.recent_bash_steps.len() > 8 {
+            self.recent_bash_steps.pop_front();
+        }
+        if self.recent_bash_steps.len() < WINDOW {
+            return false;
+        }
+        let start = self.recent_bash_steps.len() - WINDOW;
+        let (ref anchor_cmd, anchor_out) = self.recent_bash_steps[start];
+        let stagnant = self.recent_bash_steps.iter().skip(start + 1).all(|(cmd, oh)| {
+            *oh == anchor_out && commands_are_near_duplicates(anchor_cmd, cmd)
+        });
+        if stagnant {
+            self.recent_bash_steps.clear();
+            true
+        } else {
+            false
+        }
     }
 
     /// Record a model response signature and detect either a period-1 repeat
@@ -556,14 +754,24 @@ impl TurnState {
         let repeat_key = tool_repeat_key(name, args);
         let max_repeats: u32 = 2;
 
+        let target_preview = args
+            .get("command")
+            .or_else(|| args.get("path"))
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!(" (`{}`)", crate::security::truncate_utf8(&one_line, 80))
+            })
+            .unwrap_or_default();
+
         // If this exact call was already part of a detected dead cycle (and no
         // real file edit has occurred since), block it immediately so the model
         // cannot resume the same A -> B -> C cycle after recovery.
         if self.blocked_cycle_keys.contains(&repeat_key) {
             let msg = format!(
-                "[LOOP DETECTED] `{name}` with these exact arguments was already part of \
-                 a repeating cycle that made no progress. Do NOT re-run it — try a \
-                 different command or edit files directly with read_and_patch/write_file."
+                "[LOOP DETECTED] `{name}`{target_preview} is BANNED because it was part of \
+                 a repeating cycle that made no progress. Do NOT emit this command again — \
+                 run a genuinely different command or edit files directly with read_and_patch/write_file."
             );
             history.push(json!({
                 "role": "tool",
@@ -620,6 +828,49 @@ impl TurnState {
     pub fn should_stop(&self) -> bool {
         self.tool_calls_this_turn >= self.max_tool_calls
     }
+}
+
+fn normalize_bash_for_stagnation(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut in_digits = false;
+    let mut in_ws = false;
+    for ch in cmd.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+            in_ws = false;
+        } else if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+            in_digits = false;
+        } else {
+            out.push(ch);
+            in_digits = false;
+            in_ws = false;
+        }
+    }
+    out
+}
+
+fn commands_are_near_duplicates(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let min_len = a.len().min(b.len());
+    if min_len < 24 {
+        return false;
+    }
+    let shared_prefix = a
+        .bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let threshold = (min_len * 3 / 4).max(20);
+    shared_prefix >= threshold
 }
 
 #[cfg(test)]
@@ -1023,5 +1274,79 @@ mod tests {
         assert!(!s.record_thinking_outcome(true, true));
         assert!(s.record_thinking_outcome(true, true));
         assert_eq!(s.thinking_cooldown_turns, 3);
+    }
+
+    #[test]
+    fn bash_stagnation_catches_digit_tweaks_and_growing_grep_with_identical_output() {
+        let mut s = fresh_state();
+        // Digit-only variations with identical output trigger on the 4th call.
+        assert!(!s.record_bash_outcome("cat > /tmp/run1.py && python3 /tmp/run1.py", "same"));
+        assert!(!s.record_bash_outcome("cat > /tmp/run2.py && python3 /tmp/run2.py", "same"));
+        assert!(!s.record_bash_outcome("cat > /tmp/run3.py && python3 /tmp/run3.py", "same"));
+        assert!(
+            s.record_bash_outcome("cat > /tmp/run4.py && python3 /tmp/run4.py", "same"),
+            "4 digit-tweaked commands with identical output must trigger stagnation"
+        );
+
+        // Growing grep alternations with identical output also trigger on the 4th call.
+        assert!(!s.record_bash_outcome(r#"python3 -m tool --help 2>&1 | grep -i "port\|host""#, "(no matches found)"));
+        assert!(!s.record_bash_outcome(r#"python3 -m tool --help 2>&1 | grep -i "port\|host\|bind""#, "(no matches found)"));
+        assert!(!s.record_bash_outcome(r#"python3 -m tool --help 2>&1 | grep -i "port\|host\|bind\|port""#, "(no matches found)"));
+        assert!(
+            s.record_bash_outcome(r#"python3 -m tool --help 2>&1 | grep -i "port\|host\|bind\|port\|port""#, "(no matches found)"),
+            "4 growing prefix-similar commands with identical output must trigger stagnation"
+        );
+
+        // Distinct outputs must NOT trigger stagnation even for digit-tweaked commands.
+        assert!(!s.record_bash_outcome("cat /app/file1.txt", "alpha"));
+        assert!(!s.record_bash_outcome("cat /app/file2.txt", "beta"));
+        assert!(!s.record_bash_outcome("cat /app/file3.txt", "gamma"));
+        assert!(!s.record_bash_outcome("cat /app/file4.txt", "delta"));
+    }
+
+    #[test]
+    fn prune_duplicate_trailing_calls_collapses_back_to_back_repeats() {
+        let mut h = vec![
+            json!({"role": "user", "content": "build package"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "a\nb"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c2", "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "a\nb"}),
+        ];
+        assert_eq!(prune_duplicate_trailing_calls(&mut h), 1);
+        assert_eq!(h.len(), 3, "must keep one copy of the call + its real output");
+    }
+
+    #[test]
+    fn recovery_temp_persists_across_configured_turns_and_clears_on_file_edit() {
+        let mut s = fresh_state();
+        s.set_recovery_temp(0.6, 2);
+        assert_eq!(s.take_turn_recovery_temp(), Some(0.6));
+        assert_eq!(s.take_turn_recovery_temp(), Some(0.6));
+        assert_eq!(s.take_turn_recovery_temp(), None);
+
+        s.set_recovery_temp(0.7, 2);
+        s.clear_cycle_state_after_file_edit();
+        assert_eq!(s.take_turn_recovery_temp(), None);
+    }
+
+    #[test]
+    fn stuck_recovery_budget_resets_after_file_edit_within_total_cap() {
+        let mut s = fresh_state();
+        assert_eq!(s.try_consume_stuck_recovery(), Some((1, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), Some((2, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), Some((3, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), None, "4th recovery without edit must stop");
+
+        // A real workspace edit refreshes the per-segment budget while keeping
+        // the total turn cap of 6 intact.
+        s.clear_cycle_state_after_file_edit();
+        assert_eq!(s.try_consume_stuck_recovery(), Some((1, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), Some((2, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), Some((3, 3)));
+        assert_eq!(s.try_consume_stuck_recovery(), None, "total turn cap (6) must still stop");
+
+        s.clear_cycle_state_after_file_edit();
+        assert_eq!(s.try_consume_stuck_recovery(), None, "file edit must not bypass total turn cap");
     }
 }

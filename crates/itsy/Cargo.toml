@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 description = "Rust terminal coding agent with a fullscreen TUI built for small local models (8B-35B) via Ollama, LM Studio, llama.cpp, and vLLM."
 repository = "https://github.com/jukefr/itsy"
+autobins = false
 
 [[bin]]
 name = "itsy"

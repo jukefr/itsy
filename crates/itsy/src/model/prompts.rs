@@ -13,17 +13,42 @@ use crate::plugins::skills::SkillManager;
 use crate::tools_impl::test_runner;
 use crate::Config;
 
+/// Return true when a `role: "user"` message is an internal harness steer
+/// rather than real user input.
+fn is_internal_steer_message(content: &str) -> bool {
+    content.starts_with("[SYSTEM]")
+        || content.starts_with("[AUTO-")
+        || content.starts_with("[DECOMPOSE]")
+        || content.starts_with("[SEMANTIC-REVIEW]")
+}
+
+/// Return the text of the latest real `role: "user"` message, skipping
+/// internal harness steers so query-dependent context stays anchored to the
+/// actual user request (preserving KV-cache stability across turns).
+fn last_real_user_text(messages: &[Value]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("user")
+                && m.get("content")
+                    .and_then(|c| c.as_str())
+                    .map(|s| !is_internal_steer_message(s))
+                    .unwrap_or(false)
+        })
+        .or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        })
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+}
+
 /// JS `getMemoryContext`. Loads scored memory for the last user message and
 /// formats it inline (≤ ~800 tokens / 3200 chars).
 pub fn get_memory_context(messages: &[Value], memory: &MemoryStore) -> String {
-    let Some(last_user) = messages
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-    else {
-        return String::new();
-    };
-    let Some(task) = last_user.get("content").and_then(|c| c.as_str()) else {
+    let Some(task) = last_real_user_text(messages) else {
         return String::new();
     };
     let items = memory.load_for_task(task);
@@ -45,14 +70,7 @@ pub fn get_memory_context(messages: &[Value], memory: &MemoryStore) -> String {
 /// JS `getSkillContext`. Auto-loads matching skills based on the last user
 /// message and formats them (capped at ~4000 chars).
 pub fn get_skill_context(messages: &[Value], skills: &SkillManager) -> String {
-    let Some(last_user) = messages
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-    else {
-        return String::new();
-    };
-    let Some(msg) = last_user.get("content").and_then(|c| c.as_str()) else {
+    let Some(msg) = last_real_user_text(messages) else {
         return String::new();
     };
     let auto = skills.get_auto_skills(msg);
@@ -90,14 +108,7 @@ pub fn get_plugin_prompts(plugins: &PluginLoader, task_type: Option<&str>) -> St
 /// JS `getKnowledgeContext`. Walks the project's `knowledge/` directory and
 /// pulls in docs that overlap with the last user message.
 pub fn get_knowledge_context(messages: &[Value]) -> String {
-    let Some(last_user) = messages
-        .iter()
-        .rev()
-        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-    else {
-        return String::new();
-    };
-    let Some(query) = last_user.get("content").and_then(|c| c.as_str()) else {
+    let Some(query) = last_real_user_text(messages) else {
         return String::new();
     };
     let s = crate::settings::get();
@@ -174,12 +185,7 @@ pub fn build_split_system_prompt(
         dyn_parts.push(know.trim().to_string());
     }
     if config.features.context_retrieval {
-        if let Some(last_user) = messages
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-            .and_then(|m| m.get("content").and_then(|c| c.as_str()))
-        {
+        if let Some(last_user) = last_real_user_text(messages) {
             if last_user.len() > 200 {
                 if let Some(graph) = crate::code_graph::try_get_code_graph() {
                     if let Ok(hits) = graph.search_graph(last_user, 1500) {
@@ -214,14 +220,14 @@ pub fn apply_dynamic_context(messages: &[Value], dynamic_context: &str) -> Vec<V
     if dynamic_context.trim().is_empty() {
         return out;
     }
-    // Prefer the most recent user message that isn't an internal `[SYSTEM]` steer.
+    // Prefer the most recent user message that isn't an internal harness steer.
     let target_idx = out
         .iter()
         .rposition(|m| {
             m.get("role").and_then(|r| r.as_str()) == Some("user")
                 && m.get("content")
                     .and_then(|c| c.as_str())
-                    .map(|s| !s.starts_with("[SYSTEM]") && !s.starts_with("[AUTO-"))
+                    .map(|s| !is_internal_steer_message(s))
                     .unwrap_or(false)
         })
         .or_else(|| {
@@ -274,12 +280,7 @@ pub fn build_full_system_prompt(
 
     // Code-graph hits for long user messages.
     if config.features.context_retrieval {
-        if let Some(last_user) = messages
-            .iter()
-            .rev()
-            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-            .and_then(|m| m.get("content").and_then(|c| c.as_str()))
-        {
+        if let Some(last_user) = last_real_user_text(messages) {
             if last_user.len() > 200 {
                 if let Some(graph) = crate::code_graph::try_get_code_graph() {
                     if let Ok(hits) = graph.search_graph(last_user, 1500) {
@@ -412,5 +413,38 @@ mod tests {
         assert!(text.contains("<itsy:context>"));
         assert!(text.contains("use sqlx"));
         assert!(text.ends_with("explain main"));
+    }
+
+    #[test]
+    fn dynamic_context_stays_anchored_to_real_user_msg_across_internal_steers() {
+        let dir = tempdir().unwrap();
+        let mut mem = MemoryStore::new_json_only(dir.path());
+        mem.remember(
+            "decision",
+            "grpc-port",
+            "Server binds on port 5328",
+            vec!["grpc".into()],
+        );
+        let m_base = vec![json!({"role": "user", "content": "build the grpc service"})];
+        let m_with_steers = vec![
+            json!({"role": "user", "content": "build the grpc service"}),
+            json!({"role": "assistant", "content": "checking"}),
+            json!({"role": "user", "content": "[SYSTEM] Do not repeat that command."}),
+            json!({"role": "user", "content": "[DECOMPOSE] Try a different approach."}),
+        ];
+        let mem_base = get_memory_context(&m_base, &mem);
+        let mem_after = get_memory_context(&m_with_steers, &mem);
+        assert_eq!(mem_base, mem_after, "memory context must ignore internal steers");
+
+        let applied_base = apply_dynamic_context(&m_base, "ctx-block");
+        let applied_after = apply_dynamic_context(&m_with_steers, "ctx-block");
+        assert_eq!(
+            applied_base[0]["content"], applied_after[0]["content"],
+            "original user message must remain KV-cache invariant when [SYSTEM]/[DECOMPOSE] steers are appended"
+        );
+        assert!(
+            !applied_after[3]["content"].as_str().unwrap().contains("<itsy:context>"),
+            "[DECOMPOSE] steer must not steal <itsy:context> from the user message"
+        );
     }
 }

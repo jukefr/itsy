@@ -374,19 +374,23 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
 
     // 6) Maybe pre-compact the history before the first call.
     {
-        let compacted_len = {
+        let compacted_dropped = {
             let mut locked = session.mutable.lock();
+            let before_len = locked.history.len();
             if itsy::session::compaction::maybe_compact(&mut locked.history) {
                 if let Some(fs) = locked.fullscreen.clone() {
                     let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
                     fs.set_compressed_tokens(comp);
                 }
-                Some(locked.history.len() as u32)
+                let dropped = before_len.saturating_add(1).saturating_sub(locked.history.len());
+                Some(dropped.max(1) as u32)
             } else {
                 None
             }
         };
-        if let Some(n) = compacted_len {
+        if let Some(n) = compacted_dropped {
+            session.shared.read().file_state.clear_read_cache();
+            itsy::session::file_state::get_file_state_tracker().clear_read_cache();
             emit_line(session, &tui::compacted(n));
         }
     }
@@ -395,10 +399,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         user_msg.clone(), task_type, stage2_category, max_tool_calls_per_turn(),
     );
     const MAX_CONSECUTIVE_BLOCKS: u32 = 2;
-    // Stuck-detector retry budget: allow up to 3 recoveries across a long
-    // multi-step turn so escaping one stall doesn't leave zero margin later.
-    let mut stuck_recoveries_used: u32 = 0;
-    const MAX_STUCK_RECOVERIES: u32 = 3;
 
     // Reset any pending Ctrl+C presses from earlier turns; the user starts
     // each turn with a clean slate.
@@ -422,15 +422,68 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             break;
         }
 
-        // Mid-turn eviction every 3 tool calls.
-        if state.tool_calls_this_turn > 0 && state.tool_calls_this_turn % 3 == 0 {
-            let mut locked = session.mutable.lock();
-            let evicted = itsy::session::compaction::mid_turn_evict(&mut locked.history);
-            if evicted > 0 {
-                session.shared.write().token_monitor.record_eviction();
-                if let Some(fs) = locked.fullscreen.clone() {
-                    let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
-                    fs.set_compressed_tokens(comp);
+        // Mid-turn eviction and context-ceiling compaction so long multi-step
+        // turns never hit the server's hard context window limit (which causes
+        // silent finish_reason=length empty responses).
+        {
+            let window = itsy::settings::get().detected_window as u64;
+            let prompt_near_limit = window > 0 && state.last_prompt_tokens >= (window * 78) / 100;
+            let prompt_critical = window > 0 && state.last_prompt_tokens >= (window * 85) / 100;
+            let periodic_evict = state.tool_calls_this_turn > 0 && state.tool_calls_this_turn % 3 == 0;
+            if periodic_evict || prompt_near_limit {
+                let observed_pt = (state.last_prompt_tokens > 0).then_some(state.last_prompt_tokens);
+                let (evicted, compacted_dropped, projected_pt) = {
+                    let mut locked = session.mutable.lock();
+                    let est_before = itsy::session::tokens::estimate_history_tokens(&locked.history);
+                    let evicted = itsy::session::compaction::mid_turn_evict_with_tokens(
+                        &mut locked.history,
+                        observed_pt,
+                    );
+                    let est_after = itsy::session::tokens::estimate_history_tokens(&locked.history);
+                    let projected = if let Some(obs) = observed_pt {
+                        let ratio = (obs as f64 / est_before.max(1) as f64).clamp(1.0, 3.5);
+                        let saved = (est_before.saturating_sub(est_after) as f64 * ratio) as u64;
+                        obs.saturating_sub(saved).max(est_after)
+                    } else {
+                        est_after
+                    };
+                    let need_compact = window > 0
+                        && (projected >= (window * 80) / 100
+                            || (prompt_near_limit && evicted == 0)
+                            || est_after >= (window * 72) / 100);
+                    let compacted = if need_compact {
+                        itsy::session::compaction::compact_mid_turn(&mut locked.history, 16)
+                            .or_else(|| {
+                                if prompt_critical || projected >= (window * 85) / 100 {
+                                    itsy::session::compaction::compact_mid_turn(&mut locked.history, 8)
+                                        .or_else(|| itsy::session::compaction::compact_mid_turn(&mut locked.history, 4))
+                                } else {
+                                    None
+                                }
+                            })
+                            .map(|dropped| dropped as u32)
+                    } else {
+                        None
+                    };
+                    if evicted > 0 || compacted.is_some() {
+                        if let Some(fs) = locked.fullscreen.clone() {
+                            let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
+                            fs.set_compressed_tokens(comp);
+                        }
+                    }
+                    (evicted, compacted, projected)
+                };
+                if evicted > 0 {
+                    session.shared.write().token_monitor.record_eviction();
+                    state.last_prompt_tokens = projected_pt;
+                }
+                if evicted > 0 || compacted_dropped.is_some() {
+                    session.shared.read().file_state.clear_read_cache();
+                    itsy::session::file_state::get_file_state_tracker().clear_read_cache();
+                }
+                if let Some(n) = compacted_dropped {
+                    state.last_prompt_tokens = 0;
+                    emit_line(session, &tui::compacted(n));
                 }
             }
         }
@@ -480,7 +533,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         let thinking_disabled_this_turn =
             state.force_disable_thinking || state.thinking_cooldown_turns > 0;
         let temp_override_this_turn = state
-            .recovery_temp
+            .take_turn_recovery_temp()
             .or((state.thinking_cooldown_turns > 0).then_some(0.25));
         if state.thinking_cooldown_turns > 0 {
             state.thinking_cooldown_turns -= 1;
@@ -590,8 +643,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         // work when the model was just slow to act. The forced-recovery
         // path preserves that work while still bounding wallclock.
         if let Some(cycle_len) = state.note_response_and_detect_cycle(response_content, &tool_calls) {
-            if stuck_recoveries_used < MAX_STUCK_RECOVERIES {
-                stuck_recoveries_used += 1;
+            if let Some((used, max_used)) = state.try_consume_stuck_recovery() {
                 let (warn_label, directive) = if cycle_len == 1 {
                     (
                         "same response 3× in a row".to_string(),
@@ -614,21 +666,28 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 };
                 emit_line(
                     session,
-                    &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({stuck_recoveries_used}/{MAX_STUCK_RECOVERIES})\x1b[0m"),
+                    &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({used}/{max_used})\x1b[0m"),
                 );
                 {
                     let mut locked = session.mutable.lock();
                     itsy::runtime::agent_loop::prune_trailing_loop_blocks(&mut locked.history);
+                    itsy::runtime::agent_loop::prune_duplicate_trailing_calls(&mut locked.history);
                     locked.history.push(json!({
                         "role": "user",
                         "content": directive,
                     }));
                 }
-                // Elevate sampling temperature on recovery turns to break greedy
-                // in-context repetition attractors while keeping thinking active
-                // (bounded by the SSE thinking cap) so the model can diagnose and pivot.
-                state.recovery_temp = Some(if stuck_recoveries_used == 1 { 0.55 } else { 0.7 });
+                // Elevate sampling temperature across the next 2 recovery turns
+                // to break greedy in-context repetition attractors while keeping
+                // thinking active so the model can diagnose and pivot.
+                let next_temp = match used {
+                    1 => 0.6,
+                    2 => 0.75,
+                    _ => 0.85,
+                };
+                state.set_recovery_temp(next_temp, 2);
                 state.force_disable_thinking = false;
+                state.thinking_cooldown_turns = 0;
                 state.recent_response_sigs.clear();
                 state.recent_response_keys.clear();
                 continue;
@@ -659,6 +718,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         if !tool_calls.is_empty() {
             state.force_disable_thinking = false;
             let mut batch_had_mutating = false;
+            let mut batch_wrote_workspace = false;
             // Non-read-only bash (compile, test, run) counts as active work —
             // the model is executing, not just passively reading files.
             let mut batch_had_active_bash = false;
@@ -679,8 +739,34 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 session.mutable.lock().current_tool_category = Some("plan".into());
             }
 
-            // Push the assistant message verbatim.
-            session.mutable.lock().history.push(msg.clone());
+            // Push the assistant message verbatim, pruning any prior trailing
+            // `[LOOP DETECTED]` block if this batch immediately re-hits a
+            // banned cycle key so blocked copies never stack into an attractor.
+            {
+                let mut locked = session.mutable.lock();
+                let will_rehit_banned = !tool_calls.is_empty()
+                    && tool_calls.iter().all(|tc| {
+                        let n = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
+                        let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        serde_json::from_str::<Value>(a)
+                            .map(|parsed| {
+                                let k = itsy::runtime::agent_loop::tool_repeat_key(n, &parsed);
+                                let fresh_mutated_read = n == "read_file"
+                                    && parsed
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|p| locked.mutated_paths.contains(p));
+                                state.blocked_cycle_keys.contains(&k)
+                                    || (!fresh_mutated_read
+                                        && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2)
+                            })
+                            .unwrap_or(false)
+                    });
+                if will_rehit_banned {
+                    itsy::runtime::agent_loop::prune_trailing_loop_blocks(&mut locked.history);
+                }
+                locked.history.push(msg.clone());
+            }
 
             // Quality monitor: validate tool names against the FULL registry
             // (upstream 767d178) so real tools from other categories are never
@@ -754,7 +840,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     if let GuardAction::Inject { ref message } = action {
                         emit_line(session, &format!("  \x1b[33m⚠ {message}\x1b[0m"));
                     }
-                    state.recovery_temp = Some(0.55);
+                    let bumped = if state.consecutive_blocks >= 1 { 0.75 } else { 0.6 };
+                    state.set_recovery_temp(bumped, 2);
                     replied[tc_idx] = true;
                     state.consecutive_blocks += 1;
                     if state.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS {
@@ -865,6 +952,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 if MUTATING_TOOLS.contains(&name.as_str()) && result.get("error").is_none() {
                     state.had_mutating_call = true;
                     batch_had_mutating = true;
+                    batch_wrote_workspace = true;
                     session.mutable.lock().total_mutating_calls += 1;
                     if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
                         state.edited_files.push(p.to_string());
@@ -888,8 +976,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // on revert/process-control commands (`git reset`, `git checkout`,
                     // `git apply`) that can form mutating bash cycles.
                     if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
+                        batch_wrote_workspace = true;
                         let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                         locked.reset_other_bash_loop_keys(&current_key);
+                        state.recent_bash_steps.clear();
+                        state.stuck_recoveries_since_edit = 0;
                     }
                 }
 
@@ -918,10 +1009,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 }
 
                 // A successful (non-blocked) tool execution resets the
-                // consecutive-block counter and recovery temperature — the
-                // model has broken out and done something real.
+                // consecutive-block counter; `recovery_temp` decays via
+                // `take_turn_recovery_temp` (or clears immediately on a real
+                // file edit) so one unblocked probe doesn't snap right back to
+                // greedy decoding mid-recovery.
                 state.consecutive_blocks = 0;
-                state.recovery_temp = None;
 
                 // Successful read_file unblocks the file for patching.
                 // Also track whether the content was fresh or stale: the
@@ -1000,10 +1092,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     }
                 }
 
-                // Add the tool result to history (capped).
+                // Add the tool result to history (capped). Fall back to `error`
+                // whenever `result` is absent or empty so the model never sees
+                // a blank tool reply on shell/tool failure.
                 let tool_content = result
                     .get("result")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .or_else(|| {
                         result
@@ -1055,7 +1150,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 }
 
                 // ── Improvement loop for file writes/patches ──────────────
-                if (name == "write_file" || name == "patch")
+                if (name == "write_file" || name == "patch" || name == "read_and_patch")
                     && result.get("error").is_none()
                 {
                     let Some(file_path) = args.get("path").and_then(|v| v.as_str()) else {
@@ -1232,7 +1327,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // ── Improvement loop for failing bash/run commands ────────
                 // Skip informational Exit code 1 (grep no-match, diff, test,
                 // git merge conflict) so routine non-zero probes don't trigger
-                // false AUTO-FIX/DECOMPOSE loops.
+                // false AUTO-FIX/DECOMPOSE loops. A single non-zero probe (e.g.
+                // `which`, `--help`, missing CLI tool) already has its stderr
+                // right above in the `role: "tool"` reply, so only steer after
+                // repeated hard failures and never inject file-rewrite advice
+                // for shell commands.
                 let is_hard_bash_error = result.get("error").map(|e| {
                     let msg = e.as_str().unwrap_or("");
                     !is_informational_shell_exit_one(&name, msg)
@@ -1245,19 +1344,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         .and_modify(|n| *n += 1)
                         .or_insert(1);
                     let attempt_n = *counter;
-                    if attempt_n <= 2 {
-                        let err = result
-                            .get("result")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .chars()
-                            .take(800)
-                            .collect::<String>();
-                        deferred_user_msgs.push(json!({
-                            "role": "user",
-                            "content": format!("[AUTO-FIX] The command FAILED (attempt {attempt_n}/2). Do NOT claim success. The error was:\n{err}\n\nRead the error, identify the bug, and fix it."),
-                        }));
-                    } else {
+                    if attempt_n >= 3 {
                         let cfg_snap = session.shared.read().config.clone();
                         let llm_strategy = if cfg_snap.features.error_diagnosis
                             || cfg_snap.second_opinion.model.is_some()
@@ -1277,29 +1364,24 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         } else {
                             None
                         };
-                        let strategy = llm_strategy
-                            .map(|s| (s.strategy, s.reason, s.instruction))
+                        let (reason, instruction) = llm_strategy
+                            .map(|s| (s.reason, s.instruction))
                             .unwrap_or_else(|| {
-                                let g = pick_decompose_strategy(
-                                    "",
-                                    &[result
-                                        .get("result")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .chars()
-                                        .take(300)
-                                        .collect::<String>()],
-                                    args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-                                );
-                                (g.kind, g.reason, g.instruction)
+                                (
+                                    "3 consecutive shell failures — changing command approach".to_string(),
+                                    "Stop retrying the failing command pattern. Check the exact stderr above, \
+                                     verify working directory, file paths, CLI flags (`--help`), or installed \
+                                     tools, and run a simpler diagnostic command or use file tools directly."
+                                        .to_string(),
+                                )
                             });
                         emit_line(
                             session,
-                            &format!("  \x1b[33m◇ DECOMPOSE bash: {}\x1b[0m", strategy.1),
+                            &format!("  \x1b[33m◇ DECOMPOSE bash: {reason}\x1b[0m"),
                         );
                         deferred_user_msgs.push(json!({
                             "role": "user",
-                            "content": format!("[DECOMPOSE] The command has failed 3 times. STOP retrying the same approach.\n\n{}", strategy.2),
+                            "content": format!("[DECOMPOSE] The shell command has failed 3 times in a row. {instruction}"),
                         }));
                         state.improvement_attempts.insert("__bash".into(), 0);
                     }
@@ -1330,6 +1412,21 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
+                    if name == "bash"
+                        && !itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
+                        && state.record_bash_outcome(command, &tool_content)
+                    {
+                        emit_line(
+                            session,
+                            "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
+                        );
+                        state.set_recovery_temp(0.65, 2);
+                        state.thinking_cooldown_turns = 0;
+                        deferred_user_msgs.push(json!({
+                            "role": "user",
+                            "content": "[SYSTEM] Your last 4 bash commands were near-identical variations that all produced the exact same output without changing any workspace files. STOP tweaking the same command — step back, re-read the source code, command --help, or error output carefully to check your assumptions (working directory, file paths, flags, or input format), and take a genuinely different step.",
+                        }));
+                    }
                 }
             }
             // Guarantee every `tool_call_id` emitted by the assistant has a
@@ -1359,6 +1456,19 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 session,
             ) {
                 emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
+            } else {
+                let ws_action = {
+                    let mut locked = session.mutable.lock();
+                    let total_edits = locked.total_mutating_calls;
+                    state.check_workspace_progress(
+                        batch_wrote_workspace,
+                        total_edits,
+                        &mut locked.history,
+                    )
+                };
+                if let Some(GuardAction::Inject { ref message }) = ws_action {
+                    emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
+                }
             }
 
             // Loop back to chat_completion — model may want to call more tools.
@@ -1368,6 +1478,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         // 7b) No tool calls → model is responding with text.
         let content_opt = msg.get("content").and_then(|c| c.as_str()).map(String::from);
         let content_trimmed_len = content_opt.as_deref().map(|c| c.trim().len()).unwrap_or(0);
+        let finish_reason = data
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
         // Thinking is already pushed into the fullscreen TUI via
         // `stream_thinking_token` during the SSE callback — re-adding from
@@ -1386,7 +1500,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             let n = *state.per_turn_repeats.entry("__empty_response".into()).and_modify(|n| *n += 1).or_insert(1);
             if n <= MAX_EMPTY_RETRIES {
                 state.force_disable_thinking = true;
-                state.recovery_temp = Some(0.55);
+                state.set_recovery_temp(0.55, 1);
                 state.empty_retry_injected = true;
                 emit_line(session, &format!("  \x1b[33m⚠ Model returned empty response — retrying ({n}/{MAX_EMPTY_RETRIES}) with thinking disabled\x1b[0m"));
                 session.mutable.lock().history.push(json!({
@@ -1410,6 +1524,43 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             break;
         }
         state.force_disable_thinking = false;
+
+        // Truncated monologue guard: if the model hit `finish_reason == "length"`
+        // on an action task without emitting any tool call (e.g. a reasoning
+        // model dumping scratchpad prose into visible content after thinking was
+        // disabled), do not mistake the mid-sentence cutoff for a final answer.
+        if finish_reason == "length"
+            && state.current_category.as_deref() != Some("respond")
+            && matches!(task_type, "coding" | "editing" | "backend" | "debugging" | "multi_step")
+            && content_trimmed_len > 0
+        {
+            const MAX_TRUNCATED_RETRIES: u32 = 2;
+            let n = *state
+                .per_turn_repeats
+                .entry("__truncated_no_tool".into())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            if n <= MAX_TRUNCATED_RETRIES {
+                emit_line(
+                    session,
+                    &format!(
+                        "  \x1b[33m⚠ Response truncated mid-thought (finish_reason=length) without tool calls — steering to act ({n}/{MAX_TRUNCATED_RETRIES})\x1b[0m"
+                    ),
+                );
+                state.set_recovery_temp(0.45, 1);
+                let brief = content_opt
+                    .as_deref()
+                    .map(|c| itsy::security::truncate_utf8(c.trim(), 300).to_string())
+                    .unwrap_or_default();
+                let mut locked = session.mutable.lock();
+                locked.history.push(json!({"role": "assistant", "content": brief}));
+                locked.history.push(json!({
+                    "role": "user",
+                    "content": "[SYSTEM] Your previous response hit the token limit mid-thought (finish_reason=length) without calling any tool. Stop thinking out loud in prose — emit a concrete tool call (read_file, write_file, read_and_patch, bash, etc.) immediately to inspect or edit files.",
+                }));
+                continue;
+            }
+        }
 
         // Badger: action-task gave no-tool short response. Skip when the
         // router pinned us to `respond` (no tools available — badgering
@@ -1435,7 +1586,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     locked.history.push(json!({"role": "assistant", "content": content}));
                     locked.history.push(json!({
                         "role": "user",
-                        "content": "[SYSTEM] You responded without using any tools. This task requires file operations. Use the appropriate tools (read_file, write_file, patch, etc.) — actually do it.",
+                        "content": "[SYSTEM] You responded without using any tools. This task requires file operations. Use the appropriate tools (read_file, write_file, read_and_patch, etc.) — actually do it.",
                     }));
                     continue;
                 }
@@ -1601,6 +1752,9 @@ fn print_tool_result(name: &str, result: &Value, elapsed_ms: u64, verbose: bool)
         return;
     }
     if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+        if let Some(cmd) = result.get("command").and_then(|v| v.as_str()) {
+            println!("  {}", tui::tool_bash(cmd, elapsed_ms));
+        }
         println!("  {}", tui::tool_error(err));
     } else if let Some(action) = result.get("action").and_then(|v| v.as_str()) {
         let path = result.get("path").and_then(|v| v.as_str()).unwrap_or("");

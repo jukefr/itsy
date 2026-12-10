@@ -262,9 +262,17 @@ impl FileStateTracker {
         );
     }
 
-    /// Drop tracked state for `path` (e.g. after deletion).
+    /// Drop tracked state for `path` (e.g. after deletion or patch mismatch).
     pub fn forget(&self, path: &Path) {
         self.known.lock().remove(path);
+    }
+
+    /// Clear only the read-dedup cache (`known`) while preserving `originals`
+    /// (needed for `read_original` and session-created `write_file` checks).
+    /// Call after mid-turn eviction or compaction so files whose earlier read
+    /// output was dropped from model context can be re-read cleanly.
+    pub fn clear_read_cache(&self) {
+        self.known.lock().clear();
     }
 
     /// Return the content of `path` as it was when first read this session,
@@ -828,5 +836,27 @@ mod tests {
             "shrinking a >MAX_DIFF_LINES file must bypass O(n*m) DP and return Full"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn clear_read_cache_allows_reread_while_preserving_originals() {
+        let t = FileStateTracker {
+            known: Mutex::new(HashMap::new()),
+            originals: Mutex::new(HashMap::new()),
+            disabled: true,
+            context_lines: 3,
+            max_ratio: 0.7,
+            ttl: Duration::from_secs(60),
+        };
+        let p = PathBuf::from("/x/app.py");
+        assert!(matches!(t.record(&p, "v1\n"), RecordResult::Full));
+        assert!(matches!(t.record(&p, "v1\n"), RecordResult::Unchanged));
+
+        t.clear_read_cache();
+        assert_eq!(t.get_original(&p).as_deref(), Some("v1\n"), "originals must survive cache clear");
+        assert!(
+            matches!(t.record(&p, "v1\n"), RecordResult::Full),
+            "re-reading after clear_read_cache must return Full content"
+        );
     }
 }
