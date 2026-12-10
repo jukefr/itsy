@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -10,7 +11,36 @@ use rusqlite::{params, Connection};
 use tree_sitter::{Node, Parser};
 
 use super::language::Lang;
-use super::{RepoSummary, MAX_FILES_PER_REPO, MAX_FILE_BYTES};
+use super::{
+    RepoSummary, MAX_FILES_PER_REPO, MAX_FILES_WALKED, MAX_FILE_BYTES, MAX_SYMBOLS_PER_REPO,
+};
+
+/// Build/dependency/cache directory names skipped during indexing even when
+/// no `.gitignore` is present (e.g. non-git workspaces or parent folders).
+const SKIP_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "site-packages",
+    "Pods",
+    "DerivedData",
+    "coverage",
+    "third_party",
+    "bower_components",
+    "jspm_packages",
+    "elm-stuff",
+    "_build",
+    "deps",
+    "zig-out",
+    "cmake-build-debug",
+    "cmake-build-release",
+    "jobs",
+];
 
 /// Stats returned alongside [`RepoSummary`] for diagnostic use.
 #[derive(Debug, Default, Clone)]
@@ -23,7 +53,12 @@ pub struct IndexStats {
     pub parse_errors: usize,
 }
 
-pub fn index_repo(conn: &mut Connection, path: &Path, name: &str) -> Result<RepoSummary> {
+pub fn index_repo_with_deadline(
+    conn: &mut Connection,
+    path: &Path,
+    name: &str,
+    deadline: Option<Instant>,
+) -> Result<RepoSummary> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     // Reset any previous data for this repo name inside the transaction so a
@@ -44,10 +79,34 @@ pub fn index_repo(conn: &mut Connection, path: &Path, name: &str) -> Result<Repo
     let walker = WalkBuilder::new(&abs)
         .git_ignore(true)
         .git_exclude(true)
-        .hidden(false)
+        .require_git(false)
+        .hidden(true)
+        .filter_entry(|entry| {
+            // Always traverse the root directory itself (even if its name
+            // starts with `.`, such as `/tmp/.tmpXXXXXX` in tests).
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if let Some(name) = entry.file_name().to_str() {
+                    if SKIP_DIR_NAMES.contains(&name) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .build();
 
     for dent in walker {
+        if crate::interrupt::pending() > 0 {
+            return Err(anyhow!("code graph indexing interrupted"));
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
         let dent = match dent {
             Ok(d) => d,
             Err(_) => continue,
@@ -56,7 +115,10 @@ pub fn index_repo(conn: &mut Connection, path: &Path, name: &str) -> Result<Repo
             continue;
         }
         stats.files_walked += 1;
-        if stats.files_indexed >= MAX_FILES_PER_REPO {
+        if stats.files_walked > MAX_FILES_WALKED
+            || stats.files_indexed >= MAX_FILES_PER_REPO
+            || stats.symbols_inserted >= MAX_SYMBOLS_PER_REPO
+        {
             break;
         }
         let file_path = dent.path();

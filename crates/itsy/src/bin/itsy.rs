@@ -2562,6 +2562,7 @@ async fn run_repl(session: &Arc<AgentSession>) -> Result<()> {
 async fn run_fullscreen_repl(
     session: Arc<AgentSession>,
     open_setup: bool,
+    probe_ctx_in_bg: bool,
 ) -> Result<Option<PathBuf>> {
     use itsy::fullscreen::{Fullscreen, UiEvent};
     use itsy::fullscreen_widgets::config_panel::ConfigValues;
@@ -2586,21 +2587,46 @@ async fn run_fullscreen_repl(
         if ctx_window > 0 {
             fs.set_context_window(ctx_window);
         }
-        // Best-effort git branch detection for the header bar (non-blocking).
-        let mut branch_cmd = tokio::process::Command::new("git");
-        branch_cmd
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&session.ro.cwd)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let branch = tokio::time::timeout(Duration::from_secs(3), branch_cmd.output())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty() && s != "HEAD");
-        fs.set_git_branch(branch);
+    }
+
+    // Best-effort git branch detection for the header bar in the background so
+    // slow/network git repos never delay initial TUI rendering.
+    {
+        let fs_branch = fs.clone();
+        let cwd_branch = session.ro.cwd.clone();
+        tokio::spawn(async move {
+            let mut branch_cmd = tokio::process::Command::new("git");
+            branch_cmd
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&cwd_branch)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let branch = tokio::time::timeout(Duration::from_secs(3), branch_cmd.output())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty() && s != "HEAD");
+            fs_branch.set_git_branch(branch);
+        });
+    }
+
+    // Probe the server's active context window in the background so slow or
+    // offline LLM endpoints never stall fullscreen startup.
+    if probe_ctx_in_bg {
+        let sess_ctx = session.clone();
+        let fs_ctx = fs.clone();
+        tokio::spawn(async move {
+            let cfg = sess_ctx.shared.read().config.clone();
+            if let Some(n_ctx) = probe_context_window(&cfg).await {
+                if !fs_ctx.state.lock().quit {
+                    sess_ctx.shared.write().config.context.detected_window = n_ctx;
+                    itsy::settings::update(|s| s.detected_window = n_ctx);
+                    fs_ctx.set_context_window(n_ctx);
+                }
+            }
+        });
     }
 
     session.mutable.lock().fullscreen = Some(fs.clone());
@@ -3567,8 +3593,19 @@ async fn main() -> Result<()> {
 
     // Auto-detect active runtime context window from the server unless
     // explicitly pinned via `--set detected_window=...` or opening first-run setup.
-    if !context_window_pinned && !needs_tui_setup {
-        if let Some(n_ctx) = probe_context_window(&config).await {
+    // In fullscreen mode, apply the synchronous Ollama default immediately and
+    // run the HTTP probe in the background so slow/offline servers never stall
+    // initial TUI rendering.
+    let should_probe_ctx = !context_window_pinned && !needs_tui_setup;
+    if should_probe_ctx {
+        if wants_fullscreen {
+            if (itsy::providers_detect::is_ollama_url(&config.model.base_url)
+                || config.model.provider.eq_ignore_ascii_case("ollama"))
+                && config.context.detected_window == 128_000
+            {
+                config.context.detected_window = 32_768;
+            }
+        } else if let Some(n_ctx) = probe_context_window(&config).await {
             config.context.detected_window = n_ctx;
         } else if (itsy::providers_detect::is_ollama_url(&config.model.base_url)
             || config.model.provider.eq_ignore_ascii_case("ollama"))
@@ -3586,9 +3623,25 @@ async fn main() -> Result<()> {
     // Native code graph indexes regardless of whether the npm MCP bridge is
     // installed. The MCP bridge is attempted as a bonus; its failure is
     // expected and not treated as an error.
+    // In fullscreen mode, run MCP + code-graph startup in the background so
+    // the TUI opens immediately even in large workspaces.
     let mcp_bridge = Arc::new(McpBridge::new());
-    let _ = mcp_bridge.start().await;
-    let graph_ok = mcp_bridge.init_code_graph(env!("CARGO_PKG_VERSION")).await;
+    let graph_ok = if wants_fullscreen {
+        let bridge_bg = mcp_bridge.clone();
+        tokio::spawn(async move {
+            let _ = bridge_bg.start().await;
+            let _ = bridge_bg.init_code_graph(env!("CARGO_PKG_VERSION")).await;
+        });
+        false
+    } else {
+        let _ = mcp_bridge.start().await;
+        let ok = mcp_bridge.init_code_graph(env!("CARGO_PKG_VERSION")).await;
+        if itsy::interrupt::pending() > 0 {
+            mcp_bridge.kill();
+            std::process::exit(130);
+        }
+        ok
+    };
 
     let use_fullscreen = !cli.classic
         && !itsy::settings::get().tui_classic
@@ -3624,6 +3677,7 @@ async fn main() -> Result<()> {
     let prompt = cli.prompt.or(positional);
     if non_interactive {
         let ok = run_non_interactive(&session, prompt).await;
+        itsy::interrupt::trigger();
         mcp_bridge.kill();
         drop(_stdio_guard);
         if !ok {
@@ -3635,7 +3689,7 @@ async fn main() -> Result<()> {
     let open_setup = needs_tui_setup || session.shared.read().config.model.name.is_empty();
     let mut relaunch_exe: Option<PathBuf> = None;
     let res = if use_fullscreen {
-        match run_fullscreen_repl(session.clone(), open_setup).await {
+        match run_fullscreen_repl(session.clone(), open_setup, should_probe_ctx).await {
             Ok(relaunch) => {
                 relaunch_exe = relaunch;
                 Ok(())
@@ -3645,6 +3699,9 @@ async fn main() -> Result<()> {
     } else {
         run_repl(&session).await
     };
+    // Signal any background `spawn_blocking` tasks (such as startup code-graph
+    // indexing) to exit cleanly so Tokio runtime teardown is immediate.
+    itsy::interrupt::trigger();
     mcp_bridge.kill();
 
     // If a session recording was active (from `itsy record` or `/record`),

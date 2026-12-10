@@ -166,10 +166,13 @@ impl McpBridge {
         // Spawn off the indexing onto a blocking thread so the synchronous
         // tree-sitter walk doesn't stall the tokio reactor.
         let native_ok = tokio::task::spawn_blocking(|| {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if !crate::code_graph::should_auto_index_dir(&cwd) {
+                return false;
+            }
             let Some(graph) = crate::code_graph::try_get_code_graph() else {
                 return false;
             };
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             // Skip if this repo is already indexed.
             if let Ok(repos) = graph.list_repos() {
                 if !repos.is_empty() {
@@ -180,7 +183,9 @@ impl McpBridge {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "workspace".into());
-            graph.index_repo(&cwd, &name).is_ok()
+            graph
+                .index_repo_bounded(&cwd, &name, crate::code_graph::STARTUP_INDEX_TIMEOUT)
+                .is_ok()
         })
         .await
         .unwrap_or(false);

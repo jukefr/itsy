@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -34,6 +35,65 @@ pub const MAX_FILE_BYTES: u64 = 1_024 * 1_024; // 1 MB
 /// Per-repo file cap. Once an index pass has visited this many parseable
 /// files, the rest of the walk is skipped.
 pub const MAX_FILES_PER_REPO: usize = 5_000;
+
+/// Maximum directory entries walked per index pass. Prevents large non-code
+/// trees (media, caches, archives) from stalling startup indefinitely.
+pub const MAX_FILES_WALKED: usize = 25_000;
+
+/// Maximum symbols extracted per repo pass. Keeps SQLite FTS5 + WAL size
+/// bounded even on huge or minified codebases.
+pub const MAX_SYMBOLS_PER_REPO: usize = 100_000;
+
+/// Wall-clock time budget for automatic startup indexing.
+pub const STARTUP_INDEX_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Returns `false` for broad non-project directories (filesystem root, `$HOME`
+/// and its ancestors, and top-level system/temp roots like `/tmp` or `/var`)
+/// where automatic recursive tree-sitter indexing would stall startup and bloat
+/// SQLite. Subdirectories inside them (such as `/tmp/my-app` or
+/// `~/Projects/foo`) are still allowed.
+pub fn should_auto_index_dir(path: &Path) -> bool {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if abs.parent().is_none() {
+        return false;
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let home_abs = std::fs::canonicalize(&home).unwrap_or(home);
+        // Reject `$HOME` itself and any strict ancestor (e.g. `/home`, `/Users`).
+        if abs == home_abs || home_abs.starts_with(&abs) {
+            return false;
+        }
+    }
+
+    const BROAD_ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/etc",
+        "/usr",
+        "/opt",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/root",
+        "/mnt",
+        "/media",
+        "/srv",
+    ];
+    for root in BROAD_ROOTS {
+        let r = Path::new(root);
+        let r_abs = std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+        if abs == r_abs {
+            return false;
+        }
+    }
+
+    true
+}
 
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +170,26 @@ impl CodeGraph {
     /// Returns a fresh summary. Existing rows for the same name are removed
     /// before re-indexing so callers can call this repeatedly.
     pub fn index_repo(&self, path: &Path, name: &str) -> Result<RepoSummary> {
+        self.index_repo_with_deadline(path, name, None)
+    }
+
+    /// Index a repository with a soft wall-clock `budget`. Once the budget
+    /// expires, the walk stops cleanly and commits everything indexed so far.
+    pub fn index_repo_bounded(
+        &self,
+        path: &Path,
+        name: &str,
+        budget: Duration,
+    ) -> Result<RepoSummary> {
+        self.index_repo_with_deadline(path, name, Some(Instant::now() + budget))
+    }
+
+    fn index_repo_with_deadline(
+        &self,
+        path: &Path,
+        name: &str,
+        deadline: Option<Instant>,
+    ) -> Result<RepoSummary> {
         if crate::settings::get().codegraph_disable {
             return Ok(RepoSummary {
                 name: name.to_string(),
@@ -120,7 +200,7 @@ impl CodeGraph {
             });
         }
         let mut conn = self.conn.lock();
-        indexer::index_repo(&mut conn, path, name)
+        indexer::index_repo_with_deadline(&mut conn, path, name, deadline)
     }
 
     pub fn list_repos(&self) -> Result<Vec<RepoSummary>> {
@@ -330,5 +410,58 @@ mod tests {
         let summary = graph.index_repo(&repo, "empty").unwrap();
         assert_eq!(summary.symbol_count, 0);
         assert_eq!(summary.file_count, 0);
+    }
+
+    #[test]
+    fn skips_hidden_and_noisy_build_or_vendor_directories() {
+        let (dir, graph) = open_in_tempdir();
+        // Index directly at the dot-prefixed tempdir root (e.g. `.tmpXXXXXX`)
+        // to ensure `depth == 0` is still walked while nested hidden/build dirs
+        // are skipped.
+        let repo = dir.path();
+        fs::write(repo.join("app.rs"), "fn real_entry() {}\n").unwrap();
+        for noisy in [".cache", ".git", ".venv", "node_modules", "target", "dist", "build"] {
+            let sub = repo.join(noisy);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("noise.rs"), format!("fn noise_{}() {{}}\n", noisy.trim_start_matches('.'))).unwrap();
+        }
+
+        let summary = graph.index_repo(repo, "filtered").unwrap();
+        assert_eq!(summary.file_count, 1, "only app.rs should be indexed: {summary:?}");
+        assert!(graph.explain_symbol("real_entry").unwrap().is_some());
+        assert!(graph.explain_symbol("noise_cache").unwrap().is_none());
+        assert!(graph.explain_symbol("noise_node_modules").unwrap().is_none());
+        assert!(graph.explain_symbol("noise_target").unwrap().is_none());
+    }
+
+    #[test]
+    fn should_auto_index_dir_rejects_broad_roots_and_allows_project_subdirs() {
+        assert!(!should_auto_index_dir(Path::new("/")));
+        assert!(!should_auto_index_dir(Path::new("/tmp")));
+        assert!(!should_auto_index_dir(Path::new("/var")));
+        if let Some(home) = dirs::home_dir() {
+            assert!(!should_auto_index_dir(&home), "must reject $HOME");
+            if let Some(parent) = home.parent() {
+                assert!(!should_auto_index_dir(parent), "must reject parent of $HOME");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("my-project");
+        fs::create_dir_all(&proj).unwrap();
+        assert!(should_auto_index_dir(&proj));
+    }
+
+    #[test]
+    fn index_repo_bounded_commits_cleanly_on_zero_deadline() {
+        let (dir, graph) = open_in_tempdir();
+        let repo = dir.path().join("bounded");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("a.rs"), "fn alpha() {}\n").unwrap();
+
+        let summary = graph.index_repo_bounded(&repo, "bounded", Duration::ZERO).unwrap();
+        assert_eq!(summary.name, "bounded");
+        // Repo row must be committed so subsequent launches do not re-walk endlessly.
+        let repos = graph.list_repos().unwrap();
+        assert_eq!(repos.len(), 1);
     }
 }
