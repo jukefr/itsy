@@ -62,7 +62,7 @@ Across all 10 trials in `tb21-release-post-v0.2.11` and `tb21-release-v0.2.9`, t
 - `cobol-modernization` (0/2): `mimo-v2.6` compiles and runs GnuCOBOL and inspects the binary `.DAT` layout, but does not finish a byte-identical Python port even when given a 600s timeout.
 - Run-to-run variance: a 9B model has substantial sampling variance on small suites and single-attempt slices. On the `1cba1e6` binary that scored 8/10 (2/2 on `fix-git`, `git-leak-recovery`, `pypi-server`, and `kv-store-grpc`) on the release suite, two 3-task fast runs at 120s landed at 2/3 (5m 26s, `pypi-server` timeout) and 1/3 (4m 12s, `fix-git` picked the wrong dangling commit and `pypi-server` timed out), while `d36ba6c` scored 3/3 in 3m 06s and the final review commit (`9da8cd2`) scored 3/3 in 2m 45s (0 exceptions). A 13-task final re-check across the three non-`code-debug` suites on `1cba1e6` at 300s passed 4/13 (`log-summary-date-ranges`, `nginx-request-logging`, `modernize-scientific-stack`, `portfolio-optimization`) with 0 exceptions.
 
-## Changes after `v0.2.11` (unreleased `main` `1fbc32e`..`9da8cd2`)
+## Changes in `v0.2.12` (`1fbc32e`..`9da8cd2`)
 
 General-purpose fixes uncovered during the 89-task Terminal-Bench 2.1 sweep:
 
