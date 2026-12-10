@@ -40,21 +40,32 @@ pub static ALWAYS_REDACT_KEYS: &[&str] = &[
     "openai_api_key", "anthropic_api_key", "deepseek_api_key",
 ];
 
-/// Redact secrets from a string. Returns the string with sensitive
-/// substrings replaced by `[REDACTED:<kind>]`.
-pub fn redact_string(input: &str) -> String {
+/// Redact secrets from a string, returning `(redacted_text, match_count)`.
+pub fn redact_string_checked(input: &str) -> (String, usize) {
     if input.is_empty() {
-        return String::new();
+        return (String::new(), 0);
     }
     let mut out = input.to_string();
+    let mut count = 0usize;
     for sp in SECRET_PATTERNS.iter() {
+        let matches = sp.re.find_iter(&out).count();
+        if matches == 0 {
+            continue;
+        }
+        count += matches;
         if sp.name == "env_api_key" {
             out = sp.re.replace_all(&out, "$1=[REDACTED:env_value]").into_owned();
         } else {
             out = sp.re.replace_all(&out, format!("[REDACTED:{}]", sp.name).as_str()).into_owned();
         }
     }
-    out
+    (out, count)
+}
+
+/// Redact secrets from a string. Returns the string with sensitive
+/// substrings replaced by `[REDACTED:<kind>]`.
+pub fn redact_string(input: &str) -> String {
+    redact_string_checked(input).0
 }
 
 /// Recursively redact a JSON-like value.
@@ -384,10 +395,16 @@ pub fn strip_ansi(input: &str) -> String {
     C0_RE.replace_all(&out, "").into_owned()
 }
 
-pub fn sanitize_tool_output(input: &str) -> String {
+/// Strip ANSI/control sequences, redact secret-like values, normalize CRLF,
+/// and return `(sanitized, redacted_match_count)`.
+pub fn sanitize_tool_output_checked(input: &str) -> (String, usize) {
     let stripped = strip_ansi(input);
-    let redacted = redact_string(&stripped);
-    redacted.replace("\r\n", "\n")
+    let (redacted, count) = redact_string_checked(&stripped);
+    (redacted.replace("\r\n", "\n"), count)
+}
+
+pub fn sanitize_tool_output(input: &str) -> String {
+    sanitize_tool_output_checked(input).0
 }
 
 /// Ambient environment variable names that must never leak into untrusted
@@ -653,5 +670,20 @@ mod tests {
             "~//file must resolve under $HOME, not root `/`; got {}",
             res.full_path.display()
         );
+    }
+
+    #[test]
+    fn sanitize_tool_output_checked_reports_redaction_count() {
+        let (clean, c0) = sanitize_tool_output_checked("normal output\nline 2");
+        assert_eq!(c0, 0);
+        assert_eq!(clean, "normal output\nline 2");
+
+        let (red, c1) = sanitize_tool_output_checked(
+            "export AWS_ACCESS_KEY_ID=AKIA1234567890123456\nexport TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456",
+        );
+        assert!(c1 >= 2, "expected >= 2 redactions, got {c1}: {red:?}");
+        assert!(!red.contains("AKIA1234567890123456"));
+        assert!(!red.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(red.contains("[REDACTED:"));
     }
 }

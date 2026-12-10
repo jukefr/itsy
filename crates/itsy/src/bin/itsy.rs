@@ -811,7 +811,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     .pointer("/function/arguments")
                     .and_then(|v| v.as_str())
                     .unwrap_or("{}");
-                let args: Value = match serde_json::from_str(args_str) {
+                let mut args: Value = match serde_json::from_str(args_str) {
                     Ok(v) => v,
                     Err(_) => {
                         // Repair attempt via features adapter.
@@ -833,6 +833,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         }
                     }
                 };
+                itsy::executor::normalize_tool_args(&name, &mut args);
 
                 let is_mutating = match name.as_str() {
                     "write_file" | "append_file" | "patch" | "read_and_patch"

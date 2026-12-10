@@ -29,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Notify};
 
-use crate::security::sanitize_tool_output;
+use crate::security::sanitize_tool_output_checked;
 
 const SENTINEL_PREFIX: &str = "__ITSY_END_";
 
@@ -58,6 +58,7 @@ pub struct ShellResult {
     pub exit_code: i32,
     pub timed_out: bool,
     pub error: Option<String>,
+    pub redacted_count: usize,
 }
 
 struct PendingCmd {
@@ -452,10 +453,10 @@ impl ShellSession {
             },
             Err(_) => {
                 // Timeout — preserve partial output before resetting the shell.
-                let partial = {
+                let (partial, redacted_count) = {
                     let inner = self.inner.lock();
                     let raw = inner.buffer.trim_end_matches(['\n', '\r']);
-                    sanitize_tool_output(&cap_output_bytes(raw, self.options.max_output_bytes))
+                    sanitize_tool_output_checked(&cap_output_bytes(raw, self.options.max_output_bytes))
                 };
                 self.evict_sentinel(&sentinel);
                 self.kill_and_reset("timeout — shell reset");
@@ -464,6 +465,7 @@ impl ShellSession {
                     exit_code: -1,
                     timed_out: true,
                     error: Some("timeout — shell reset".into()),
+                    redacted_count,
                 }
             }
         }
@@ -548,12 +550,13 @@ impl ShellSession {
             drop(inner);
 
             let capped = cap_output_bytes(&stdout_raw, self.options.max_output_bytes);
-            let clean = sanitize_tool_output(&capped);
+            let (clean, redacted_count) = sanitize_tool_output_checked(&capped);
             let _ = pending.tx.send(ShellResult {
                 stdout: clean,
                 exit_code,
                 timed_out: false,
                 error: None,
+                redacted_count,
             });
         }
     }
@@ -585,9 +588,9 @@ impl ShellSession {
             kill_child_tree(child);
         }
         inner.stdin = None;
-        let captured = {
+        let (captured, redacted_count) = {
             let raw = inner.buffer.trim_end_matches(['\n', '\r']);
-            sanitize_tool_output(&cap_output_bytes(raw, self.options.max_output_bytes))
+            sanitize_tool_output_checked(&cap_output_bytes(raw, self.options.max_output_bytes))
         };
         inner.buffer.clear();
         inner.scan_offset = 0;
@@ -601,6 +604,7 @@ impl ShellSession {
                 stdout: if idx == 0 { captured.clone() } else { String::new() },
                 exit_code: -1,
                 error: Some(reason.into()),
+                redacted_count: if idx == 0 { redacted_count } else { 0 },
                 ..Default::default()
             });
         }
