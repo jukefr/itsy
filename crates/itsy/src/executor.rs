@@ -825,10 +825,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let marker = create_bash_marker();
 
     let base_timeout_secs = crate::settings::get().bash_timeout.max(1) as u64;
-    let bash_timeout_secs = match parse_explicit_timeout_secs(&command) {
-        Some(req) if req > base_timeout_secs => req.min(300).saturating_add(5).max(base_timeout_secs),
-        _ => base_timeout_secs,
-    };
+    let bash_timeout_secs = compute_bash_timeout_secs(&command, base_timeout_secs);
     let persistent = crate::settings::get().shell_persist;
     if persistent {
         let shell = get_shell(ShellOptions {
@@ -922,6 +919,15 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             .await;
             json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
+    }
+}
+
+fn compute_bash_timeout_secs(command: &str, base_timeout_secs: u64) -> u64 {
+    match parse_explicit_timeout_secs(command) {
+        Some(req) if req.saturating_add(5) > base_timeout_secs => {
+            req.min(300).saturating_add(5).max(base_timeout_secs)
+        }
+        _ => base_timeout_secs,
     }
 }
 
@@ -1495,6 +1501,11 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     if count > 1 {
         return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
     }
+    if eff_old == eff_new {
+        return json!({
+            "error": "read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str."
+        });
+    }
     if let Some(c) = ctx {
         c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
     }
@@ -1663,10 +1674,18 @@ async fn exec_run(args: &Value, cwd: &Path) -> Value {
     });
     if let Some(caps) = RUN_SCRIPT_RE.captures(command) {
         let match_start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+        let match_end = caps.get(0).map(|m| m.end()).unwrap_or(command.len());
+        let masked_run = mask_command_for_scan(command);
         let target = cwd.join(&caps[2]);
-        if target.exists() && !command_supplies_stdin(command, match_start) {
+        if target.exists()
+            && !command_is_backgrounded_or_timed(&masked_run)
+            && !command_supplies_stdin(command, match_start)
+        {
             if let Ok(content) = fs::read_to_string(&target) {
-                if has_interactive_stdin_call(&content) {
+                if !(script_accepts_cli_args(&content)
+                    && command_passes_script_args(command, match_end))
+                    && has_interactive_stdin_call(&content)
+                {
                     return json!({"result": format!("Refused: \"{command}\" — interactive input detected."), "error": "Interactive script", "command": command});
                 }
             }
@@ -3125,6 +3144,56 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "header\n│ new cell │\nfooter\n",
             "legitimate leading box-drawing bar in new_str must NOT be stripped"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_rejects_noop_identical_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.py");
+        std::fs::write(&file, "x = 1\ny = 2\n").unwrap();
+        let res = exec_read_and_patch(
+            &json!({
+                "path": "app.py",
+                "old_str": "x = 1",
+                "new_str": "x = 1"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(
+            res.get("error").is_some(),
+            "no-op patch must return an error rather than claiming Edited: {res:?}"
+        );
+        assert!(
+            res.get("action").is_none(),
+            "no-op patch must not report action=Edited: {res:?}"
+        );
+    }
+
+    #[test]
+    fn compute_bash_timeout_gives_grace_margin_when_equal_or_near_base() {
+        assert_eq!(compute_bash_timeout_secs("timeout 60 slow_cmd", 60), 65);
+        assert_eq!(compute_bash_timeout_secs("timeout 58 slow_cmd", 60), 63);
+        assert_eq!(compute_bash_timeout_secs("timeout 30 fast_cmd", 60), 60);
+        assert_eq!(compute_bash_timeout_secs("timeout 120 build", 60), 125);
+        assert_eq!(compute_bash_timeout_secs("timeout 999 build", 60), 305);
+        assert_eq!(compute_bash_timeout_secs("ls -la", 60), 60);
+    }
+
+    #[tokio::test]
+    async fn exec_run_allows_cli_arg_script_with_interactive_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cli.py"),
+            "import sys\nif len(sys.argv) > 1:\n    print('arg:', sys.argv[1])\nelse:\n    print(input('prompt: '))\n",
+        )
+        .unwrap();
+        let res = exec_run(&json!({"command": "python3 cli.py hello"}), dir.path()).await;
+        assert_ne!(
+            res.get("error").and_then(|v| v.as_str()),
+            Some("Interactive script"),
+            "exec_run must allow CLI-arg scripts just like exec_bash: {res:?}"
         );
     }
 }

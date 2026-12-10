@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use rand::RngCore;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Notify};
 
@@ -69,6 +69,7 @@ struct Inner {
     proc: Option<Child>,
     stdin: Option<ChildStdin>,
     buffer: String,
+    scan_offset: usize,
     queue: Vec<PendingCmd>,
     dead: bool,
     generation: u64,
@@ -95,6 +96,7 @@ impl ShellSession {
                 proc: None,
                 stdin: None,
                 buffer: String::new(),
+                scan_offset: 0,
                 queue: Vec::new(),
                 dead: true,
                 generation: 0,
@@ -168,6 +170,7 @@ impl ShellSession {
             inner.proc = Some(child);
             inner.stdin = Some(stdin);
             inner.buffer.clear();
+            inner.scan_offset = 0;
             inner.dead = false;
             inner.active_readers = reader_count;
             inner.bytes_read = 0;
@@ -187,21 +190,73 @@ impl ShellSession {
 
     fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         self: &Arc<Self>,
-        reader: R,
+        mut reader: R,
         generation: u64,
     ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut buf = BufReader::new(reader);
-            let mut raw = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut pending_utf8: Vec<u8> = Vec::new();
+            let mut decoded = String::new();
             loop {
-                raw.clear();
-                match buf.read_until(b'\n', &mut raw).await {
-                    Ok(0) => break,
-                    Ok(_) => {}
+                let n = match reader.read(&mut chunk).await {
+                    Ok(0) => {
+                        if !pending_utf8.is_empty() {
+                            let tail = String::from_utf8_lossy(&pending_utf8);
+                            if let Some(strong) = weak.upgrade() {
+                                let mut inner = strong.inner.lock();
+                                if inner.generation == generation {
+                                    inner.buffer.push_str(&tail);
+                                    inner.bytes_read =
+                                        inner.bytes_read.saturating_add(tail.len() as u64);
+                                }
+                            }
+                            pending_utf8.clear();
+                        }
+                        break;
+                    }
+                    Ok(n) => n,
                     Err(_) => break,
+                };
+                decoded.clear();
+                let mut slice: &[u8] = if pending_utf8.is_empty() {
+                    &chunk[..n]
+                } else {
+                    pending_utf8.extend_from_slice(&chunk[..n]);
+                    &pending_utf8
+                };
+                let mut carry: Vec<u8> = Vec::new();
+                while !slice.is_empty() {
+                    match std::str::from_utf8(slice) {
+                        Ok(valid) => {
+                            decoded.push_str(valid);
+                            break;
+                        }
+                        Err(e) => {
+                            let valid_len = e.valid_up_to();
+                            if valid_len > 0 {
+                                if let Ok(valid) = std::str::from_utf8(&slice[..valid_len]) {
+                                    decoded.push_str(valid);
+                                }
+                            }
+                            match e.error_len() {
+                                Some(bad_len) => {
+                                    decoded.push('\u{FFFD}');
+                                    slice = &slice[valid_len + bad_len..];
+                                }
+                                None => {
+                                    // Incomplete multi-byte UTF-8 sequence split across chunks.
+                                    carry.extend_from_slice(&slice[valid_len..]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-                let line = String::from_utf8_lossy(&raw);
+                pending_utf8 = carry;
+                if decoded.is_empty() {
+                    continue;
+                }
                 let Some(strong) = weak.upgrade() else { break };
                 {
                     let mut inner = strong.inner.lock();
@@ -210,19 +265,25 @@ impl ShellSession {
                         // polluting the newly spawned shell's buffer.
                         return;
                     }
-                    inner.buffer.push_str(&line);
-                    inner.bytes_read = inner.bytes_read.saturating_add(line.len() as u64);
-                    // Hard cap on buffered output (4x the configured max).
-                    // Trim from the start on a UTF-8 char boundary, keeping
-                    // the tail intact so we don't slice through a sentinel.
-                    let cap = strong.options.max_output_bytes.saturating_mul(4);
+                    inner.buffer.push_str(&decoded);
+                    inner.bytes_read = inner.bytes_read.saturating_add(decoded.len() as u64);
+                    // Hard cap on buffered output (2x the configured max, min 64 KiB).
+                    // Trim from the start on a UTF-8 char boundary, keeping the tail
+                    // intact so we don't slice through a sentinel.
+                    let cap = strong.options.max_output_bytes.saturating_mul(2).max(65_536);
                     if inner.buffer.len() > cap {
-                        let keep = strong.options.max_output_bytes.saturating_mul(2);
+                        let keep = strong.options.max_output_bytes.max(32_768);
                         let mut start = inner.buffer.len().saturating_sub(keep);
                         while start < inner.buffer.len() && !inner.buffer.is_char_boundary(start) {
                             start += 1;
                         }
                         inner.buffer = inner.buffer.split_off(start);
+                        inner.scan_offset = inner.scan_offset.saturating_sub(start);
+                        while inner.scan_offset < inner.buffer.len()
+                            && !inner.buffer.is_char_boundary(inner.scan_offset)
+                        {
+                            inner.scan_offset += 1;
+                        }
                     }
                 }
                 strong.drain();
@@ -318,6 +379,30 @@ impl ShellSession {
         }
 
         let sentinel = make_sentinel();
+        // On Unix, execute each command via a private temp script sourced with
+        // `</dev/null` so child processes that read FD 0 (e.g. ffmpeg, ssh,
+        // apt/debconf, cat, read) receive immediate EOF instead of consuming
+        // the shell's stdin command stream / sentinel line and hanging until
+        // timeout. Explicit pipes, heredocs, and `< file` redirects inside the
+        // command override `</dev/null` normally, and `.` preserves cwd, env,
+        // functions, and variables in the persistent bash process.
+        #[cfg(unix)]
+        let (_script_guard, wrapped) = match write_unix_cmd_script(command) {
+            Ok(guard) => {
+                let escaped = guard.0.to_string_lossy().replace('\'', "'\\''");
+                let w = format!(
+                    ". '{escaped}' </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n"
+                );
+                (Some(guard), w)
+            }
+            Err(_) => (
+                None,
+                format!(
+                    "{{\n{command}\n}} </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n"
+                ),
+            ),
+        };
+        #[cfg(not(unix))]
         let wrapped = if cfg!(windows) {
             format!("{command}\r\n@echo {sentinel}_%errorlevel%_\r\n")
         } else {
@@ -369,7 +454,8 @@ impl ShellSession {
                 // Timeout — preserve partial output before resetting the shell.
                 let partial = {
                     let inner = self.inner.lock();
-                    sanitize_tool_output(inner.buffer.trim_end_matches(['\n', '\r']))
+                    let raw = inner.buffer.trim_end_matches(['\n', '\r']);
+                    sanitize_tool_output(&cap_output_bytes(raw, self.options.max_output_bytes))
                 };
                 self.evict_sentinel(&sentinel);
                 self.kill_and_reset("timeout — shell reset");
@@ -416,12 +502,30 @@ impl ShellSession {
             // the tail of the format string (\n' $?) as the command's stdout output.
             // Fix: skip any sentinel match whose "exit code" isn't numeric.
             let needle = format!("{head_sentinel}_");
-            let mut search_from = 0usize;
+            let mut search_from = inner.scan_offset.min(inner.buffer.len());
+            while search_from > 0 && !inner.buffer.is_char_boundary(search_from) {
+                search_from -= 1;
+            }
             let (start, exit_code, end_underscore) = loop {
-                let Some(rel) = inner.buffer[search_from..].find(&needle) else { return };
+                let Some(rel) = inner.buffer[search_from..].find(&needle) else {
+                    // Advance scan_offset so high-volume output scans in O(N)
+                    // rather than O(N^2), keeping enough overlap for a sentinel
+                    // split across chunk boundaries.
+                    let overlap = needle.len() + 32;
+                    let mut next_off = inner.buffer.len().saturating_sub(overlap);
+                    while next_off > 0 && !inner.buffer.is_char_boundary(next_off) {
+                        next_off -= 1;
+                    }
+                    inner.scan_offset = next_off;
+                    return;
+                };
                 let abs = search_from + rel;
                 let after = &inner.buffer[abs + needle.len()..];
-                let Some(end_u) = after.find('_') else { return };
+                let Some(end_u) = after.find('_') else {
+                    // Partial sentinel at tail — resume from `abs` on next chunk.
+                    inner.scan_offset = abs;
+                    return;
+                };
                 let exit_str = &after[..end_u];
                 match exit_str.parse::<i32>() {
                     Ok(code) => break (abs, code, end_u),
@@ -434,6 +538,7 @@ impl ShellSession {
             let drop_to = start + needle.len() + end_underscore + 1;
             let buf_len = inner.buffer.len();
             inner.buffer = inner.buffer.split_off(drop_to.min(buf_len));
+            inner.scan_offset = 0;
             // Strip leading newline that the printf prelude added.
             while inner.buffer.starts_with('\n') || inner.buffer.starts_with('\r') {
                 inner.buffer.remove(0);
@@ -442,7 +547,8 @@ impl ShellSession {
             let pending = inner.queue.remove(0);
             drop(inner);
 
-            let clean = sanitize_tool_output(&stdout_raw);
+            let capped = cap_output_bytes(&stdout_raw, self.options.max_output_bytes);
+            let clean = sanitize_tool_output(&capped);
             let _ = pending.tx.send(ShellResult {
                 stdout: clean,
                 exit_code,
@@ -479,8 +585,12 @@ impl ShellSession {
             kill_child_tree(child);
         }
         inner.stdin = None;
-        let captured = sanitize_tool_output(inner.buffer.trim_end_matches(['\n', '\r']));
+        let captured = {
+            let raw = inner.buffer.trim_end_matches(['\n', '\r']);
+            sanitize_tool_output(&cap_output_bytes(raw, self.options.max_output_bytes))
+        };
         inner.buffer.clear();
+        inner.scan_offset = 0;
         inner.dead = true;
         inner.active_readers = 0;
         inner.bytes_read = 0;
@@ -769,6 +879,69 @@ fn make_sentinel() -> String {
     s
 }
 
+#[cfg(unix)]
+struct TempScriptGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn write_unix_cmd_script(command: &str) -> std::io::Result<TempScriptGuard> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut bytes = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut name = String::from(".itsy-cmd-");
+    for b in bytes {
+        name.push_str(&format!("{b:02x}"));
+    }
+    name.push_str(".sh");
+    let path = std::env::temp_dir().join(name);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(command.as_bytes())?;
+    if !command.ends_with('\n') {
+        f.write_all(b"\n")?;
+    }
+    f.flush()?;
+    Ok(TempScriptGuard(path))
+}
+
+/// Cap huge output buffers to `max_bytes` (preserving head + tail on UTF-8
+/// boundaries) before running regex-based sanitization.
+fn cap_output_bytes(s: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let head_budget = max_bytes / 4;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let mut head_end = head_budget.min(s.len());
+    while head_end > 0 && !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_budget);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let omitted = tail_start - head_end;
+    let mut out = String::with_capacity(max_bytes + 64);
+    out.push_str(&s[..head_end]);
+    out.push_str(&format!("\n...[truncated {omitted} bytes]...\n"));
+    out.push_str(&s[tail_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
 // ─── Module-level singleton (one active shell per option tuple) ──────────
 
 static SHELL: once_cell::sync::Lazy<Mutex<Option<Arc<ShellSession>>>> =
@@ -1003,5 +1176,98 @@ mod tests {
             s_cwd.root_dir,
             std::fs::canonicalize(dir2.path()).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_reading_command_gets_eof_instead_of_eating_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        let started = std::time::Instant::now();
+        let r1 = shell.run("cat; echo AFTER_CAT").await;
+        assert!(
+            !r1.timed_out && started.elapsed() < Duration::from_secs(2),
+            "cat reading stdin must receive EOF immediately instead of hanging: {r1:?}"
+        );
+        assert_eq!(r1.exit_code, 0);
+        assert!(r1.stdout.contains("AFTER_CAT"), "got {:?}", r1.stdout);
+
+        // Explicit pipes and heredocs must still override </dev/null cleanly.
+        let r2 = shell
+            .run("printf 'piped_ok\\n' | cat; cat <<'EOF'\nheredoc_ok\nEOF")
+            .await;
+        assert_eq!(r2.exit_code, 0);
+        assert!(r2.stdout.contains("piped_ok"), "got {:?}", r2.stdout);
+        assert!(r2.stdout.contains("heredoc_ok"), "got {:?}", r2.stdout);
+        shell.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unclosed_quote_syntax_error_returns_promptly_and_preserves_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        let setup = shell.run("cd sub && export PERSIST_VAR=hello_world").await;
+        assert_eq!(setup.exit_code, 0);
+
+        let started = std::time::Instant::now();
+        let bad = shell.run("echo \"unterminated").await;
+        assert!(
+            !bad.timed_out && started.elapsed() < Duration::from_secs(2),
+            "syntax error must not swallow sentinel and hang: {bad:?}"
+        );
+        assert_ne!(bad.exit_code, 0);
+
+        let check = shell.run("basename \"$PWD\"; echo \"$PERSIST_VAR\"").await;
+        assert_eq!(check.exit_code, 0, "persistent shell must stay alive: {check:?}");
+        assert!(check.stdout.contains("sub"), "cwd must persist: {:?}", check.stdout);
+        assert!(
+            check.stdout.contains("hello_world"),
+            "env must persist: {:?}",
+            check.stdout
+        );
+        shell.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn high_volume_stdout_completes_in_linear_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        }));
+
+        let started = std::time::Instant::now();
+        // ~100,000 lines (~3.2 MB) — previously caused O(N^2) sentinel scans and timed out.
+        let res = shell
+            .run("seq 1 100000 | awk '{printf \"line_%06d_xxxxxxxxxxxxxxxxxxxx\\n\", $1}'; echo DONE_TAIL")
+            .await;
+        let elapsed = started.elapsed();
+        assert!(!res.timed_out, "high-volume stdout must not time out (elapsed {elapsed:?})");
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.contains("DONE_TAIL"),
+            "tail marker must be preserved; len={}",
+            res.stdout.len()
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "100k lines must complete quickly (took {elapsed:?})"
+        );
+        shell.stop();
     }
 }

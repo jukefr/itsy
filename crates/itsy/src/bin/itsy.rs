@@ -633,6 +633,22 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         );
         let response_content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
         let response_has_content = !response_content.trim().is_empty();
+        let response_is_nonempty = !tool_calls.is_empty() || response_has_content;
+
+        // Clean up any transient empty-response retry pair as soon as the model
+        // produces a non-empty reply or tool call (before stuck-cycle checks so
+        // a recovery `continue` never strands the transient pair in history).
+        if response_is_nonempty {
+            if state.empty_retry_injected {
+                let mut locked = session.mutable.lock();
+                if locked.history.len() >= 2 {
+                    locked.history.pop();
+                    locked.history.pop();
+                }
+                state.empty_retry_injected = false;
+            }
+            state.per_turn_repeats.remove("__empty_response");
+        }
 
         // Stuck-repetition recovery. First strike: inject a strong
         // directive, disable thinking, clear the repeat window, continue
@@ -642,70 +658,65 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         // Hard-stop alone was wrong because it threw away in-progress
         // work when the model was just slow to act. The forced-recovery
         // path preserves that work while still bounding wallclock.
-        if let Some(cycle_len) = state.note_response_and_detect_cycle(response_content, &tool_calls) {
-            if let Some((used, max_used)) = state.try_consume_stuck_recovery() {
-                let (warn_label, directive) = if cycle_len == 1 {
-                    (
-                        "same response 3× in a row".to_string(),
-                        "[SYSTEM] You repeated the exact same response/tool call 3 times in a row. \
-                         Do NOT emit that same call again. Inspect the actual error or source file \
-                         with a different tool/command, make one concrete code change, or stop \
-                         calling tools and summarize if your work is already verified."
-                            .to_string(),
-                    )
-                } else {
-                    (
-                        format!("repeating {cycle_len}-step tool cycle"),
-                        format!(
-                            "[SYSTEM] You are repeating the same {cycle_len}-step tool cycle without \
-                             modifying any files. STOP repeating those commands. Read the error output \
-                             or relevant source file to diagnose the root cause, fix the code, or stop \
-                             and summarize if complete."
-                        ),
-                    )
-                };
+        // Skip empty responses here — they have their own dedicated retry path
+        // below and must not consume stuck-recovery budget or pollute cycles.
+        if response_is_nonempty {
+            if let Some(cycle_len) = state.note_response_and_detect_cycle(response_content, &tool_calls) {
+                if let Some((used, max_used)) = state.try_consume_stuck_recovery() {
+                    let (warn_label, directive) = if cycle_len == 1 {
+                        (
+                            "same response 3× in a row".to_string(),
+                            "[SYSTEM] You repeated the exact same response/tool call 3 times in a row. \
+                             Do NOT emit that same call again. Inspect the actual error or source file \
+                             with a different tool/command, make one concrete code change, or stop \
+                             calling tools and summarize if your work is already verified."
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            format!("repeating {cycle_len}-step tool cycle"),
+                            format!(
+                                "[SYSTEM] You are repeating the same {cycle_len}-step tool cycle without \
+                                 modifying any files. STOP repeating those commands. Read the error output \
+                                 or relevant source file to diagnose the root cause, fix the code, or stop \
+                                 and summarize if complete."
+                            ),
+                        )
+                    };
+                    emit_line(
+                        session,
+                        &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({used}/{max_used})\x1b[0m"),
+                    );
+                    {
+                        let mut locked = session.mutable.lock();
+                        itsy::runtime::agent_loop::prune_trailing_loop_blocks(&mut locked.history);
+                        itsy::runtime::agent_loop::prune_duplicate_trailing_calls(&mut locked.history);
+                        locked.history.push(json!({
+                            "role": "user",
+                            "content": directive,
+                        }));
+                    }
+                    // Elevate sampling temperature across the next 2 recovery turns
+                    // to break greedy in-context repetition attractors while keeping
+                    // thinking active so the model can diagnose and pivot.
+                    let next_temp = match used {
+                        1 => 0.6,
+                        2 => 0.75,
+                        _ => 0.85,
+                    };
+                    state.set_recovery_temp(next_temp, 2);
+                    state.force_disable_thinking = false;
+                    state.thinking_cooldown_turns = 0;
+                    state.recent_response_sigs.clear();
+                    state.recent_response_keys.clear();
+                    continue;
+                }
                 emit_line(
                     session,
-                    &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({used}/{max_used})\x1b[0m"),
+                    "\n  \x1b[31m⚠ stuck — repeating response/tool cycle after recovery, ending turn\x1b[0m",
                 );
-                {
-                    let mut locked = session.mutable.lock();
-                    itsy::runtime::agent_loop::prune_trailing_loop_blocks(&mut locked.history);
-                    itsy::runtime::agent_loop::prune_duplicate_trailing_calls(&mut locked.history);
-                    locked.history.push(json!({
-                        "role": "user",
-                        "content": directive,
-                    }));
-                }
-                // Elevate sampling temperature across the next 2 recovery turns
-                // to break greedy in-context repetition attractors while keeping
-                // thinking active so the model can diagnose and pivot.
-                let next_temp = match used {
-                    1 => 0.6,
-                    2 => 0.75,
-                    _ => 0.85,
-                };
-                state.set_recovery_temp(next_temp, 2);
-                state.force_disable_thinking = false;
-                state.thinking_cooldown_turns = 0;
-                state.recent_response_sigs.clear();
-                state.recent_response_keys.clear();
-                continue;
+                break;
             }
-            emit_line(
-                session,
-                "\n  \x1b[31m⚠ stuck — repeating response/tool cycle after recovery, ending turn\x1b[0m",
-            );
-            break;
-        }
-
-        if state.empty_retry_injected && (!tool_calls.is_empty() || response_has_content) {
-            let mut locked = session.mutable.lock();
-            if locked.history.len() >= 2 {
-                locked.history.pop();
-                locked.history.pop();
-            }
-            state.empty_retry_injected = false;
         }
 
         // Record trace step.
@@ -1497,17 +1508,38 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             && content_trimmed_len == 0
         {
             const MAX_EMPTY_RETRIES: u32 = 3;
-            let n = *state.per_turn_repeats.entry("__empty_response".into()).and_modify(|n| *n += 1).or_insert(1);
-            if n <= MAX_EMPTY_RETRIES {
+            const MAX_EMPTY_TOTAL: u32 = 6;
+            let n = *state
+                .per_turn_repeats
+                .entry("__empty_response".into())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            let total_empty = *state
+                .per_turn_repeats
+                .entry("__empty_response_total".into())
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            // Replace any prior transient empty-retry pair rather than stacking
+            // duplicate `[assistant: "", user: "[SYSTEM]..."]` pairs into history.
+            if state.empty_retry_injected {
+                let mut locked = session.mutable.lock();
+                if locked.history.len() >= 2 {
+                    locked.history.pop();
+                    locked.history.pop();
+                }
+                state.empty_retry_injected = false;
+            }
+            if n <= MAX_EMPTY_RETRIES && total_empty <= MAX_EMPTY_TOTAL {
                 state.force_disable_thinking = true;
                 state.set_recovery_temp(0.55, 1);
                 state.empty_retry_injected = true;
                 emit_line(session, &format!("  \x1b[33m⚠ Model returned empty response — retrying ({n}/{MAX_EMPTY_RETRIES}) with thinking disabled\x1b[0m"));
-                session.mutable.lock().history.push(json!({
+                let mut locked = session.mutable.lock();
+                locked.history.push(json!({
                     "role": "assistant",
                     "content": content_opt.clone().unwrap_or_default(),
                 }));
-                session.mutable.lock().history.push(json!({
+                locked.history.push(json!({
                     "role": "user",
                     "content": "[SYSTEM] Your previous turn produced no visible answer or tool call. Thinking is disabled for this retry. Do NOT repeat your previous tool call. Immediately call the next concrete tool you intended, or give a concise final summary if all work is complete.",
                 }));
