@@ -190,6 +190,36 @@ fn emit_err(session: &AgentSession, msg: &str) {
     }
 }
 
+const EMPTY_RETRY_MARKER: &str =
+    "[SYSTEM] Your previous turn produced no visible answer or tool call.";
+
+/// Pop the trailing `[assistant, user(EMPTY_RETRY_MARKER...)]` transient retry
+/// pair only when those exact messages sit at the end of `history`.
+fn pop_empty_retry_pair(history: &mut Vec<Value>) -> bool {
+    if history.len() < 2 {
+        return false;
+    }
+    let last_is_retry = history[history.len() - 1]
+        .get("role")
+        .and_then(|v| v.as_str())
+        == Some("user")
+        && history[history.len() - 1]
+            .get("content")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c.starts_with(EMPTY_RETRY_MARKER));
+    let prev_is_assistant = history[history.len() - 2]
+        .get("role")
+        .and_then(|v| v.as_str())
+        == Some("assistant");
+    if last_is_retry && prev_is_assistant {
+        history.pop();
+        history.pop();
+        true
+    } else {
+        false
+    }
+}
+
 /// Execute one user turn: build prompt, loop chatCompletion + tool calls,
 /// run guards / validation / contract hooks, and surface output to stdout or TUI.
 async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> {
@@ -641,10 +671,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         if response_is_nonempty {
             if state.empty_retry_injected {
                 let mut locked = session.mutable.lock();
-                if locked.history.len() >= 2 {
-                    locked.history.pop();
-                    locked.history.pop();
-                }
+                pop_empty_retry_pair(&mut locked.history);
                 state.empty_retry_injected = false;
             }
             state.per_turn_repeats.remove("__empty_response");
@@ -761,7 +788,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         let n = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
                         let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                         serde_json::from_str::<Value>(a)
-                            .map(|parsed| {
+                            .map(|mut parsed| {
+                                itsy::executor::normalize_tool_args(n, &mut parsed);
                                 let k = itsy::runtime::agent_loop::tool_repeat_key(n, &parsed);
                                 let fresh_mutated_read = n == "read_file"
                                     && parsed
@@ -1529,10 +1557,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             // duplicate `[assistant: "", user: "[SYSTEM]..."]` pairs into history.
             if state.empty_retry_injected {
                 let mut locked = session.mutable.lock();
-                if locked.history.len() >= 2 {
-                    locked.history.pop();
-                    locked.history.pop();
-                }
+                pop_empty_retry_pair(&mut locked.history);
                 state.empty_retry_injected = false;
             }
             if n <= MAX_EMPTY_RETRIES && total_empty <= MAX_EMPTY_TOTAL {
@@ -1547,13 +1572,18 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 }));
                 locked.history.push(json!({
                     "role": "user",
-                    "content": "[SYSTEM] Your previous turn produced no visible answer or tool call. Thinking is disabled for this retry. Do NOT repeat your previous tool call. Immediately call the next concrete tool you intended, or give a concise final summary if all work is complete.",
+                    "content": format!("{EMPTY_RETRY_MARKER} Thinking is disabled for this retry. Do NOT repeat your previous tool call. Immediately call the next concrete tool you intended, or give a concise final summary if all work is complete."),
                 }));
                 continue;
             }
             // Exhausted retries: surface to user, stop spinning.
-            emit_line(session, &format!("  \x1b[31m✗ Model returned empty responses {n} times — giving up on this turn.\x1b[0m"));
-            session.mutable.lock().trace.record_error("empty_response", &format!("{n} consecutive empty responses"));
+            let reason = if total_empty > MAX_EMPTY_TOTAL {
+                format!("{total_empty} total empty responses ({n} consecutive)")
+            } else {
+                format!("{n} consecutive empty responses")
+            };
+            emit_line(session, &format!("  \x1b[31m✗ Model returned {reason} — giving up on this turn.\x1b[0m"));
+            session.mutable.lock().trace.record_error("empty_response", &reason);
             session.mutable.lock().history.push(json!({
                 "role": "assistant",
                 "content": "(no response from model after multiple retries)",
@@ -4220,5 +4250,26 @@ endpoint = "http://localhost:8080/v1"
             fs.state.lock().status
         );
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn pop_empty_retry_pair_only_removes_transient_empty_retry_messages() {
+        let mut hist = vec![
+            json!({"role": "user", "content": "fix bug"}),
+            json!({"role": "assistant", "content": ""}),
+            json!({"role": "user", "content": format!("{EMPTY_RETRY_MARKER} retry")}),
+        ];
+        assert!(pop_empty_retry_pair(&mut hist));
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["content"], "fix bug");
+
+        // Must never pop real conversation turns if the marker does not match.
+        let mut real_hist = vec![
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": "hi"}),
+            json!({"role": "user", "content": "next question"}),
+        ];
+        assert!(!pop_empty_retry_pair(&mut real_hist));
+        assert_eq!(real_hist.len(), 3);
     }
 }

@@ -14,8 +14,8 @@ use crate::config::Flags;
 use crate::mcp_bridge::McpBridge;
 use crate::memory::MemoryStore;
 use crate::security::{
-    build_command, escape_shell_arg, safe_resolve_path, sanitize_tool_output,
-    sanitize_tool_output_checked, strip_ansi, PathOptions,
+    build_command, escape_shell_arg, safe_resolve_path, sanitize_lines_checked,
+    sanitize_tool_output, sanitize_tool_output_checked, strip_ansi, PathOptions,
 };
 use crate::session::file_state::get_file_state_tracker;
 use crate::session::snapshot::get_snapshot_manager;
@@ -170,41 +170,51 @@ fn sanitize_args(args: &mut Value) {
 /// Normalize common tool-argument aliases emitted by different model families
 /// (e.g. `file_path`/`file`/`filename` -> `path`, `cmd` -> `command`,
 /// `old_string`/`new_string` -> `old_str`/`new_str`) for built-in tools only.
+/// Removes the promoted alias key so canonical and aliased calls hash identically
+/// in loop/cycle detection.
 pub fn normalize_tool_args(name: &str, args: &mut Value) {
     let Some(obj) = args.as_object_mut() else {
         return;
     };
-    let promote = |obj: &mut serde_json::Map<String, Value>, canonical: &str, aliases: &[&str]| {
+    let promote = |obj: &mut serde_json::Map<String, Value>,
+                   canonical: &str,
+                   aliases: &[&str],
+                   allow_empty: bool| {
         let has_canonical = obj
             .get(canonical)
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty());
+            .is_some_and(|s| allow_empty || !s.is_empty());
         if has_canonical {
             return;
         }
         for alias in aliases {
-            if let Some(val) = obj
+            let found = obj
                 .get(*alias)
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-            {
+                .filter(|s| allow_empty || !s.is_empty())
+                .map(|s| s.to_string());
+            if let Some(val) = found {
+                obj.remove(*alias);
                 obj.insert(canonical.to_string(), Value::String(val));
                 return;
             }
         }
     };
     match name {
-        "read_file" | "read_original" | "write_file" | "append_file" | "create_and_run" | "search" => {
-            promote(obj, "path", &["file_path", "file", "filename"]);
+        "read_file" | "read_original" | "write_file" | "append_file" | "search" => {
+            promote(obj, "path", &["file_path", "file", "filename"], false);
+        }
+        "create_and_run" => {
+            promote(obj, "path", &["file_path", "file", "filename"], false);
+            promote(obj, "command", &["cmd"], false);
         }
         "read_and_patch" | "patch" => {
-            promote(obj, "path", &["file_path", "file", "filename"]);
-            promote(obj, "old_str", &["old_string"]);
-            promote(obj, "new_str", &["new_string"]);
+            promote(obj, "path", &["file_path", "file", "filename"], false);
+            promote(obj, "old_str", &["old_string"], false);
+            promote(obj, "new_str", &["new_string"], true);
         }
         "bash" | "run" => {
-            promote(obj, "command", &["cmd"]);
+            promote(obj, "command", &["cmd"], false);
         }
         _ => {}
     }
@@ -223,17 +233,15 @@ fn missing_path_error(tool: &str, args: &Value) -> Value {
 }
 
 fn extract_path_arg(args: &Value) -> Option<&str> {
-    args.get("path")
-        .or_else(|| args.get("file_path"))
-        .or_else(|| args.get("file"))
-        .or_else(|| args.get("filename"))
-        .and_then(|v| v.as_str())
+    ["path", "file_path", "file", "filename"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
 }
 
 fn extract_command_arg(args: &Value) -> Option<&str> {
-    args.get("command")
-        .or_else(|| args.get("cmd"))
-        .and_then(|v| v.as_str())
+    ["command", "cmd"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
 }
 
 fn format_file_redaction_note(redacted_lines: &[usize]) -> String {
@@ -247,7 +255,7 @@ fn format_file_redaction_note(redacted_lines: &[usize]) -> String {
         String::new()
     };
     format!(
-        "\n\n[itsy security filter: redacted live secret-like value(s) on line(s) {}{suffix} for display — \
+        "\n\n[itsy security filter: redacted secret-pattern match(es) on line(s) {}{suffix} for display — \
          the file on disk still contains the original unredacted value(s), NOT the [REDACTED:...] text. \
          To remove or replace them on disk, edit those lines by line number via bash (e.g. sed/python) rather than matching [REDACTED:...].]",
         shown.join(", ")
@@ -259,7 +267,7 @@ fn format_output_redaction_note(redacted_count: usize) -> String {
         return String::new();
     }
     format!(
-        "\n[itsy security filter: redacted {redacted_count} live secret-like value(s) from this output for display — \
+        "\n[itsy security filter: redacted {redacted_count} secret-pattern match(es) from this output for display — \
          the underlying file/stream still contains the original unredacted value(s), NOT the [REDACTED:...] text.]"
     )
 }
@@ -309,25 +317,6 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
     });
     let start = start_opt.map(|n| n.saturating_sub(1) as usize).unwrap_or(0).min(total);
     let end = end_opt.map(|n| n as usize).unwrap_or(total).min(total).max(start);
-    let slice = &lines[start..end];
-    let mut redacted_lines: Vec<usize> = Vec::new();
-    let safe_slice: Vec<String> = slice
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let (clean, red) = sanitize_tool_output_checked(l);
-            if red > 0 {
-                redacted_lines.push(start + i + 1);
-            }
-            clean
-        })
-        .collect();
-    let numbered: String = safe_slice
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("{:>4}│ {l}", start + i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
 
     if start_opt.is_none() && end_opt.is_none() {
         let global_res = get_file_state_tracker().record(&safe.full_path, &content);
@@ -356,29 +345,21 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
             let head_end = 250usize;
             let tail_start = total.saturating_sub(50);
             let omitted = tail_start.saturating_sub(head_end);
-            let mut preview_redacted_lines: Vec<usize> = Vec::new();
-            let head_part: String = lines[..head_end]
+            let (head_clean, mut preview_redacted_lines) =
+                sanitize_lines_checked(&lines, 0..head_end);
+            let (tail_clean, tail_redacted) =
+                sanitize_lines_checked(&lines, tail_start..total);
+            preview_redacted_lines.extend(tail_redacted);
+            let head_part: String = head_clean
                 .iter()
                 .enumerate()
-                .map(|(i, l)| {
-                    let (clean, red) = sanitize_tool_output_checked(l);
-                    if red > 0 {
-                        preview_redacted_lines.push(i + 1);
-                    }
-                    format!("{:>4}│ {clean}", i + 1)
-                })
+                .map(|(i, clean)| format!("{:>4}│ {clean}", i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tail_part: String = lines[tail_start..]
+            let tail_part: String = tail_clean
                 .iter()
                 .enumerate()
-                .map(|(i, l)| {
-                    let (clean, red) = sanitize_tool_output_checked(l);
-                    if red > 0 {
-                        preview_redacted_lines.push(tail_start + i + 1);
-                    }
-                    format!("{:>4}│ {clean}", tail_start + i + 1)
-                })
+                .map(|(i, clean)| format!("{:>4}│ {clean}", tail_start + i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
             let note = format_file_redaction_note(&preview_redacted_lines);
@@ -390,6 +371,13 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
             });
         }
     }
+    let (safe_slice, redacted_lines) = sanitize_lines_checked(&lines, start..end);
+    let numbered: String = safe_slice
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>4}│ {l}", start + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
     let note = format_file_redaction_note(&redacted_lines);
     json!({"result": format!("{path} ({total} lines):\n{numbered}{note}")})
 }
@@ -1167,7 +1155,7 @@ fn trim_output(s: &str, max: usize) -> String {
 
 async fn exec_search(args: &Value, cwd: &Path) -> Value {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-    let path = args.get("path").and_then(|v| v.as_str()).map(|p| p.to_string());
+    let path = extract_path_arg(args).map(|p| p.to_string());
     let safe_path: String = match path {
         Some(p) => match safe_resolve_path(&p, cwd, PathOptions::default()) {
             Ok(s) => s.full_path.to_string_lossy().into_owned(),
@@ -1478,6 +1466,7 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                 } else if fl.trim() == ol.trim() && !ol.trim().is_empty() {
                     score += 3;
                 } else if !ol.trim().is_empty()
+                    && !fl.trim().is_empty()
                     && (fl.contains(ol.trim()) || ol.contains(fl.trim()))
                 {
                     score += 1;
@@ -1498,8 +1487,8 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                     .zip(ol.chars())
                     .position(|(a, b)| a != b)
                     .unwrap_or_else(|| fl.chars().count().min(ol.chars().count()));
-                let f_show = mismatch_window(fl, diff_idx, 140);
-                let o_show = mismatch_window(ol, diff_idx, 140);
+                let f_show = sanitize_tool_output(&mismatch_window(fl, diff_idx, 140));
+                let o_show = sanitize_tool_output(&mismatch_window(ol, diff_idx, 140));
                 msg.push_str(&format!(
                     "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}:\n  file:    {:?}\n  old_str: {:?}",
                     best_start + 1,
@@ -1543,15 +1532,13 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         }
         Err(e) => return json!({"error": e.to_string()}),
     };
-    let raw_old = args
-        .get("old_str")
-        .or_else(|| args.get("old_string"))
-        .and_then(|v| v.as_str())
+    let raw_old = ["old_str", "old_string"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
         .unwrap_or("");
-    let raw_new = args
-        .get("new_str")
-        .or_else(|| args.get("new_string"))
-        .and_then(|v| v.as_str())
+    let raw_new = ["new_str", "new_string"]
+        .iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
         .unwrap_or("");
     if raw_old.is_empty() {
         return json!({"error": "read_and_patch rejected: old_str must be non-empty"});
@@ -1724,7 +1711,7 @@ async fn exec_create_and_run_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     let lines = content.split('\n').count();
     let mut output = format!("Created {path} ({lines} lines)");
     let mut cmd_error = false;
-    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+    if let Some(cmd) = extract_command_arg(args) {
         if has_interactive_stdin_call(content) && !command_supplies_stdin(cmd, 0) {
             output.push_str("\n⚠ File contains interactive input calls. Skipping execution.");
             return json!({"result": output, "action": "Created", "path": path, "lines": lines});
@@ -1783,24 +1770,19 @@ async fn exec_find_and_read(args: &Value, cwd: &Path) -> Value {
         Err(e) => return json!({"error": e.to_string()}),
     };
     let max_lines = args.get("read_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-    let lines: Vec<&str> = content.split('\n').take(max_lines).collect();
-    let mut redacted_lines: Vec<usize> = Vec::new();
-    let numbered: String = lines
+    let all_lines: Vec<&str> = content.split('\n').collect();
+    let show_end = max_lines.min(all_lines.len());
+    let (safe_lines, redacted_lines) = sanitize_lines_checked(&all_lines, 0..show_end);
+    let numbered: String = safe_lines
         .iter()
         .enumerate()
-        .map(|(i, l)| {
-            let (clean, red) = sanitize_tool_output_checked(l);
-            if red > 0 {
-                redacted_lines.push(i + 1);
-            }
-            format!("{:>4}| {clean}", i + 1)
-        })
+        .map(|(i, clean)| format!("{:>4}| {clean}", i + 1))
         .collect::<Vec<_>>()
         .join("\n");
     let mut output = format!(
         "Found {} files. Reading {target} ({} lines):\n{numbered}{}",
         files.len(),
-        content.split('\n').count(),
+        all_lines.len(),
         format_file_redaction_note(&redacted_lines),
     );
     if files.len() > 1 {
@@ -2934,9 +2916,9 @@ mod tests {
         // Spawn a background grandchild inheriting stdout/stderr; without process-group
         // killing, waiting on reader threads would block for the full 15s sleep.
         let res = run_shell_with_timeout(
-            "sleep 15 & echo started; wait",
+            "echo started; sleep 15 & wait",
             dir.path(),
-            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(500),
         );
         let elapsed = start.elapsed();
         assert!(elapsed < std::time::Duration::from_secs(3), "timeout hung on grandchild: {elapsed:?}");
@@ -3453,6 +3435,74 @@ mod tests {
         let mut canonical = json!({"path": "real.txt", "file_path": "ignored.txt"});
         normalize_tool_args("read_file", &mut canonical);
         assert_eq!(canonical["path"], "real.txt", "canonical key must take precedence");
+
+        // Empty or non-string canonical key must fall back to valid alias, and
+        // promoted aliases must be removed so canonical/aliased args hash identically.
+        let mut empty_canon = json!({"path": "", "file_path": "note.txt"});
+        normalize_tool_args("read_file", &mut empty_canon);
+        assert_eq!(empty_canon, json!({"path": "note.txt"}));
+
+        let mut null_canon = json!({"path": null, "file_path": "note.txt"});
+        let r_null = exec_read_file(&null_canon, dir.path()).await;
+        assert!(r_null.get("error").is_none(), "null canonical path must fall back to file_path: {r_null:?}");
+        normalize_tool_args("read_file", &mut null_canon);
+        assert_eq!(null_canon, json!({"path": "note.txt"}));
+
+        // Empty `new_string` (code deletion) must still promote to `new_str`.
+        let mut del_patch = json!({"file_path": "note.txt", "old_string": "gamma\n", "new_string": ""});
+        normalize_tool_args("read_and_patch", &mut del_patch);
+        assert_eq!(del_patch, json!({"path": "note.txt", "old_str": "gamma\n", "new_str": ""}));
+        let r_del = exec_read_and_patch(&del_patch, dir.path()).await;
+        assert!(r_del.get("error").is_none(), "deletion via new_string='' must succeed: {r_del:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "alpha\n");
+
+        // `create_and_run` must also promote `cmd` -> `command`.
+        let mut cr = json!({"file_path": "hi.py", "content": "print(1)\n", "cmd": "python3 hi.py"});
+        normalize_tool_args("create_and_run", &mut cr);
+        assert_eq!(cr["path"], "hi.py");
+        assert_eq!(cr["command"], "python3 hi.py");
+        assert!(cr.get("cmd").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_file_and_patch_mismatch_never_leak_multiline_pem_or_aws_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("key.pem"),
+            "comment\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretkeybody123456\n-----END RSA PRIVATE KEY-----\nafter\n",
+        )
+        .unwrap();
+        let pem_res = exec_read_file(&json!({"path": "key.pem"}), dir.path()).await;
+        let pem_out = pem_res["result"].as_str().unwrap();
+        assert!(
+            !pem_out.contains("MIIEpAIBAAKCAQEAsecretkeybody123456"),
+            "multi-line PEM body must be redacted in read_file: {pem_out:?}"
+        );
+        assert!(
+            pem_out.contains("line(s) 2, 3, 4") && pem_out.contains("   5│ after"),
+            "line numbering and disclosure must remain exact: {pem_out:?}"
+        );
+
+        std::fs::write(
+            dir.path().join("env.yaml"),
+            "name: app\nexport AWS_ACCESS_KEY_ID=AKIA1234567890123456\n",
+        )
+        .unwrap();
+        let miss = exec_read_and_patch(
+            &json!({
+                "path": "env.yaml",
+                "old_str": "name: app\nexport AWS_ACCESS_KEY_ID=WRONG",
+                "new_str": "name: app\nexport AWS_ACCESS_KEY_ID=<placeholder>"
+            }),
+            dir.path(),
+        )
+        .await;
+        let err = miss["error"].as_str().unwrap();
+        assert!(
+            !err.contains("AKIA1234567890123456"),
+            "diagnose_patch_mismatch must redact secrets in mismatch snippet: {err:?}"
+        );
+        assert!(err.contains("[REDACTED:aws_key]"), "got {err:?}");
     }
 
     #[test]

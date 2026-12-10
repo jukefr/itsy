@@ -181,10 +181,10 @@ impl ShellSession {
         // Background readers — one per stream — push into shared buffer
         // and ping the dispatcher to re-check for sentinels.
         if let Some(out) = stdout {
-            self.spawn_reader(out, generation);
+            self.spawn_reader(out, generation, true);
         }
         if let Some(err) = stderr {
-            self.spawn_reader(err, generation);
+            self.spawn_reader(err, generation, false);
         }
         true
     }
@@ -193,26 +193,32 @@ impl ShellSession {
         self: &Arc<Self>,
         mut reader: R,
         generation: u64,
+        is_stdout: bool,
     ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             let mut pending_utf8: Vec<u8> = Vec::new();
+            let mut pending_sentinel = String::new();
             let mut decoded = String::new();
             loop {
                 let n = match reader.read(&mut chunk).await {
                     Ok(0) => {
-                        if !pending_utf8.is_empty() {
-                            let tail = String::from_utf8_lossy(&pending_utf8);
+                        if !pending_sentinel.is_empty() || !pending_utf8.is_empty() {
+                            if !pending_utf8.is_empty() {
+                                pending_sentinel.push_str(&String::from_utf8_lossy(&pending_utf8));
+                                pending_utf8.clear();
+                            }
                             if let Some(strong) = weak.upgrade() {
                                 let mut inner = strong.inner.lock();
                                 if inner.generation == generation {
-                                    inner.buffer.push_str(&tail);
-                                    inner.bytes_read =
-                                        inner.bytes_read.saturating_add(tail.len() as u64);
+                                    inner.buffer.push_str(&pending_sentinel);
+                                    inner.bytes_read = inner
+                                        .bytes_read
+                                        .saturating_add(pending_sentinel.len() as u64);
                                 }
                             }
-                            pending_utf8.clear();
+                            pending_sentinel.clear();
                         }
                         break;
                     }
@@ -220,6 +226,10 @@ impl ShellSession {
                     Err(_) => break,
                 };
                 decoded.clear();
+                if is_stdout && !pending_sentinel.is_empty() {
+                    decoded.push_str(&pending_sentinel);
+                    pending_sentinel.clear();
+                }
                 let mut slice: &[u8] = if pending_utf8.is_empty() {
                     &chunk[..n]
                 } else {
@@ -255,6 +265,9 @@ impl ShellSession {
                     }
                 }
                 pending_utf8 = carry;
+                if is_stdout {
+                    pending_sentinel = hold_potential_sentinel_tail(&mut decoded);
+                }
                 if decoded.is_empty() {
                     continue;
                 }
@@ -355,6 +368,33 @@ impl ShellSession {
         command: &str,
         timeout: Duration,
     ) -> ShellResult {
+        #[cfg(unix)]
+        {
+            let temp_dir = std::env::temp_dir();
+            self.run_with_timeout_unix_dir(command, timeout, &temp_dir).await
+        }
+        #[cfg(not(unix))]
+        {
+            self.run_with_timeout_inner(command, timeout).await
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_with_timeout_unix_dir(
+        self: &Arc<Self>,
+        command: &str,
+        timeout: Duration,
+        temp_dir: &Path,
+    ) -> ShellResult {
+        self.run_with_timeout_inner(command, timeout, temp_dir).await
+    }
+
+    async fn run_with_timeout_inner(
+        self: &Arc<Self>,
+        command: &str,
+        timeout: Duration,
+        #[cfg(unix)] temp_dir: &Path,
+    ) -> ShellResult {
         // Containment check first — never even writes to the shell.
         if self.options.contain_cwd {
             if let Err(msg) = self.check_containment(command) {
@@ -388,7 +428,7 @@ impl ShellSession {
         // command override `</dev/null` normally, and `.` preserves cwd, env,
         // functions, and variables in the persistent bash process.
         #[cfg(unix)]
-        let (_script_guard, wrapped) = match write_unix_cmd_script(command) {
+        let (_script_guard, wrapped) = match write_unix_cmd_script_in(temp_dir, command) {
             Ok(guard) => {
                 let escaped = guard.0.to_string_lossy().replace('\'', "'\\''");
                 let w = format!(
@@ -396,12 +436,7 @@ impl ShellSession {
                 );
                 (Some(guard), w)
             }
-            Err(_) => (
-                None,
-                format!(
-                    "{{\n{command}\n}} </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n"
-                ),
-            ),
+            Err(_) => (None, wrap_unix_fallback(command, &sentinel)),
         };
         #[cfg(not(unix))]
         let wrapped = if cfg!(windows) {
@@ -883,6 +918,25 @@ fn make_sentinel() -> String {
     s
 }
 
+/// Withhold a trailing partial line from `stdout` if it could be a split
+/// sentinel (`__ITSY_END_<hex>_<exit>_\n`) so concurrent `stderr` chunks can
+/// never interleave into the middle of the sentinel and trigger a timeout hang.
+fn hold_potential_sentinel_tail(decoded: &mut String) -> String {
+    let tail_start = decoded.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let tail = &decoded[tail_start..];
+    if tail.is_empty() || tail.len() > 64 {
+        return String::new();
+    }
+    let trimmed_cr = tail.trim_end_matches('\r');
+    let could_be_sentinel = !trimmed_cr.is_empty()
+        && (SENTINEL_PREFIX.starts_with(trimmed_cr) || trimmed_cr.starts_with(SENTINEL_PREFIX));
+    if could_be_sentinel {
+        decoded.split_off(tail_start)
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(unix)]
 struct TempScriptGuard(PathBuf);
 
@@ -894,9 +948,21 @@ impl Drop for TempScriptGuard {
 }
 
 #[cfg(unix)]
-fn write_unix_cmd_script(command: &str) -> std::io::Result<TempScriptGuard> {
+fn write_unix_cmd_script_in(raw_dir: &Path, command: &str) -> std::io::Result<TempScriptGuard> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+
+    let mut dir = raw_dir.to_path_buf();
+    if !dir.is_absolute() {
+        dir = std::env::current_dir()?.join(dir);
+    }
+    let dir_str = dir.to_string_lossy();
+    if dir_str.contains('\n') || dir_str.contains('\r') || dir_str.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "temp dir contains control characters",
+        ));
+    }
 
     let mut bytes = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -905,18 +971,38 @@ fn write_unix_cmd_script(command: &str) -> std::io::Result<TempScriptGuard> {
         name.push_str(&format!("{b:02x}"));
     }
     name.push_str(".sh");
-    let path = std::env::temp_dir().join(name);
+    let path = dir.join(name);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
+    // Construct the RAII guard immediately after creation so any write/flush
+    // failure (e.g. ENOSPC) unlinks the partial file instead of leaking it.
+    let guard = TempScriptGuard(path);
     f.write_all(command.as_bytes())?;
     if !command.ends_with('\n') {
         f.write_all(b"\n")?;
     }
     f.flush()?;
-    Ok(TempScriptGuard(path))
+    Ok(guard)
+}
+
+#[cfg(unix)]
+fn wrap_unix_fallback(command: &str, sentinel: &str) -> String {
+    if command.trim().is_empty() {
+        return format!(": </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n");
+    }
+    // An odd run of trailing backslashes escapes the newline before `}`,
+    // leaving the brace group unclosed so bash swallows the sentinel line.
+    let trailing_bs = command
+        .trim_end_matches(['\n', '\r'])
+        .chars()
+        .rev()
+        .take_while(|&c| c == '\\')
+        .count();
+    let pad = if trailing_bs % 2 == 1 { "\n" } else { "" };
+    format!("{{\n{command}\n{pad}}} </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n")
 }
 
 /// Cap huge output buffers to `max_bytes` (preserving head + tail on UTF-8
@@ -1272,6 +1358,156 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "100k lines must complete quickly (took {elapsed:?})"
         );
+        shell.stop();
+    }
+
+    #[test]
+    fn hold_potential_sentinel_tail_protects_split_sentinels_without_delaying_normal_output() {
+        let mut s1 = String::from("output\n__ITSY");
+        assert_eq!(hold_potential_sentinel_tail(&mut s1), "__ITSY");
+        assert_eq!(s1, "output\n");
+
+        let mut s2 = String::from("output\n__ITSY_END_0123456789abcdef_0_");
+        assert_eq!(
+            hold_potential_sentinel_tail(&mut s2),
+            "__ITSY_END_0123456789abcdef_0_"
+        );
+        assert_eq!(s2, "output\n");
+
+        let mut s3 = String::from("__ITSY_END_0123456789abcdef_0_\r");
+        assert_eq!(
+            hold_potential_sentinel_tail(&mut s3),
+            "__ITSY_END_0123456789abcdef_0_\r"
+        );
+        assert_eq!(s3, "");
+
+        let mut complete = String::from("output\n__ITSY_END_0123456789abcdef_0_\n");
+        assert_eq!(hold_potential_sentinel_tail(&mut complete), "");
+        assert_eq!(complete, "output\n__ITSY_END_0123456789abcdef_0_\n");
+
+        let mut partial_normal = String::from("working without newline...");
+        assert_eq!(hold_potential_sentinel_tail(&mut partial_normal), "");
+        assert_eq!(partial_normal, "working without newline...");
+
+        let mut oversize = format!("__ITSY_END_{}", "x".repeat(80));
+        let orig = oversize.clone();
+        assert_eq!(hold_potential_sentinel_tail(&mut oversize), "");
+        assert_eq!(oversize, orig);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_stdout_chunk_boundary_and_stderr_never_splits_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        // Hit multiple stdout sizes right around the 8192-byte chunk boundary
+        // while concurrently writing to stderr so an unprotected chunk read
+        // would interleave stderr into the middle of `\n__ITSY_END_..._0_\n`.
+        for pad in [8175usize, 8180, 8185, 8190, 8192, 8200] {
+            let cmd = format!(
+                "python3 -c 'import sys; sys.stdout.write(\"a\"*{pad}); sys.stdout.flush(); sys.stderr.write(\"ERR_MARKER\\n\"*20); sys.stderr.flush()'"
+            );
+            let res = shell.run(&cmd).await;
+            assert!(!res.timed_out, "sentinel split/hung at pad={pad}: {res:?}");
+            assert_eq!(res.exit_code, 0, "pad={pad}: {res:?}");
+            assert!(res.stdout.contains("ERR_MARKER"), "stderr missing at pad={pad}");
+        }
+        shell.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_temp_script_handles_quotes_relative_tmpdir_fallback_return_and_cleanup() {
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        let sub = work.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // 1. Temp dir with spaces and single quotes + `return` + timeout cleanup.
+        let quoted_tmp = base.path().join("tmp with 'quotes' dir");
+        std::fs::create_dir_all(&quoted_tmp).unwrap();
+
+        let shell = Arc::new(ShellSession::new(ShellOptions {
+            cwd: work.clone(),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        }));
+
+        let r_ok = shell
+            .run_with_timeout_unix_dir("cd sub && echo QUOTED_TMP_OK", Duration::from_secs(5), &quoted_tmp)
+            .await;
+        assert_eq!(r_ok.exit_code, 0, "quoted temp dir must work: {r_ok:?}");
+        assert!(r_ok.stdout.contains("QUOTED_TMP_OK"), "got {:?}", r_ok.stdout);
+
+        // `return` at top level of sourced script exits only the sourced file and
+        // preserves persistent shell state.
+        let r_ret = shell
+            .run_with_timeout_unix_dir(
+                "export RET_STATE=kept; return 7; echo unreachable",
+                Duration::from_secs(5),
+                &quoted_tmp,
+            )
+            .await;
+        assert_eq!(r_ret.exit_code, 7, "return exit code must propagate: {r_ret:?}");
+        assert!(!r_ret.stdout.contains("unreachable"));
+        let r_after = shell
+            .run_with_timeout_unix_dir("basename \"$PWD\"; echo \"$RET_STATE\"", Duration::from_secs(5), &quoted_tmp)
+            .await;
+        assert_eq!(r_after.exit_code, 0);
+        assert!(r_after.stdout.contains("sub") && r_after.stdout.contains("kept"));
+
+        // Timeout must not leak `.itsy-cmd-*.sh` temp files.
+        let r_to = shell
+            .run_with_timeout_unix_dir("sleep 5", Duration::from_millis(150), &quoted_tmp)
+            .await;
+        assert!(r_to.timed_out);
+        let leaked: Vec<_> = std::fs::read_dir(&quoted_tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".itsy-cmd-"))
+            .collect();
+        assert!(leaked.is_empty(), "temp script leaked after timeout: {leaked:?}");
+
+        // 2. Relative temp dir must resolve to an absolute path so persistent
+        // shell commands still succeed after `cd sub` (relative path targeting
+        // `quoted_tmp` under /tmp so nothing is written inside the repo).
+        let depth = std::env::current_dir().unwrap().components().count();
+        let mut rel_tmp = PathBuf::new();
+        for _ in 0..depth {
+            rel_tmp.push("..");
+        }
+        rel_tmp.push(quoted_tmp.strip_prefix("/").unwrap());
+        assert!(!rel_tmp.is_absolute(), "test path must be relative: {rel_tmp:?}");
+        let r_rel_cd = shell
+            .run_with_timeout_unix_dir("cd sub && echo REL_TMP_OK", Duration::from_secs(5), &rel_tmp)
+            .await;
+        assert_eq!(r_rel_cd.exit_code, 0, "relative temp dir after cd must work: {r_rel_cd:?}");
+        assert!(r_rel_cd.stdout.contains("REL_TMP_OK"), "got {:?}", r_rel_cd.stdout);
+        let r_rel_in_sub = shell
+            .run_with_timeout_unix_dir("basename \"$PWD\"", Duration::from_secs(5), &rel_tmp)
+            .await;
+        assert_eq!(r_rel_in_sub.exit_code, 0, "relative temp dir inside sub must work: {r_rel_in_sub:?}");
+        assert!(r_rel_in_sub.stdout.contains("sub"), "got {:?}", r_rel_in_sub.stdout);
+
+        // 3. Unwritable/nonexistent temp dir forces fallback `{ ... } </dev/null`,
+        // including empty commands and trailing line-continuation backslashes.
+        let missing_tmp = base.path().join("does_not_exist_tmpdir");
+        let r_empty = shell
+            .run_with_timeout_unix_dir("   ", Duration::from_secs(5), &missing_tmp)
+            .await;
+        assert_eq!(r_empty.exit_code, 0, "empty fallback command must not syntax-error: {r_empty:?}");
+        let r_bs = shell
+            .run_with_timeout_unix_dir("echo BACKSLASH_OK \\", Duration::from_secs(5), &missing_tmp)
+            .await;
+        assert!(!r_bs.timed_out, "trailing backslash in fallback must not hang: {r_bs:?}");
+        assert_eq!(r_bs.exit_code, 0, "trailing backslash fallback: {r_bs:?}");
+        assert!(r_bs.stdout.contains("BACKSLASH_OK"), "got {:?}", r_bs.stdout);
+
         shell.stop();
     }
 }

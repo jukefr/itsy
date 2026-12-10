@@ -40,6 +40,32 @@ pub static ALWAYS_REDACT_KEYS: &[&str] = &[
     "openai_api_key", "anthropic_api_key", "deepseek_api_key",
 ];
 
+fn is_already_redacted_or_template_placeholder(val: &str) -> bool {
+    let inner = val
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(val);
+    if inner.starts_with("[REDACTED:")
+        && inner.ends_with(']')
+        && !inner[10..inner.len() - 1].contains(']')
+    {
+        return true;
+    }
+    // Angle-bracket template placeholders such as `<your-aws-access-key-id>` or `<API_KEY>`.
+    // Specific key formats (AWS `AKIA...`, OpenAI `sk-...`, GitHub `ghp_...`, etc.)
+    // run before `env_api_key` and are still redacted even if wrapped in `<...>`.
+    if val.len() >= 3
+        && val.starts_with('<')
+        && val.ends_with('>')
+        && val[1..val.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return true;
+    }
+    false
+}
+
 /// Redact secrets from a string, returning `(redacted_text, match_count)`.
 pub fn redact_string_checked(input: &str) -> (String, usize) {
     if input.is_empty() {
@@ -48,15 +74,37 @@ pub fn redact_string_checked(input: &str) -> (String, usize) {
     let mut out = input.to_string();
     let mut count = 0usize;
     for sp in SECRET_PATTERNS.iter() {
-        let matches = sp.re.find_iter(&out).count();
-        if matches == 0 {
+        if !sp.re.is_match(&out) {
             continue;
         }
-        count += matches;
         if sp.name == "env_api_key" {
-            out = sp.re.replace_all(&out, "$1=[REDACTED:env_value]").into_owned();
+            let mut local_count = 0usize;
+            let replaced = sp.re.replace_all(&out, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_already_redacted_or_template_placeholder(val) {
+                    full.to_string()
+                } else {
+                    local_count += 1;
+                    format!("{key}=[REDACTED:env_value]")
+                }
+            });
+            if local_count > 0 {
+                count += local_count;
+                out = replaced.into_owned();
+            }
         } else {
-            out = sp.re.replace_all(&out, format!("[REDACTED:{}]", sp.name).as_str()).into_owned();
+            let tag = format!("[REDACTED:{}]", sp.name);
+            let mut local_count = 0usize;
+            let replaced = sp.re.replace_all(&out, |_caps: &regex::Captures<'_>| {
+                local_count += 1;
+                tag.clone()
+            });
+            if local_count > 0 {
+                count += local_count;
+                out = replaced.into_owned();
+            }
         }
     }
     (out, count)
@@ -407,6 +455,75 @@ pub fn sanitize_tool_output(input: &str) -> String {
     sanitize_tool_output_checked(input).0
 }
 
+static PEM_BEGIN_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").expect("valid regex literal"));
+static PEM_END_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"-----END [A-Z ]*PRIVATE KEY-----").expect("valid regex literal"));
+
+/// Sanitize `all_lines[range]` while also redacting multi-line PEM private-key
+/// blocks spanning `all_lines` (even when `range` slices into the middle of a
+/// block) without shifting line numbers.
+/// Returns `(sanitized_lines, one_indexed_redacted_line_numbers)`.
+pub fn sanitize_lines_checked(
+    all_lines: &[&str],
+    range: std::ops::Range<usize>,
+) -> (Vec<String>, Vec<usize>) {
+    let mut pem_spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < all_lines.len() {
+        let raw = all_lines[i];
+        if raw.contains("BEGIN") || raw.contains('\x1b') {
+            let stripped = strip_ansi(raw);
+            if PEM_BEGIN_RE.is_match(&stripped) && !PEM_END_RE.is_match(&stripped) {
+                if let Some(end_rel) = all_lines[i + 1..].iter().position(|l| {
+                    (l.contains("END") || l.contains('\x1b')) && PEM_END_RE.is_match(&strip_ansi(l))
+                }) {
+                    let end_idx = i + 1 + end_rel;
+                    pem_spans.push((i, end_idx));
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let in_pem_block = |line_idx: usize| -> bool {
+        pem_spans.iter().any(|&(s, e)| line_idx >= s && line_idx <= e)
+    };
+
+    let start = range.start.min(all_lines.len());
+    let end = range.end.min(all_lines.len()).max(start);
+    let mut out = Vec::with_capacity(end - start);
+    let mut redacted_lines = Vec::new();
+
+    for (offset, &raw_line) in all_lines[start..end].iter().enumerate() {
+        let idx = start + offset;
+        if in_pem_block(idx) {
+            let stripped = strip_ansi(raw_line).replace("\r\n", "\n");
+            let line_out = if let Some(m) = PEM_BEGIN_RE.find(&stripped) {
+                let (prefix_clean, _) = redact_string_checked(&stripped[..m.start()]);
+                format!("{prefix_clean}[REDACTED:private_key]")
+            } else if let Some(m) = PEM_END_RE.find(&stripped) {
+                let (suffix_clean, _) = redact_string_checked(&stripped[m.end()..]);
+                format!("[REDACTED:private_key]{suffix_clean}")
+            } else {
+                "[REDACTED:private_key]".to_string()
+            };
+            out.push(line_out);
+            redacted_lines.push(idx + 1);
+        } else {
+            let (clean, red) = sanitize_tool_output_checked(raw_line);
+            if red > 0 {
+                redacted_lines.push(idx + 1);
+            }
+            out.push(clean);
+        }
+    }
+
+    (out, redacted_lines)
+}
+
 /// Ambient environment variable names that must never leak into untrusted
 /// subprocesses (MCP servers, plugins) unless explicitly opted in.
 pub const SECRET_ENV_VARS: &[&str] = &[
@@ -681,9 +798,58 @@ mod tests {
         let (red, c1) = sanitize_tool_output_checked(
             "export AWS_ACCESS_KEY_ID=AKIA1234567890123456\nexport TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456",
         );
-        assert!(c1 >= 2, "expected >= 2 redactions, got {c1}: {red:?}");
+        assert_eq!(c1, 2, "must not double-count aws_key/github_pat via env_api_key: {red:?}");
         assert!(!red.contains("AKIA1234567890123456"));
         assert!(!red.contains("ghp_abcdefghijklmnopqrstuvwxyz123456"));
-        assert!(red.contains("[REDACTED:"));
+        assert!(red.contains("[REDACTED:aws_key]"), "got {red:?}");
+        assert!(red.contains("[REDACTED:github_pat]"), "got {red:?}");
+
+        // Already-redacted literal text and `<placeholder>` templates must not
+        // trigger false-positive redaction counts.
+        let (already, c_already) = sanitize_tool_output_checked("API_KEY=[REDACTED:env_value]");
+        assert_eq!(c_already, 0, "already-redacted token must report 0: {already:?}");
+        assert_eq!(already, "API_KEY=[REDACTED:env_value]");
+
+        let (placeholder, c_ph) =
+            sanitize_tool_output_checked("export AWS_ACCESS_KEY_ID=<your-aws-access-key-id>");
+        assert_eq!(c_ph, 0, "angle-bracket template placeholder must not be redacted: {placeholder:?}");
+        assert_eq!(placeholder, "export AWS_ACCESS_KEY_ID=<your-aws-access-key-id>");
+
+        // Real secrets wrapped in angle brackets must still be redacted.
+        let (wrapped_real, c_real) =
+            sanitize_tool_output_checked("export AWS_ACCESS_KEY_ID=<AKIA1234567890123456>");
+        assert_eq!(c_real, 1, "real AWS key inside <> must still be redacted: {wrapped_real:?}");
+        assert!(!wrapped_real.contains("AKIA1234567890123456"));
+
+        // Attempting to bypass redaction by prefixing `[REDACTED:x]` before real secret text.
+        let (bypass, c_bypass) =
+            sanitize_tool_output_checked("API_KEY=[REDACTED:env_value]real_secret_suffix");
+        assert_eq!(c_bypass, 1, "trailing secret after [REDACTED:] must still be redacted: {bypass:?}");
+        assert!(!bypass.contains("real_secret_suffix"));
+    }
+
+    #[test]
+    fn sanitize_lines_checked_redacts_multiline_pem_preserving_line_numbers() {
+        let lines = vec![
+            "header: ok",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "MIIEpAIBAAKCAQEAsecretbody1234567890",
+            "-----END RSA PRIVATE KEY-----",
+            "footer: ok",
+        ];
+
+        let (full, red_lines) = sanitize_lines_checked(&lines, 0..lines.len());
+        assert_eq!(full.len(), 5, "line count must stay 1-to-1");
+        assert_eq!(full[0], "header: ok");
+        assert_eq!(full[1], "[REDACTED:private_key]");
+        assert_eq!(full[2], "[REDACTED:private_key]");
+        assert_eq!(full[3], "[REDACTED:private_key]");
+        assert_eq!(full[4], "footer: ok");
+        assert_eq!(red_lines, vec![2, 3, 4]);
+
+        // Slicing directly into the middle of the PEM block must still redact it.
+        let (mid, mid_red) = sanitize_lines_checked(&lines, 2..4);
+        assert_eq!(mid, vec!["[REDACTED:private_key]", "[REDACTED:private_key]"]);
+        assert_eq!(mid_red, vec![3, 4]);
     }
 }

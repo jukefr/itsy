@@ -470,9 +470,14 @@ impl TurnState {
             *oh == anchor_out && commands_are_near_duplicates(anchor_cmd, cmd)
         });
         if stagnant {
-            let pattern = anchor_cmd.clone();
-            if !self.blocked_stagnant_patterns.iter().any(|p| p == &pattern) {
-                self.blocked_stagnant_patterns.push(pattern);
+            // Ban every distinct digit-normalized pattern in the stagnant window
+            // (not only the anchor command) so subsequent numeric sweeps of
+            // commands 2–4 (e.g. `| head -30`, `-40`, `-50`, `-60` after an
+            // initial `| tail -15`) are also caught immediately.
+            for (cmd_pat, _) in self.recent_bash_steps.iter().skip(start) {
+                if !self.blocked_stagnant_patterns.iter().any(|p| p == cmd_pat) {
+                    self.blocked_stagnant_patterns.push(cmd_pat.clone());
+                }
             }
             self.recent_bash_steps.clear();
             true
@@ -494,7 +499,10 @@ impl TurnState {
         if crate::tools_impl::dedup::bash_writes_workspace_file(args) {
             return false;
         }
-        let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+        let Some(cmd) = ["command", "cmd"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+        else {
             return false;
         };
         let norm = normalize_bash_for_stagnation(cmd);
@@ -526,9 +534,13 @@ impl TurnState {
                 let n = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("");
                 let a = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("");
                 n.hash(&mut h);
-                a.hash(&mut h);
-                if let Ok(parsed) = serde_json::from_str::<Value>(a) {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(a) {
+                    crate::executor::normalize_tool_args(n, &mut parsed);
+                    let canon = serde_json::to_string(&parsed).unwrap_or_else(|_| a.to_string());
+                    canon.hash(&mut h);
                     turn_keys.push(tool_repeat_key(n, &parsed));
+                } else {
+                    a.hash(&mut h);
                 }
             }
         }
@@ -922,6 +934,29 @@ fn commands_are_near_duplicates(a: &str, b: &str) -> bool {
     shared_prefix >= threshold
 }
 
+fn contains_ascii_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = phrase.as_bytes();
+    if pb.is_empty() || pb.len() > hb.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let check_left = is_word(pb[0]);
+    let check_right = is_word(pb[pb.len() - 1]);
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(phrase) {
+        let start = from + rel;
+        let end = start + pb.len();
+        let left_ok = !check_left || start == 0 || !is_word(hb[start - 1]);
+        let right_ok = !check_right || end == hb.len() || !is_word(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 /// Return `true` when a short text-only assistant reply on an action task
 /// merely announces an upcoming action (e.g. `"Now I'll configure foo.cfg."`,
 /// `"Let me edit the file next."`) without calling any tool or claiming
@@ -932,7 +967,30 @@ pub fn looks_like_unfinished_intent(content: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains('?') {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.replace('\u{2019}', "'").to_ascii_lowercase();
+
+    const CLOSING_OR_HANDOFF_CUES: &[&str] = &[
+        "let me know",
+        "i'll let you know",
+        "i will let you know",
+        "i'll leave",
+        "i will leave",
+        "i'll be here",
+        "i will be here",
+        "i'll gladly",
+        "i will gladly",
+        "if you need",
+        "if you want",
+        "if you'd like",
+        "if you would like",
+        "feel free to",
+        "you can now ",
+        "next, you can ",
+    ];
+    if CLOSING_OR_HANDOFF_CUES.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+
     const COMPLETION_OR_REFUSAL_CUES: &[&str] = &[
         "done",
         "complete",
@@ -954,7 +1012,10 @@ pub fn looks_like_unfinished_intent(content: &str) -> bool {
         "updated",
         "installed",
     ];
-    if COMPLETION_OR_REFUSAL_CUES.iter().any(|w| lower.contains(w)) {
+    if COMPLETION_OR_REFUSAL_CUES
+        .iter()
+        .any(|w| contains_ascii_word_phrase(&lower, w))
+    {
         return false;
     }
     const INTENT_PREFIXES: &[&str] = &[
@@ -976,16 +1037,22 @@ pub fn looks_like_unfinished_intent(content: &str) -> bool {
         "i'm going to ",
         "i am going to ",
     ];
-    if INTENT_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+    fn strip_lead(s: &str) -> &str {
+        s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '-' | '>'))
+    }
+    if INTENT_PREFIXES.iter().any(|p| strip_lead(&lower).starts_with(p)) {
         return true;
     }
-    const INTENT_MID: &[&str] = &[
-        ". now i'll ",
-        ". now i will ",
-        ". i'll now ",
-        ". let me ",
-    ];
-    INTENT_MID.iter().any(|p| lower.contains(p))
+    for sep in [". ", "! ", "\n"] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(sep) {
+            rest = &rest[pos + sep.len()..];
+            if INTENT_PREFIXES.iter().any(|p| strip_lead(rest).starts_with(p)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1472,14 +1539,25 @@ mod tests {
         assert!(looks_like_unfinished_intent("Let me edit the config file next."));
         assert!(looks_like_unfinished_intent("I'll inspect /etc/nginx/nginx.conf next."));
         assert!(looks_like_unfinished_intent("Found the issue. Now I will patch main.rs."));
+        assert!(looks_like_unfinished_intent("Found the bug!\nNow I\u{2019}ll patch main.rs."));
+        assert!(looks_like_unfinished_intent("**Now I'll update foo.rs.**"));
+        // Word-boundary check: words merely containing completion substrings must NOT suppress detection.
+        assert!(looks_like_unfinished_intent("Let me fix the prefixed paths."));
+        assert!(looks_like_unfinished_intent("Now I'll inspect the incomplete response."));
+        assert!(looks_like_unfinished_intent("Let me check the unverified cert."));
+        assert!(looks_like_unfinished_intent("Now I'll check why run_done hangs."));
 
-        // Must NOT trigger on completed summaries, questions, refusals, or empty text:
+        // Must NOT trigger on completed summaries, polite closings, questions, refusals, or empty text:
         assert!(!looks_like_unfinished_intent(""));
         assert!(!looks_like_unfinished_intent("Done. Configured mailman.cfg and restarted the service."));
         assert!(!looks_like_unfinished_intent("All tests are verified and passing."));
         assert!(!looks_like_unfinished_intent("Already configured — no changes needed."));
         assert!(!looks_like_unfinished_intent("Should I update mailman.cfg now?"));
         assert!(!looks_like_unfinished_intent("I'll let you know that the fix is complete and verified."));
+        assert!(!looks_like_unfinished_intent("The config is saved. Let me know if you need anything else."));
+        assert!(!looks_like_unfinished_intent("Let me know if you'd like any adjustments."));
+        assert!(!looks_like_unfinished_intent("I'll leave the tests to you."));
+        assert!(!looks_like_unfinished_intent("Next, you can run cargo build to verify."));
         assert!(!looks_like_unfinished_intent("Cannot proceed without root privileges."));
         assert!(!looks_like_unfinished_intent(&format!("I'll {}", "a".repeat(300))));
     }
@@ -1555,6 +1633,58 @@ mod tests {
             &mut sess,
         );
         assert!(after_edit.is_none(), "workspace edit must clear stagnation bans: {after_edit:?}");
+
+        // Banning all distinct patterns in the stagnant window catches sweeps of
+        // commands 2–4 (e.g. `head -60` after `tail -15` + `head -30/-40/-50`).
+        let mut s3 = fresh_state();
+        let mut sess3 = fresh_mutable(tmp.path());
+        assert!(!s3.record_bash_outcome("pip wheel pkg --no-deps --no-index -w /tmp/dist 2>&1 | tail -15", "err"));
+        assert!(!s3.record_bash_outcome("pip wheel pkg --no-deps --no-index -w /tmp/dist 2>&1 | head -30", "err"));
+        assert!(!s3.record_bash_outcome("pip wheel pkg --no-deps --no-index -w /tmp/dist 2>&1 | head -40", "err"));
+        assert!(s3.record_bash_outcome("pip wheel pkg --no-deps --no-index -w /tmp/dist 2>&1 | head -50", "err"));
+        assert!(
+            s3.check_loop_detection(
+                "bash",
+                &json!({"cmd": "pip wheel pkg --no-deps --no-index -w /tmp/dist 2>&1 | head -60"}),
+                "c_head60",
+                &mut sess3,
+            )
+            .is_some(),
+            "sweep of commands 2–4 (including via cmd alias) must be stagnation-blocked"
+        );
+    }
+
+    #[test]
+    fn cycle_detection_normalizes_aliased_tool_args_to_match_loop_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = fresh_state();
+        let mut sess = fresh_mutable(tmp.path());
+
+        let tc_alias = vec![json!({
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": "{\"file_path\":\"src/lib.rs\"}"}
+        })];
+        let tc_canon = vec![json!({
+            "id": "call_2",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}
+        })];
+
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_alias), None);
+        assert_eq!(s.note_response_and_detect_cycle("", &tc_canon), None);
+        assert_eq!(
+            s.note_response_and_detect_cycle("", &tc_alias),
+            Some(1),
+            "alternating aliased and canonical args must still trigger cycle detection"
+        );
+
+        // `check_loop_detection` receives normalized args and must hit `blocked_cycle_keys`.
+        let mut normalized = json!({"file_path": "src/lib.rs"});
+        crate::executor::normalize_tool_args("read_file", &mut normalized);
+        let blocked = s.check_loop_detection("read_file", &normalized, "call_4", &mut sess);
+        assert!(
+            matches!(blocked, Some(GuardAction::Inject { ref message }) if message.contains("cycle-blocked")),
+            "normalized args must hit blocked_cycle_keys populated from aliased cycle: {blocked:?}"
+        );
     }
 
     #[test]
