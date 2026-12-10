@@ -10,6 +10,8 @@ baselines/
   tb21-release-v0.2.0/      # v0.2.0 release baseline (5 difficulty-tiered tasks x 2 attempts)
   tb21-fast-v0.2.7/         # v0.2.7 fast regression baseline (3/3, 4m 57s)
   tb21-release-v0.2.7/      # v0.2.7 release baseline (7/10, 24m 29s)
+  tb21-fast-v0.2.9/         # v0.2.9 fast regression baseline (3/3, 3m 24s)
+  tb21-release-v0.2.9/      # v0.2.9 release baseline (7/10, 15m 44s)
 ```
 
 ## Snapshot a run
@@ -30,6 +32,6 @@ done
 
 ```bash
 python3 .agents/skills/benchmark-driven-development/diff.py \
-  .agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7 \
+  .agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9 \
   jobs/<new-job-name>
 ```
