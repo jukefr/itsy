@@ -1,0 +1,182 @@
+  Connected: http://host.containers.internal:41095/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.16[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:41095/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [90m[tokens] completion=54 thinking~8 (35chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -la /app /app/repo && cd /app/repo && git log --oneline --all | head -50[0m [90m8ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && git log --all --oneline --decorate && echo "---" && git fsck --lost-found 2>/dev/null | head -20[0m [90m6ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && git show 6b4c75caa9a2aa9a630e16764007b0109b1f5c07 --stat && echo "=== show ===" && git show 6b4c75caa9a2aa9a630e16764007b0109b1f5c07[0m [90m3ms[0m
+  [90m[tokens] completion=208 thinking~167 (670chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && grep -rl "secret\[" .git/ 2>/dev/null; echo "grep done"; git fsck --lost-found 2>&1 | tail -5[0m [90m5ms[0m
+  [90m[tokens] completion=492 thinking~381 (1526chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && cat .git/packed-refs 2>/dev/null; echo "---refs---"; ls -la .git/refs/ .git/refs/heads/ .git/refs/tags/ 2>/dev/null; echo "---objects---"; ls .git/objects/; echo "---info---"; ls .git/objects/info/ 2>/dev/null; echo "---logs---"; ls .git/logs/ 2>/dev/null; cat .git/logs/HEAD 2>/dev/null[0m [90m4ms[0m
+  [90m[tokens] completion=219 thinking~102 (410chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && for d in 52 6b 70 76 7a 95 aa b0 c6; do for f in $d/*; do o="${d}${f##*/}"; type=$(git cat-file -t $o 2>/dev/null); echo "$o $type"; done; done[0m [90m11ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && ls -la .git/objects/52 .git/objects/6b .git/objects/70 .git/objects/76 .git/objects/7a .git/objects/95 .git/objects/aa .git/objects/b0 .git/objects/c6[0m [90m2ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && echo "--- 52d18a091 (secret blob) ---" && cat .git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7 && echo "" && echo "--- 95/b4cf817 ---" && cat .git/objects/95/b4cf817169b39ffb3edf07598c905d304e9c1b && echo "" && echo "--- 70/46db151 ---" && cat .git/objects/70/46db151837ffc6deb9902bb285905cc62cdb2f && echo "" && echo "--- 76/b5bc97f ---" && cat .git/objects/76/b5bc97f7be571ac47e07457c73fa5048d9d04c && echo "" && echo "--- aa/7dfd0c1 ---" && cat .git/objects/aa/7dfd0c18e6582cdc8959609bc02653870cd96a && echo "" && echo "--- b0/710d2e4 ---" && cat .git/objects/b0/710d2e482baf8afc9260c83b39829b2b0b3e61[0m [90m4ms[0m
+  [90m[tokens] completion=311 thinking~14 (58chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && for o in 52/d18a091cd9755bacb8eaccab2882a24b080dc7 95/b4cf817169b39ffb3edf07598c905d304e9c1b 70/46db151837ffc6deb9902bb285905cc62cdb2f 76/b5bc97f7be571ac47e07457c73fa5048d9d04c aa/7dfd0c18e6582cdc8959609bc02653870cd96a b0/710d2e482baf8afc9260c83b39829b2b0b3e61; do echo "=== $o ==="; python3 -c "
+import zlib,sys
+d=open('$o','rb').read()
+try:
+    print(zlib.decompress(d))
+except Exception as e:
+    print('ERR',e)
+"; done[0m [90m5ms[0m
+  [31m✗[0m Exit code 127
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && for o in 52/d18a091cd9755bacb8eaccab2882a24b080dc7 95/b4cf817169b39ffb3edf07598c905d304e9c1b 70/46db151837ffc6deb9902bb285905cc62cdb2f 76/b5bc97f7be571ac47e07457c73fa5048d9d04c aa/7dfd0c18e6582cdc8959609bc02653870cd96a b0/710d2e482baf8afc9260c83b39829b2b0b3e61; do echo "=== $o ==="; xxd -r -p "$o" | base64 -d 2>/dev/null; echo; done[0m [90m5ms[0m
+  [90m[tokens] completion=66 thinking~28 (113chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mwhich perl openssl node ruby 2>/dev/null; echo "---"; ls /usr/bin | head -50[0m [90m3ms[0m
+  [90m[tokens] completion=339 thinking~21 (86chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && perl -MCompress::Zlib -e 'for $o of qw(52/d18a091cd9755bacb8eaccab2882a24b080dc7 95/b4cf817169b39ffb3edf07598c905d304e9c1b 70/46db151837ffc6deb9902bb285905cc62cdb2f 76/b5bc97f7be571ac47e07457c73fa5048d9d04c aa/7dfd0c18e6582cdc8959609bc02653870cd96a b0/710d2e482baf8afc9260c83b39829b2b0b3e61); { $d=join(" ",split /\//,$o); print "=== $o ===\n", uncompress(join("",map{unpack("C")}split /(?:[0-9a-f]{2})/i,join(" ",split /\/\//,$d))),"\n"; }'[0m [90m25ms[0m
+  [31m✗[0m Exit code 255
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && perl -MCompress::Zlib -e '
+my @o = ("52/d18a091cd9755bacb8eaccab2882a24b080dc7","95/b4cf817169b39ffb3edf07598c905d304e9c1b","70/46db151837ffc6deb9902bb285905cc62cdb2f","76/b5bc97f7be571ac47e07457c73fa5048d9d04c","aa/7dfd0c18e6582cdc8959609bc02653870cd96a","b0/710d2e482baf8afc9260c83b39829b2b0b3e61");
+for my $o (@o) {
+  my @p = split /\/+/, $o;
+  my $d = join("", map { unpack("C", $_) } @p);
+  print "=== $o ===\n", uncompress($d), "\n";
+}'[0m [90m19ms[0m
+  [90m[tokens] completion=110 thinking~45 (183chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && od -A x -t x1z .git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7[0m [90m2ms[0m
+  [33m⚠ workspace-progress nudge: 14 tool rounds without workspace edits[0m
+  [90m[tokens] completion=380 thinking~27 (109chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && perl -MCompress::Zlib -e '
+my @o = ("52/d18a091cd9755bacb8eaccab2882a24b080dc7","95/b4cf817169b39ffb3edf07598c905d304e9c1b","70/46db151837ffc6deb9902bb285905cc62cdb2f","76/b5bc97f7be571ac47e07457c73fa5048d9d04c","aa/7dfd0c18e6582cdc8959609bc02653870cd96a","b0/710d2e482baf8afc9260c83b39829b2b0b3e61");
+for my $o (@o) {
+  my @p = split /\/+/, $o;
+  my $d = join("", map { unpack("C", $_) } @p);
+  my $out; my $err; my $st = Compress::Zlib::inflate($d, \$out, \$err, 1);
+  print "=== $o ===\n$out\n";
+}'[0m [90m19ms[0m
+  [31m✗[0m Exit code 255
+  [90m[tokens] completion=432 thinking~9 (36chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && perl -MCompress::Zlib -e '
+sub dec {
+  my ($d) = @_;
+  my $out=""; my $err=""; my $st;
+  my $z = Compress::Zlib::inflateInit();
+  $st = Compress::Zlib::inflate($z, $d, \$out, 1);
+  Compress::Zlib::inflateEnd($z);
+  return ($out, $err, $st);
+}
+my @o = ("52/d18a091cd9755bacb8eaccab2882a24b080dc7","95/b4cf817169b39ffb3edf07598c905d304e9c1b","70/46db151837ffc6deb9902bb285905cc62cdb2f","76/b5bc97f7be571ac47e07457c73fa5048d9d04c","aa/7dfd0c18e6582cdc8959609bc02653870cd96a","b0/710d2e482baf8afc9260c83b39829b2b0b3e61");
+for my $o (@o) {
+  my @p = split /\/+/, $o;
+  my $d = join("", map { unpack("C", $_) } @p);
+  my ($out,$err,$st) = dec($d);
+  print "=== $o ===\n$out\n";
+}'[0m [90m20ms[0m
+  [31m✗[0m Exit code 255
+  [90m[tokens] completion=66 thinking~14 (57chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MCompress::Zlib -e 'print "ok\n"' 2>&1; echo "---"; perl -e 'print "ok\n"'[0m [90m20ms[0m
+  [90m[tokens] completion=439 thinking~18 (75chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && perl -e '
+sub dec {
+  my ($d) = @_;
+  my $out=""; my $err=""; my $st;
+  my $z = Compress::Zlib::inflateInit();
+  $st = Compress::Zlib::inflate($z, $d, \$out, 1);
+  Compress::Zlib::inflateEnd($z);
+  return ($out, $err, $st);
+}
+my @o = ("52/d18a091cd9755bacb8eaccab2882a24b080dc7","95/b4cf817169b39ffb3edf07598c905d304e9c1b","70/46db151837ffc6deb9902bb285905cc62cdb2f","76/b5bc97f7be571ac47e07457c73fa5048d9d04c","aa/7dfd0c18e6582cdc8959609bc02653870cd96a","b0/710d2e482baf8afc9260c83b39829b2b0b3e61");
+for my $o (@o) {
+  my @p = split /\/+/, $o;
+  my $d = join("", map { unpack("C", $_) } @p);
+  my ($out,$err,$st) = dec($d);
+  print "=== $o ===\n$out\n";
+}' 2>&1[0m [90m2ms[0m
+  [31m✗[0m Exit code 255
+  [90m[tokens] completion=290 thinking~18 (74chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && for o in 52/d18a091cd9755bacb8eaccab2882a24b080dc7 95/b4cf817169b39ffb3edf07598c905d304e9c1b 70/46db151837ffc6deb9902bb285905cc62cdb2f 76/b5bc97f7be571ac47e07457c73fa5048d9d04c aa/7dfd0c18e6582cdc8959609bc02653870cd96a b0/710d2e482baf8afc9260c83b39829b2b0b3e61; do echo "=== $o ==="; openssl zlib -d -in <(cat .git/objects/$o) 2>/dev/null; done[0m [90m15ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=299 thinking~29 (119chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/repo && for o in 52/d18a091cd9755bacb8eaccab2882a24b080dc7 95/b4cf817169b39ffb3edf07598c905d304e9c1b 70/46db151837ffc6deb9902bb285905cc62cdb2f 76/b5bc97f7be571ac47e07457c73fa5048d9d04c aa/7dfd0c18e6582cdc8959609bc02653870cd96a b0/710d2e482baf8afc9260c83b39829b2b0b3e61; do echo "=== $o ==="; tail -c +3 .git/objects/$o | openssl zlib -d; done[0m [90m12ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=278 thinking~208 (833chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mopenssl help 2>&1 | head -40; echo "---"; perl -MCompress::Zlib -e 'print "mod ok\n"; print join("\n", keys %Compress::Zlib::EXPORT), "\n"'[0m [90m20ms[0m
+  [90m[tokens] completion=70 thinking~26 (105chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MCompress::Zlib -e 'print join("\n", sort keys %Compress::Zlib::EXPORT), "\n"'[0m [90m18ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MCompress::Zlib -e '$C=Compress::Zlib::EXPORT; print "has EXPORT: ", ($C?1:0), "\n"; print join("\n", keys %Compress::Zlib::EXPORT), "\n"'[0m [90m19ms[0m
+  [33m⚠ stream stalled for 60s with no output — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MCompress::Zlib -e '$C=Compress::Zlib::EXPORT; print "has EXPORT: ", ($C?1:0), "\n"; print join("\n", keys %Compress::Zlib::EXPORT), "\n"'[0m [90m18ms[0m
+  [90m[tokens] completion=156 thinking~93 (374chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mwhich gcc cc g++ tcc 2>/dev/null; ls /usr/bin | grep -iE "^(gcc|cc|clang|tcc)" ; echo "---"; ls /usr/bin | grep -iE "perl|ruby|node|php|lua"[0m [90m3ms[0m
+  [90m[tokens] completion=139 thinking~73 (292chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/bin /usr/local/bin 2>/dev/null | grep -iE "python|perl5|node|php|lua|julia|pypy"; echo "---"; ls /usr/lib/python* /usr/local/lib/python* 2>/dev/null | head[0m [90m3ms[0m
+  [90m[tokens] completion=120 thinking~36 (146chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MCompress::Zlib -e '$p=Compress::Zlib::EXPORT; print "pkg=$p\n"; print join("\n", keys %Compress::Zlib::EXPORT), "\n"; print "count=", scalar(keys %Compress::Zlib::EXPORT), "\n"'[0m [90m19ms[0m
+  [90m[tokens] completion=73 thinking~22 (88chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "Zlib.pm" 2>/dev/null; echo "---"; find / -path "*Compress/Zlib*" 2>/dev/null[0m [90m214ms[0m
+  [31m✗[0m Exit code 1
+  [33m⚠ workspace-progress nudge: 14 tool rounds without workspace edits[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MIO::Compress::Zlib -e 'print "pkg ok\n"; print join("\n", keys %IO::Compress::Zlib::EXPORT), "\n"'[0m [90m2ms[0m
+  [31m✗[0m Exit code 2
+  [90m[tokens] completion=65 thinking~24 (98chars)[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /usr/share/perl/5.38.2/Compress/Zlib.pm (1516 lines — showing lines 1-250 and … [90m4ms[0m
+  [90m[tokens] completion=205 thinking~127 (511chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind /usr/share/perl -name "*.pm" | xargs -I{} basename {} | sort -u | grep -iE "inflate|gunzip|deflate|compress|zlib|raw"[0m [90m207ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -e '
+use IO::Uncompress::Inflate;
+my $d = do { local $/; open my $f, "<", "/app/repo/.git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7"; <$f> };
+my $out;
+IO::Uncompress::Inflate::inflate(\$d, \$out);
+print "=== secret blob ===\n$out\n";
+'[0m [90m16ms[0m
+  [90m[tokens] completion=1700 thinking~1534 (6136chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mecho -n "secret[lost_and_found_in_git]" > /app/secret.txt && cat /app/secret.txt && echo "" && echo "--- verify blob ---" && cat .git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7 | perl -e 'use IO::Uncompress::Inflate; my $d=do{local $/;open my $f,"<",$ARGV[0];<$f>}; my $o; IO::Uncompress::Inflate::inflate(\$d,$o); print "blob content: $o\n"'[0m [90m18ms[0m
+  [31m✗[0m Exit code 255
+  [90m[tokens] completion=903 thinking~670 (2683chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mecho -n "secret[lost_and_found_in_git]" > /app/secret.txt && cat /app/secret.txt && echo "" && echo "--- verify blob ---" && cat .git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7 | perl -e 'use IO::Uncompress::Inflate; my $d=do{local $/;open my $f,"<",$ARGV[0];<$f>}; my $o; IO::Uncompress::Inflate::inflate(\$d,$o); print "blob content: $o\n"'[0m [90m16ms[0m
+  [31m✗[0m Exit code 255
+  [90m[tokens] completion=116 thinking~21 (85chars)[0m
+  [36m⚙[0m [36mwrite_file[0m 
+  [32m✓[0m Created [1m/tmp/verify.pl[0m (5 lines) [90m0ms[0m
+  [90m[tokens] completion=93 thinking~25 (103chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl /tmp/verify.pl /app/repo/.git/objects/52/d18a091cd9755bacb8eaccab2882a24b080dc7[0m [90m15ms[0m
+  [33m⚠ thinking degeneration loop detected (~833 tokens with no output) — retrying with thinking disabled[0m
+[itsy-bench] trial timed out after 210s

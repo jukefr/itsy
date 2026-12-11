@@ -52,6 +52,8 @@ ITSY_BASE_URL="$BASE_URL" \
 ITSY_MODEL="$MODEL" \
 ITSY_CONTEXT_WINDOW="$CTX_WIN" \
 ITSY_TRIAL_TIMEOUT_SECS="$TRIAL_TIMEOUT" \
+ITSY_TEMPERATURE="${ITSY_TEMPERATURE:-}" \
+ITSY_SEED="${ITSY_SEED:-}" \
 PYTHONPATH="$SKILL_DIR" \
 uv run --with harbor harbor run \
     --dataset NovitaAI/tb21-code-debug \

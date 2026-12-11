@@ -1,11 +1,11 @@
 ---
 name: fast-eval-loop
-description: Generate high-signal agent improvement ideas from trace autopsies and validate itsy harness changes in seconds to minutes via a 4-tier eval pyramid (offline replay, containerless host micro-bench, borderline Harbor canary, release suite). Use when brainstorming, prioritizing, or A/B testing changes to itsy prompts, tools, KV-cache behavior, edit formats, loop guards, or verification logic without wasting hours on full container benchmarks.
+description: Generate high-signal agent improvement ideas from trace autopsies and validate itsy harness changes in seconds to minutes via a 4-tier eval pyramid (offline replay, containerless host micro-bench, paired deterministic Harbor canary, release suite). Use when brainstorming, prioritizing, or A/B testing changes to itsy prompts, tools, KV-cache behavior, edit formats, loop guards, or verification logic without wasting hours on full container benchmarks.
 ---
 
 # Fast Eval Loop (4-Tier Iteration Pyramid)
 
-Stop guessing what to improve and stop waiting 20+ minutes on noisy binary container runs to discover whether an idea helped. Mine existing traces for the top bottleneck first, then push every candidate change through four progressively heavier gates — killing regressions or no-ops in seconds.
+Stop guessing what to improve and stop waiting 20+ minutes on noisy unseeded container runs to discover whether an idea helped. Mine existing traces for the top bottleneck first, enforce **one hypothesis per gate**, and push every candidate change through four progressively heavier deterministic gates.
 
 ## Guardrail: Never Overfit
 
@@ -18,7 +18,7 @@ Run the bundled autopsy script across recent `jobs/` runs before writing code:
 ```bash
 python3 .agents/skills/fast-eval-loop/scripts/trace_autopsy.py jobs/
 # Or target specific jobs:
-python3 .agents/skills/fast-eval-loop/scripts/trace_autopsy.py jobs/tb21-release-* jobs/tb21-fast-*
+python3 .agents/skills/fast-eval-loop/scripts/trace_autopsy.py jobs/tb21-canary-* jobs/tb21-release-*
 ```
 
 Pick your next experiment from the top two outputs:
@@ -29,46 +29,68 @@ Pick your next experiment from the top two outputs:
 
 | Tier | Runtime | Command | Gate to Advance |
 | --- | --- | --- | --- |
-| **Tier 0: Offline Replay & Unit Checks** | **~2–5s** (0 LLM calls) | `cargo test --workspace` + trace replay / KV-prefix invariance tests | 100% unit tests pass, 0 clippy warnings, false-positive rate drops or stays 0% on replayed traces |
-| **Tier 1: Containerless Host Micro-Bench** | **~60–90s** (0 Podman!) | `python3 .agents/skills/fast-eval-loop/scripts/micro_bench.py --save /tmp/micro-base.json` then `--compare /tmp/micro-base.json` | Partial assertion score rises or holds while wall-clock, tool calls, or wasted retries drop |
-| **Tier 2: Borderline Harbor Canary** | **~5–8 min** | `./.agents/skills/terminal-bench-2-1/run_fast_bench.sh feat-<name>` (+ 1–2 near-miss tasks via `harbor run --include-task-name ...`) | Fast suite passes cleanly and near-miss partial pytest counts improve without new harness errors |
-| **Tier 3: Release Suite** | **~15–20 min** | `./.agents/skills/terminal-bench-2-1/run_release_bench.sh release-<name>` | Run **only** before cutting a release or landing major loop changes after Tiers 0–2 are green |
+| **Tier 0: Offline Trace Replay & KV Lock** | **~0.2s** (0 GPU) | `cargo test -p itsy --test tier0_trace_replay` (+ `cargo test --workspace`) | 0 false positives on 25 archived `>=1500`-char passing reasoning traces & 8 passing trajectories (152 turns); Call #1 prompt & 14-tool `plan` schema invariant; `trim_output` preserves head+tail; compaction keeps goal + tool pairing |
+| **Tier 1: Containerless Host Micro-Bench** | **~2–3 min/seed** (0 Podman!) | `python3 .agents/skills/fast-eval-loop/scripts/micro_bench.py --compare .agents/skills/benchmark-driven-development/baselines/tier1-micro-v0.2.16-t0s42.json` | 10 tasks (6 core + 4 bash/git/server/large-file stress) at `temp=0, seed=42`, Harbor-aligned flags (`bash_timeout=60`, `code_graph` on). Exit 0 required: no assertion drop, no task drop, warnings `<= base + 1`, tool calls `<= 1.15x + 3` |
+| **Tier 2: Paired Deterministic Canary** | **~5–9 min/seed** | `./.agents/skills/terminal-bench-2-1/run_canary_bench.sh feat-<name>` then `./.agents/skills/benchmark-driven-development/diff.py <baseline> jobs/feat-<name>` | 4 solvable TB21 tasks (`fix-git`, `git-leak-recovery`, `pypi-server`, `kv-store-grpc`; COBOL omitted) at fixed `temp=0, seed=42` (regression floor) and optionally `temp=0.1, seed=42` (headroom check). No reward regression and warnings `<= base + 4` |
+| **Tier 3: Release Suite** | **~15–20 min** | `./.agents/skills/terminal-bench-2-1/run_release_bench.sh release-<name>` | Standard unseeded `temp=0.1` 5-tier × 2-attempt verification. Run **only** before cutting a release after Tiers 0–2 are green |
+
+## Running Tier 0 (Offline Replay)
+
+`crates/itsy/tests/tier0_trace_replay.rs` replays real archived `v0.2.13` passing traces from `crates/itsy/tests/fixtures/tier0_replay.json` directly against production `build_system_prompt`, `get_all_tools`, `reasoning_is_looping`, `output_is_degenerating`, `TurnState`, `trim_output`, `mid_turn_evict_with_tokens`, and `compact_mid_turn`.
+
+```bash
+cargo test -p itsy --test tier0_trace_replay
+```
+
+If an intentional prompt or tool-schema change fails `tier0_call1_prompt_and_tool_schema_invariance`, update that snapshot only after proving the change wins at Tiers 1 and 2.
 
 ## Running Tier 1 (Host Micro-Bench)
 
-`micro_bench.py` runs 6 self-contained coding tasks directly in host tempdirs (no Podman startup, no container builds) and measures continuous signals: partial assertion count, task pass count, total wall-clock seconds, tool calls, and wasted calls (thinking aborts, cycle blocks, patch errors, timeouts).
+`micro_bench.py` runs 10 containerless host tasks (6 core edit/compile/refactor tasks + 4 stress tasks: `git_history_recovery`, `local_http_service`, `noisy_log_debug`, `large_file_targeted_edit`) at `temp=0, seed=42` by default, aligned with Harbor flags (`bash_timeout=60`, `thinking_budget=1024`, `features.clarifier=false`, `code_graph` enabled):
 
 ```bash
-# 1. Build host binary and capture baseline (~60–90s)
+# 1. Build host binary and compare against archived v0.2.16 baseline (enforces exit-code gate)
 cargo build --release
 python3 .agents/skills/fast-eval-loop/scripts/micro_bench.py \
   --binary target/release/itsy \
-  --save /tmp/micro-base.json
-
-# 2. Apply your change, rebuild, and A/B compare
-cargo build --release
-python3 .agents/skills/fast-eval-loop/scripts/micro_bench.py \
-  --binary target/release/itsy \
-  --compare /tmp/micro-base.json \
+  --compare .agents/skills/benchmark-driven-development/baselines/tier1-micro-v0.2.16-t0s42.json \
   --save /tmp/micro-cand.json
 ```
 
 Useful flags:
-- `--model mimo-v2.6:latest` (default) or test a stronger local model such as `devstral-small-2` / `qwen3-coder:30b` to separate 9B ceilings from harness bottlenecks.
-- `--tasks py_bugfix_tests,multi_hunk_patch` to iterate on a 20-second subset before running all 6 tasks.
+- `--suite core` (6 fast tasks, ~60s) or `--suite stress` (4 harder bash/git/server/large-file tasks, ~90s) or `--suite full` (all 10, default).
+- `--seeds 42,101` to run paired multi-seed verification against `tier1-micro-v0.2.16-t0s42-101.json`.
+- `--tasks git_history_recovery,local_http_service` to iterate on a quick subset.
 - `--set key=value` (repeatable) to A/B test config/feature flags without recompiling, and `--save-logs /tmp/micro-logs` to inspect raw agent traces.
-- `--timeout 60` per-task cap (default `60s`).
+
+## Running Tier 2 (Paired Deterministic Canary)
+
+After rebuilding the static `musl` binary, run the COBOL-free paired canary on the same fixed seed(s) as the archived baseline:
+
+```bash
+./.agents/skills/terminal-bench-2-1/run_canary_bench.sh feat-<name>-s42
+./.agents/skills/benchmark-driven-development/diff.py \
+  .agents/skills/benchmark-driven-development/baselines/tb21-canary-v0.2.16-t0s42 \
+  jobs/feat-<name>-s42
+
+# Optional production-temp paired confirmation before Tier 3 (tests headroom on temp=0.1):
+ITSY_TEMPERATURE=0.1 ITSY_SEED=42 ./.agents/skills/terminal-bench-2-1/run_canary_bench.sh feat-<name>-t01s42
+./.agents/skills/benchmark-driven-development/diff.py \
+  .agents/skills/benchmark-driven-development/baselines/tb21-canary-v0.2.16-t01s42 \
+  jobs/feat-<name>-t01s42
+```
 
 ## Decision Rules
 
-- **Kill early at Tier 0 or Tier 1:** If a change adds wasted calls, slows down Tier 1 wall-clock without improving partial assertions, or breaks KV-prefix stability, revert or adjust immediately without touching Harbor.
-- **Inspect traces on every unexpected drop:** Never average away a single-task failure without reading its trace; single-attempt 9B variance looks identical to a real bug until you read the log.
-- **Always run Tier 3 before tagging a release:** Pair with `.agents/skills/benchmark-driven-development/SKILL.md` and `diff.py` before updating `docs/benchmarks.md` or releasing.
+- **One hypothesis per gate:** Never bundle multiple behavioral changes before passing Tiers 0 → 1 → 2.
+- **Kill early on warning churn or call inflation:** Do not ignore rising `thinking_degen_loop`, `stuck_recovery`, `cycle_blocked`, or `workspace_progress_nudge` counts just because binary pass counts held. Both `micro_bench.py --compare` and `diff.py` enforce warning/regression gates automatically.
+- **Always compare paired seeds on Tiers 1 and 2:** Unseeded 9B runs (`temp=0.1, seed=None`) swing ±20% on small suites; reserve unseeded runs for final Tier-3 release checks.
+- **Always run Tier 3 before tagging a release:** Pair with `.agents/skills/benchmark-driven-development/SKILL.md` before updating `docs/benchmarks.md` or releasing.
 
 ## Verification
 
 ```bash
-python3 .agents/skills/fast-eval-loop/scripts/trace_autopsy.py jobs/tb21-fast-v0.2.9 2>/dev/null || python3 .agents/skills/fast-eval-loop/scripts/trace_autopsy.py --help
+cargo test -p itsy --test tier0_trace_replay
 python3 .agents/skills/fast-eval-loop/scripts/micro_bench.py --list
 cargo clippy --workspace --all-targets -- -D warnings
 ```

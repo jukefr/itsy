@@ -1,0 +1,45 @@
+{
+    "schema_version": 1,
+    "id": "13b412a8-eb06-4bc7-ac08-822d9904d6ce",
+    "started_at": "2026-12-11T23:25:53.749760",
+    "updated_at": "2026-12-11T23:35:17.235631",
+    "finished_at": "2026-12-11T23:35:17.235631",
+    "n_total_trials": 4,
+    "stats": {
+        "n_completed_trials": 4,
+        "n_errored_trials": 0,
+        "n_running_trials": 0,
+        "n_pending_trials": 0,
+        "n_cancelled_trials": 0,
+        "n_retries": 0,
+        "evals": {
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-code-debug": {
+                "n_trials": 4,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.75
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "kv-store-grpc__GsCN4gf",
+                            "fix-git__6J3kdv9",
+                            "git-leak-recovery__8LakLvB"
+                        ],
+                        "0.0": [
+                            "pypi-server__hfR52Cq"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}
