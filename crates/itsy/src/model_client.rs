@@ -654,7 +654,7 @@ fn prepare_thinking_disabled_retry(
             body["temperature"] = json!(0.35);
         }
     }
-    cap_retry_max_tokens(body, 4096);
+    cap_retry_max_tokens(body, 2560);
     if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
         let already_steered = msgs
             .last()
@@ -720,7 +720,7 @@ fn prepare_output_loop_retry(body: &mut Value, base_url: &str, tokens: u32) {
         let bumped = (temp + 0.45).clamp(0.6, 0.85);
         body["temperature"] = json!(bumped);
     }
-    cap_retry_max_tokens(body, 4096);
+    cap_retry_max_tokens(body, 2560);
     if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
         let already_steered = msgs
             .last()
@@ -1070,10 +1070,38 @@ async fn read_sse_completion(
     detect_output_loop: bool,
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Option<SseCompletion> {
+    const FIRST_CHUNK_STALL_SECS: u64 = 60;
+    const MID_STREAM_STALL_SECS: u64 = 45;
+    read_sse_completion_with_stall_limits(
+        res,
+        body,
+        fallback_model,
+        reasoning_char_cap,
+        detect_output_loop,
+        Duration::from_secs(FIRST_CHUNK_STALL_SECS),
+        Duration::from_secs(MID_STREAM_STALL_SECS),
+        on_event,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_sse_completion_with_stall_limits(
+    res: reqwest::Response,
+    body: &Value,
+    fallback_model: &str,
+    reasoning_char_cap: usize,
+    detect_output_loop: bool,
+    first_chunk_stall: Duration,
+    mid_stream_stall: Duration,
+    on_event: &mut impl FnMut(StreamEvent),
+) -> Option<SseCompletion> {
     let mut stream = res.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
     let mut raw_fallback: Vec<u8> = Vec::new();
     let mut saw_sse_data = false;
+    let mut saw_progress = false;
+    let mut last_progress = std::time::Instant::now();
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls_acc: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
@@ -1082,27 +1110,33 @@ async fn read_sse_completion(
     let mut finish_reason: Option<String> = None;
     let mut model_name: Option<String> = None;
 
-    // Per-chunk idle guard when `reasoning_char_cap > 0` (attempt 1 only;
+    // Progress-aware idle guard when `reasoning_char_cap > 0` (attempt 1 only;
     // attempt 2 passes `cap = 0` so genuinely slow CPU servers still complete
-    // under the full request timeout). Catches servers like Ollama silently
-    // buffering a degenerate/unclosed `<tool_call>` block for 90+ seconds with
-    // zero SSE deltas until `finish_reason=length`, while giving legitimate
-    // large server-buffered `write_file` tool calls enough headroom to finish.
-    const FIRST_CHUNK_STALL_SECS: u64 = 60;
-    const MID_STREAM_STALL_SECS: u64 = 45;
-
+    // under the full request timeout). Tracks real non-empty token/tool progress
+    // rather than raw TCP/SSE frame arrivals, catching servers like Ollama that
+    // emit empty `delta: {"content":""}` keepalive frames while silently
+    // buffering a degenerate/unclosed `<tool_call>` block for 60+ seconds.
     'sse: loop {
         let next_item = if reasoning_char_cap > 0 {
-            let idle_secs = if saw_sse_data {
-                MID_STREAM_STALL_SECS
+            let budget = if saw_progress {
+                mid_stream_stall
             } else {
-                FIRST_CHUNK_STALL_SECS
+                first_chunk_stall
             };
-            match tokio::time::timeout(Duration::from_secs(idle_secs), stream.next()).await {
+            let remaining = budget.saturating_sub(last_progress.elapsed());
+            if remaining.is_zero() {
+                drop(stream);
+                return Some(SseCompletion::StalledStream {
+                    elapsed_secs: budget.as_secs().max(1),
+                });
+            }
+            match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(item) => item,
                 Err(_) => {
                     drop(stream);
-                    return Some(SseCompletion::StalledStream { elapsed_secs: idle_secs });
+                    return Some(SseCompletion::StalledStream {
+                        elapsed_secs: budget.as_secs().max(1),
+                    });
                 }
             }
         } else {
@@ -1155,15 +1189,18 @@ async fn read_sse_completion(
                 finish_reason = Some(fr.to_string());
             }
             if let Some(delta) = chunk.pointer("/choices/0/delta") {
+                let mut made_progress = false;
                 if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
                     let (vis, think) = think_state.feed(c);
                     if !vis.is_empty() {
                         content.push_str(&vis);
                         on_event(StreamEvent::Content(vis));
+                        made_progress = true;
                     }
                     if !think.is_empty() {
                         reasoning.push_str(&think);
                         on_event(StreamEvent::Thinking(think));
+                        made_progress = true;
                     }
                 }
                 if let Some(r) = delta
@@ -1174,6 +1211,7 @@ async fn read_sse_completion(
                     if !r.is_empty() {
                         reasoning.push_str(r);
                         on_event(StreamEvent::Thinking(r.to_string()));
+                        made_progress = true;
                     }
                 }
                 if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -1215,19 +1253,28 @@ async fn read_sse_completion(
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                             if !id.is_empty() {
                                 entry.id = id.to_string();
+                                made_progress = true;
                             }
                         }
                         if let Some(fname) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
                             if !fname.is_empty() {
                                 entry.name.push_str(fname);
+                                made_progress = true;
                             }
                         }
                         if let Some(fargs) =
                             tc.pointer("/function/arguments").and_then(|v| v.as_str())
                         {
-                            entry.arguments.push_str(fargs);
+                            if !fargs.is_empty() {
+                                entry.arguments.push_str(fargs);
+                                made_progress = true;
+                            }
                         }
                     }
+                }
+                if made_progress {
+                    saw_progress = true;
+                    last_progress = std::time::Instant::now();
                 }
             }
 
@@ -3660,6 +3707,52 @@ mod tests {
         assert!(resp.get("_itsy_thinking_aborted").is_none());
         let reqs = server.received_requests().await.unwrap();
         assert_eq!(reqs.len(), 1, "must not retry thinking-disabled when already disabled");
+    }
+
+    #[tokio::test]
+    async fn sse_stall_guard_catches_empty_delta_keepalive_streams() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(header.as_bytes()).await;
+            // Send continuous empty-delta SSE frames (simulating Ollama silently
+            // buffering a degenerate <tool_call> with empty delta chunks).
+            for _ in 0..40 {
+                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"index\":0}]}\n\n";
+                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                if sock.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        let out = read_sse_completion_with_stall_limits(
+            res,
+            &json!({}),
+            "mimo-v2.6:latest",
+            6400,
+            true,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            &mut |_| {},
+        )
+        .await;
+        assert!(
+            matches!(out, Some(SseCompletion::StalledStream { .. })),
+            "empty keepalive SSE frames must not defeat progress stall guard; got {out:?}"
+        );
     }
 }
 

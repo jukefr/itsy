@@ -1029,12 +1029,41 @@ impl TurnState {
         id: &str,
         session: &mut AgentSessionMutable,
     ) -> Option<GuardAction> {
+        self.check_loop_detection_in(name, args, id, session, std::path::Path::new("."))
+    }
+
+    pub fn check_loop_detection_in(
+        &mut self,
+        name: &str,
+        args: &Value,
+        id: &str,
+        session: &mut AgentSessionMutable,
+        cwd: &std::path::Path,
+    ) -> Option<GuardAction> {
         let history = &mut session.history;
         let tool_repeat_counts = &mut session.tool_repeat_counts;
         let mutated_paths = &mut session.mutated_paths;
         let bash_loop_keys = &mut session.bash_loop_keys;
         let repeat_key = tool_repeat_key(name, args);
         let max_repeats: u32 = 2;
+
+        // If `write_file` targets a file that does NOT currently exist on disk
+        // (e.g. a temporary test runner that was deleted via `rm` between runs),
+        // recreating it is never a no-op duplicate — clear its repeat/cycle lock.
+        if name == "write_file" {
+            if let Some(p) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let raw = std::path::Path::new(p);
+                let resolved = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else {
+                    cwd.join(raw)
+                };
+                if !resolved.exists() {
+                    tool_repeat_counts.remove(&repeat_key);
+                    self.blocked_cycle_keys.remove(&repeat_key);
+                }
+            }
+        }
 
         let target_preview = args
             .get("command")
@@ -2019,5 +2048,30 @@ mod tests {
             "cd /app && pip install pkg 2>&1 | tail -3",
             "Successfully installed pkg-1.0.0"
         ));
+    }
+
+    #[test]
+    fn loop_detection_allows_recreating_deleted_file_while_blocking_existing_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = fresh_mutable(tmp.path());
+        let mut s = fresh_state();
+        let target = tmp.path().join("_test_run.py");
+        let args = json!({"path": target.to_str().unwrap(), "content": "print('hi')\n"});
+
+        // Create file on disk and repeat write_file 3x while it exists -> 3rd must block.
+        std::fs::write(&target, "print('hi')\n").unwrap();
+        assert!(s.check_loop_detection_in("write_file", &args, "1", &mut m, tmp.path()).is_none());
+        assert!(s.check_loop_detection_in("write_file", &args, "2", &mut m, tmp.path()).is_none());
+        assert!(
+            s.check_loop_detection_in("write_file", &args, "3", &mut m, tmp.path()).is_some(),
+            "duplicate write_file on existing file must still block"
+        );
+
+        // Once the file is deleted externally (e.g. `rm -f _test_run.py`), recreating it must succeed.
+        std::fs::remove_file(&target).unwrap();
+        assert!(
+            s.check_loop_detection_in("write_file", &args, "4", &mut m, tmp.path()).is_none(),
+            "write_file recreating a deleted file must not be loop-blocked"
+        );
     }
 }

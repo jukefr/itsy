@@ -153,6 +153,23 @@ fn is_informational_shell_exit_one(tool_name: &str, err: &str) -> bool {
     (tool_name == "bash" || tool_name == "run") && parse_shell_exit_code(err) == Some(1)
 }
 
+/// True when a shell test intentionally exercises signal/interrupt handling
+/// (`SIGINT` = 130, `SIGTERM` = 143) so `DECOMPOSE bash` doesn't treat expected
+/// signal-exit test runs as broken shell commands.
+fn is_expected_signal_test_exit(command: &str, err: &str) -> bool {
+    if !matches!(parse_shell_exit_code(err), Some(130 | 143)) {
+        return false;
+    }
+    let low = command.to_ascii_lowercase();
+    low.contains("keyboardinterrupt")
+        || low.contains("sigint")
+        || low.contains("sigterm")
+        || low.contains("send_signal")
+        || low.contains("signal.")
+        || low.contains("kill -")
+        || low.contains("timeout -s")
+}
+
 /// Return true when a file edit represents code or executable config that
 /// warrants pre-completion test/build verification (as opposed to pure prose
 /// documentation or static media assets).
@@ -903,10 +920,24 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                                         .get("path")
                                         .and_then(|v| v.as_str())
                                         .is_some_and(|p| locked.mutated_paths.contains(p));
-                                state.blocked_cycle_keys.contains(&k)
-                                    || state.is_bash_stagnation_blocked(n, &parsed)
-                                    || (!fresh_mutated_read
-                                        && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2)
+                                let recreating_deleted_file = n == "write_file"
+                                    && parsed
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|p| {
+                                            let raw = Path::new(p);
+                                            let res = if raw.is_absolute() {
+                                                raw.to_path_buf()
+                                            } else {
+                                                session.ro.cwd.join(raw)
+                                            };
+                                            !res.exists()
+                                        });
+                                !recreating_deleted_file
+                                    && (state.blocked_cycle_keys.contains(&k)
+                                        || state.is_bash_stagnation_blocked(n, &parsed)
+                                        || (!fresh_mutated_read
+                                            && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2))
                             })
                             .unwrap_or(false)
                     });
@@ -993,7 +1024,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // Loop detection: block identical tool calls after 2 repeats.
                 let loop_action = {
                     let mut locked = session.mutable.lock();
-                    state.check_loop_detection(&name, &args, &id, &mut locked)
+                    state.check_loop_detection_in(&name, &args, &id, &mut locked, &session.ro.cwd)
                 };
                 if let Some(action) = loop_action {
                     if let GuardAction::Inject { ref message } = action {
@@ -1550,9 +1581,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // right above in the `role: "tool"` reply, so only steer after
                 // repeated hard failures and never inject file-rewrite advice
                 // for shell commands.
+                let bash_cmd_for_err = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 let is_hard_bash_error = result.get("error").map(|e| {
                     let msg = e.as_str().unwrap_or("");
                     !is_informational_shell_exit_one(&name, msg)
+                        && !is_expected_signal_test_exit(bash_cmd_for_err, msg)
                 }).unwrap_or(false);
                 if (name == "bash" || name == "run" || name == "create_and_run")
                     && is_hard_bash_error
@@ -4644,5 +4677,13 @@ endpoint = "http://localhost:8080/v1"
         ];
         assert!(!pop_empty_retry_pair(&mut real_hist));
         assert_eq!(real_hist.len(), 3);
+    }
+
+    #[test]
+    fn expected_signal_test_exit_distinguishes_signal_tests_from_hard_errors() {
+        assert!(is_expected_signal_test_exit("python3 -c 'raise KeyboardInterrupt'", "Exit code 130"));
+        assert!(is_expected_signal_test_exit("kill -TERM $PID", "Exit code 143"));
+        assert!(!is_expected_signal_test_exit("pytest -q", "Exit code 130"));
+        assert!(!is_expected_signal_test_exit("python3 -c 'raise KeyboardInterrupt'", "Exit code 127"));
     }
 }
