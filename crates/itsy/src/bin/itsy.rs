@@ -944,17 +944,27 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 let mut args: Value = match serde_json::from_str(args_str) {
                     Ok(v) => v,
                     Err(_) => {
-                        // Repair attempt via features adapter.
-                        let repair = itsy::runtime::features::repair::repair_tool_call(
-                            args_str,
-                            "Invalid JSON",
-                            "",
-                        )
-                        .await;
-                        if repair.ok {
-                            if let Some(rep) = repair.repaired_call {
-                                serde_json::from_str(&rep).unwrap_or_else(|_| json!({}))
+                        if let Some(repaired) =
+                            itsy::runtime::features::repair::try_repair_json_locally(args_str)
+                        {
+                            repaired
+                        } else if !is_local_llm_endpoint(&cfg.model.base_url) {
+                            // Remote endpoints can afford an out-of-band LLM repair call
+                            // without evicting a local single-slot KV prefix cache.
+                            let repair = itsy::runtime::features::repair::repair_tool_call(
+                                args_str,
+                                "Invalid JSON",
+                                "",
+                            )
+                            .await;
+                            if repair.ok {
+                                if let Some(rep) = repair.repaired_call {
+                                    serde_json::from_str(&rep).unwrap_or_else(|_| json!({}))
+                                } else {
+                                    json!({})
+                                }
                             } else {
+                                emit_err(session, &format!("  \x1b[31m✗ Failed to parse args for {name}\x1b[0m"));
                                 json!({})
                             }
                         } else {

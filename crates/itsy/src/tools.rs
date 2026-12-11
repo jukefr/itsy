@@ -41,7 +41,7 @@ pub static TOOLS: Lazy<Vec<Value>> = Lazy::new(|| vec![
         "Get full explanation of a symbol: signature, location, callers, callees, and where it fits in the architecture. Use for \"what does X do\" questions.",
         json!({"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to explain"}},"required":["symbol"]})),
     func_tool("memory_load",
-        "Load relevant project memory for a task. Returns past decisions, workflows, conventions, and gotchas. Call this before starting complex work.",
+        "Search stored project memory for past decisions, workflows, conventions, or gotchas.",
         json!({"type":"object","properties":{"task":{"type":"string","description":"Task description to find relevant context for"}},"required":["task"]})),
     func_tool("read_file",
         "Read a file. Returns content with line numbers.",
