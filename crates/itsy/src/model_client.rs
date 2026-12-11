@@ -1089,7 +1089,7 @@ async fn read_sse_completion(
     // zero SSE deltas until `finish_reason=length`, while giving legitimate
     // large server-buffered `write_file` tool calls enough headroom to finish.
     const FIRST_CHUNK_STALL_SECS: u64 = 60;
-    const MID_STREAM_STALL_SECS: u64 = 60;
+    const MID_STREAM_STALL_SECS: u64 = 45;
 
     'sse: loop {
         let next_item = if reasoning_char_cap > 0 {

@@ -194,6 +194,10 @@ pub fn build_split_system_prompt(
         if !boot.is_empty() {
             system.push_str(&boot);
         }
+        let runtimes = crate::session::bootstrap::available_runtimes_context();
+        if !runtimes.is_empty() {
+            system.push_str(&runtimes);
+        }
     }
     let proj_inst = project_instructions_context(cwd);
     if !proj_inst.is_empty() {

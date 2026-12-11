@@ -2168,7 +2168,7 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         };
         return json!({
             "error": format!(
-                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str.{ctx_note}"
+                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Keep old_str minimal (3-5 lines around the specific lines to change) and provide the updated code in new_str.{ctx_note}"
             )
         });
     }

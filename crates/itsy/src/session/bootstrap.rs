@@ -138,6 +138,30 @@ pub fn bootstrap_context(cwd: &Path) -> String {
     BootstrapDetector::new(BootstrapOptions::for_dir(cwd.to_path_buf())).format_for_prompt()
 }
 
+/// Static 1-line summary of key development runtimes/tools available on `$PATH`
+/// (cached once per process for KV-cache stability, inspired by LangChain's
+/// `LocalContextMiddleware`). Prevents small models in minimal containers from
+/// burning 3–4 turns discovering that e.g. `python3` or `node` is not installed.
+pub fn available_runtimes_context() -> String {
+    static CACHED: Lazy<String> = Lazy::new(|| {
+        const PROBES: &[&str] = &[
+            "python3", "node", "rustc", "cargo", "go", "gcc", "g++", "make", "git", "perl", "awk",
+            "jq", "rg", "curl",
+        ];
+        let found: Vec<&str> = PROBES
+            .iter()
+            .copied()
+            .filter(|cmd| which::which(cmd).is_ok())
+            .collect();
+        if found.is_empty() {
+            String::new()
+        } else {
+            format!("\nEnvironment tools on PATH: {}", found.join(", "))
+        }
+    });
+    CACHED.clone()
+}
+
 // ── scanning ────────────────────────────────────────────────────────────────
 
 fn exists(cwd: &Path, f: &str) -> bool {
@@ -785,5 +809,16 @@ mod tests {
         let ctx = bootstrap_context(dir.path());
         assert!(ctx.contains("Project: C/C++ (make)"), "got {ctx:?}");
         assert!(ctx.contains("Workspace: Makefile"), "got {ctx:?}");
+    }
+
+    #[test]
+    fn available_runtimes_context_is_stable_and_concise() {
+        let a = available_runtimes_context();
+        let b = available_runtimes_context();
+        assert_eq!(a, b, "runtime context must stay byte-identical for KV-cache reuse");
+        if !a.is_empty() {
+            assert!(a.starts_with("\nEnvironment tools on PATH: "), "got {a:?}");
+            assert!(a.len() < 160, "runtime line should stay ultra-concise: {a:?}");
+        }
     }
 }

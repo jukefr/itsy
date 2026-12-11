@@ -1233,6 +1233,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let is_read_guard = err_str.contains("call read_file");
+                    let is_noop_patch = err_str.contains("new_str is identical to old_str");
+                    if is_noop_patch {
+                        // Gently raise temperature for 1 turn to break greedy
+                        // copy-attractor loops where small models echo old_str
+                        // verbatim into new_str twice in a row.
+                        state.set_recovery_temp(0.55, 1);
+                    }
                     let is_not_found = err_str.contains("not found") && name == "patch";
                     let patch_success = result.get("error").is_none() || is_read_guard;
                     // When old_str isn't found, defer steering until all tool
