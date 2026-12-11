@@ -1099,14 +1099,23 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             });
         }
         if let Some(err) = result.error {
-            return json!({"result": format!("{trimmed}{red_note}{placeholder_note}"), "error": err, "command": command});
+            let body = if trimmed.is_empty() {
+                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`){placeholder_note}")
+            } else {
+                format!("{trimmed}{red_note}{placeholder_note}\n[shell error: {err} — shell restarted]")
+            };
+            return json!({"result": body, "error": err, "command": command});
         }
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
             if result.exit_code == 1 && trimmed.is_empty() && is_grep_command(&command) {
                 return json!({"result": format!("(no matches found){placeholder_note}"), "command": command});
             }
-            let body = format!("{trimmed}{red_note}{placeholder_note}");
+            let body = if trimmed.is_empty() {
+                format!("(no output){placeholder_note}")
+            } else {
+                format!("{trimmed}{red_note}{placeholder_note}")
+            };
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
                 error_diagnosis,
