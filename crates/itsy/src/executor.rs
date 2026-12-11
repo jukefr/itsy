@@ -220,6 +220,73 @@ fn extract_file_outline(
     out
 }
 
+/// Inspect the omitted middle section of a truncated tool/shell output and
+/// build a deterministic structural signpost summarizing omitted line count
+/// plus up to `max_samples` unique high-signal diagnostic/error lines that
+/// would otherwise be silently dropped between head and tail.
+fn format_omitted_error_signpost(
+    middle: &str,
+    max_samples: usize,
+    max_line_chars: usize,
+) -> (usize, usize, String) {
+    let omitted_lines = middle.bytes().filter(|&b| b == b'\n').count();
+    const DIAG_MARKERS: &[&str] = &[
+        "error:",
+        "error[E",
+        "ERROR:",
+        "ERROR ",
+        "FAILED",
+        "FAIL:",
+        "Traceback (most recent call last)",
+        "AssertionError",
+        "SyntaxError:",
+        "TypeError:",
+        "NameError:",
+        "ImportError:",
+        "ModuleNotFoundError:",
+        "fatal:",
+        "undefined reference",
+        "Segmentation fault",
+        "panicked at",
+        "cannot find",
+        "No such file or directory",
+    ];
+    let mut total_diag = 0usize;
+    let mut samples: Vec<String> = Vec::new();
+    for line in middle.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if DIAG_MARKERS.iter().any(|m| trimmed.contains(m)) {
+            total_diag += 1;
+            if samples.len() < max_samples {
+                let clean = sanitize_tool_output(trimmed);
+                let compact: String = if clean.chars().count() > max_line_chars {
+                    let mut s: String = clean.chars().take(max_line_chars.saturating_sub(3)).collect();
+                    s.push_str("...");
+                    s
+                } else {
+                    clean
+                };
+                if !samples.iter().any(|existing| existing == &compact) {
+                    samples.push(compact);
+                }
+            }
+        }
+    }
+    let preview = if samples.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::new();
+        for item in &samples {
+            s.push_str(&format!("\n  ! {item}"));
+        }
+        s
+    };
+    (omitted_lines, total_diag, preview)
+}
+
 /// Cap a tool result to a context-aware character limit using line-aligned
 /// head + tail truncation (favoring the tail where tracebacks, compiler errors,
 /// and test summaries appear) so critical failure signals are never lost.
@@ -253,10 +320,23 @@ pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
         }
         _ => raw_tail,
     };
-    let omitted_bytes = content.len().saturating_sub(head.len() + tail.len());
+    let tail_start = content.len().saturating_sub(tail.len());
+    let middle = if tail_start > head.len() {
+        &content[head.len()..tail_start]
+    } else {
+        ""
+    };
+    let omitted_bytes = middle.len();
+    let (omitted_lines, diag_count, diag_preview) =
+        format_omitted_error_signpost(middle, 3, 76);
+    let diag_note = if diag_count > 0 {
+        format!("; {diag_count} error/failure line(s) in omitted section:{diag_preview}")
+    } else {
+        String::new()
+    };
     format!(
         "{head}\n\n\
-         [Output truncated — omitted ~{omitted_bytes} of {} chars (showing head + tail). \
+         [Output truncated — omitted {omitted_lines} lines / ~{omitted_bytes} of {} chars (showing head + tail){diag_note}. \
          Use bash+grep or read_file with start_line/end_line to inspect the middle.]\n\n\
          {tail}",
         content.len()
@@ -1385,26 +1465,166 @@ fn trim_output(s: &str, max: usize) -> String {
         }
         _ => raw_tail,
     };
-    format!("{head}\n...(truncated)...\n{tail}")
+    let tail_start = compressed.len().saturating_sub(tail.len());
+    let middle = if tail_start > head.len() {
+        &compressed[head.len()..tail_start]
+    } else {
+        ""
+    };
+    let (omitted_lines, diag_count, diag_preview) =
+        format_omitted_error_signpost(middle, 4, 90);
+    if diag_count > 0 {
+        format!(
+            "{head}\n...({omitted_lines} lines truncated; {diag_count} error/failure line(s) in omitted section:{diag_preview}\n)...\n{tail}"
+        )
+    } else if omitted_lines > 0 {
+        format!("{head}\n...({omitted_lines} lines truncated)...\n{tail}")
+    } else {
+        format!("{head}\n...(truncated)...\n{tail}")
+    }
+}
+
+fn search_native_fallback(pattern: &str, target: &Path, cwd: &Path) -> String {
+    let Ok(re) = regex::Regex::new(pattern) else {
+        return format!("Invalid regex pattern: {pattern}");
+    };
+    const MAX_FILES: usize = 4_000;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    const MAX_PER_FILE: usize = 10;
+    const MAX_TOTAL_OUT: usize = 3_200;
+
+    let mut out = String::new();
+    let mut scanned = 0usize;
+    let walker = ignore::WalkBuilder::new(target)
+        .hidden(true)
+        .git_ignore(true)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__"
+            )
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if scanned >= MAX_FILES || out.len() >= MAX_TOTAL_OUT {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            continue;
+        }
+        scanned += 1;
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        // Skip binary files quickly via NUL byte check.
+        if bytes.iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let display = path
+            .strip_prefix(cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut hits_in_file = 0usize;
+        for (idx, line) in lines.iter().enumerate() {
+            if re.is_match(line) {
+                if hits_in_file >= MAX_PER_FILE || out.len() >= MAX_TOTAL_OUT {
+                    break;
+                }
+                hits_in_file += 1;
+                let lo = idx.saturating_sub(1);
+                let hi = (idx + 1).min(lines.len().saturating_sub(1));
+                for (cur, text_line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+                    let sep = if cur == idx { ':' } else { '-' };
+                    out.push_str(&format!("{display}{}{}{sep}{text_line}\n", sep, cur + 1));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        "No matches found.".to_string()
+    } else {
+        out
+    }
+}
+
+fn find_files_native_fallback(pattern: &str, cwd: &Path) -> Vec<String> {
+    let mut builder = ignore::overrides::OverrideBuilder::new(cwd);
+    let _ = builder.add("!.git/**");
+    let _ = builder.add("!node_modules/**");
+    let _ = builder.add("!target/**");
+    let _ = builder.add(pattern);
+    let Ok(overrides) = builder.build() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let walker = ignore::WalkBuilder::new(cwd)
+        .hidden(true)
+        .git_ignore(true)
+        .overrides(overrides)
+        .build();
+    for entry in walker.flatten() {
+        if files.len() >= 30 {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !rel.is_empty() {
+            files.push(rel);
+        }
+    }
+    files
 }
 
 async fn exec_search(args: &Value, cwd: &Path) -> Value {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
     let path = extract_path_arg(args).map(|p| p.to_string());
-    let safe_path: String = match path {
+    let safe_resolved = match path {
         Some(p) => match safe_resolve_path(&p, cwd, PathOptions::default()) {
-            Ok(s) => s.full_path.to_string_lossy().into_owned(),
+            Ok(s) => Some(s),
             Err(e) => return json!({"error": format!("search rejected: {e}")}),
         },
-        None => ".".into(),
+        None => None,
     };
-    let cmd = format!(
-        "{} -- {}",
-        build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
-        escape_shell_arg(&safe_path),
-    );
-    let out = run_shell_async(cmd, cwd.to_path_buf()).await;
-    let raw = out.unwrap_or_else(|_| "No matches found.".into());
+    let raw = if which::which("rg").is_ok() {
+        let safe_path = safe_resolved
+            .as_ref()
+            .map(|s| s.full_path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".into());
+        let cmd = format!(
+            "{} -- {}",
+            build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
+            escape_shell_arg(&safe_path),
+        );
+        let out = run_shell_async(cmd, cwd.to_path_buf()).await;
+        out.unwrap_or_else(|_| "No matches found.".into())
+    } else {
+        let target = safe_resolved
+            .map(|s| s.full_path)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let pat_owned = pattern.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || search_native_fallback(&pat_owned, &target, &cwd_owned))
+            .await
+            .unwrap_or_else(|_| "No matches found.".into())
+    };
     let (clean, red_count) = sanitize_tool_output_checked(&raw);
     let red_note = format_output_redaction_note(red_count);
     json!({"result": format!("{}{red_note}", truncate(&clean, 3000))})
@@ -1417,22 +1637,35 @@ async fn exec_find_files(args: &Value, cwd: &Path) -> Value {
         let listing = format_smart_listing(cwd, hint, 50);
         return json!({"result": listing});
     }
-    let cmd = format!(
-        "rg --files {} {} {}",
-        escape_shell_arg(&format!("--glob={pattern}")),
-        escape_shell_arg("--glob=!node_modules"),
-        escape_shell_arg("--glob=!.git"),
-    );
-    match run_shell_async(cmd, cwd.to_path_buf()).await {
-        Ok(output) => {
-            let files: Vec<&str> = output.lines().take(30).filter(|l| !l.is_empty()).collect();
-            if files.is_empty() {
-                json!({"result": "No files found."})
-            } else {
-                json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
+    if which::which("rg").is_ok() {
+        let cmd = format!(
+            "rg --files {} {} {}",
+            escape_shell_arg(&format!("--glob={pattern}")),
+            escape_shell_arg("--glob=!node_modules"),
+            escape_shell_arg("--glob=!.git"),
+        );
+        match run_shell_async(cmd, cwd.to_path_buf()).await {
+            Ok(output) => {
+                let files: Vec<&str> = output.lines().take(30).filter(|l| !l.is_empty()).collect();
+                if files.is_empty() {
+                    json!({"result": "No files found."})
+                } else {
+                    json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
+                }
             }
+            Err(_) => json!({"result": "No files found."}),
         }
-        Err(_) => json!({"result": "No files found."}),
+    } else {
+        let pat_owned = pattern.to_string();
+        let cwd_owned = cwd.to_path_buf();
+        let files = tokio::task::spawn_blocking(move || find_files_native_fallback(&pat_owned, &cwd_owned))
+            .await
+            .unwrap_or_default();
+        if files.is_empty() {
+            json!({"result": "No files found."})
+        } else {
+            json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
+        }
     }
 }
 
@@ -4312,5 +4545,42 @@ mod tests {
         );
         let drift = format_shell_cwd_drift_note(Some(sub.to_str().unwrap()), dir.path());
         assert!(drift.contains("[cwd:") && drift.contains("nested_sub"), "got {drift:?}");
+    }
+
+    #[test]
+    fn truncated_outputs_rescue_buried_middle_errors_and_native_search_works_without_rg() {
+        // 1. An error buried right in the middle of a huge compiler/test log must
+        // survive truncation inside the structural signpost of both `trim_output`
+        // and `cap_tool_result`.
+        let mut log = String::new();
+        for i in 0..80 {
+            log.push_str(&format!("[BUILD {i:03}] compiling module_{i}.c with standard flags\n"));
+        }
+        log.push_str("src/parser.c:42:5: error: expected ';' before 'return'\n");
+        for i in 80..220 {
+            log.push_str(&format!("[BUILD {i:03}] note: cascading check pass on file_{i}.c\n"));
+        }
+        let trimmed = trim_output(&log, 2000);
+        assert!(
+            trimmed.contains("error: expected ';' before 'return'"),
+            "trim_output must rescue error buried in omitted middle: {trimmed}"
+        );
+        let capped = cap_tool_result(&log, 0.70);
+        assert!(
+            capped.contains("error: expected ';' before 'return'"),
+            "cap_tool_result must rescue error buried in omitted middle: {capped}"
+        );
+
+        // 2. Native `ignore`+`regex` fallbacks work with zero external `rg` binary.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/calc.py"), "def compute():\n    return 42\n").unwrap();
+        std::fs::write(dir.path().join("pkg/bin.dat"), [0u8, 1, 2, 3, 4]).unwrap();
+
+        let search_out = search_native_fallback("return 42", dir.path(), dir.path());
+        assert!(search_out.contains("pkg/calc.py") && search_out.contains("return 42"), "got {search_out:?}");
+
+        let found = find_files_native_fallback("**/*.py", dir.path());
+        assert_eq!(found, vec!["pkg/calc.py".to_string()]);
     }
 }
