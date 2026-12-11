@@ -950,6 +950,111 @@ fn reasoning_is_looping(reasoning: &str) -> bool {
         }
     }
 
+    // Pass D: non-verbatim paraphrase loops & RLVR self-doubt spirals
+    // ("Wait, ..." / "Actually, ..." / "Hmm, ..." spinning wheels without exact
+    // 120-byte repetition). Uses 3-word shingle overlap between the preceding
+    // ~1400 bytes and trailing ~1000 bytes plus backtracking-cue density.
+    reasoning_trigram_collapse(reasoning)
+}
+
+fn fnv1a_word_trigram(a: &[u8], b: &[u8], c: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut h = OFFSET;
+    for part in [a, b, c] {
+        for &byte in part {
+            h ^= byte.to_ascii_lowercase() as u64;
+            h = h.wrapping_mul(PRIME);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
+fn ascii_words(s: &str) -> Vec<&[u8]> {
+    let bytes = s.as_bytes();
+    let mut words = Vec::with_capacity(bytes.len() / 5);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i > start {
+            words.push(&bytes[start..i]);
+        }
+    }
+    words
+}
+
+fn reasoning_trigram_collapse(reasoning: &str) -> bool {
+    let n = reasoning.len();
+    if n < 2_400 {
+        return false;
+    }
+    let mut start = n - 2_400;
+    while start < n && !reasoning.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut mid = n - 1_000;
+    while mid < n && !reasoning.is_char_boundary(mid) {
+        mid += 1;
+    }
+    if mid <= start || mid >= n {
+        return false;
+    }
+    let prev = &reasoning[start..mid];
+    let recent = &reasoning[mid..n];
+    if !has_lexical_variety(recent.as_bytes()) || !has_distinct_ascii_alpha(recent.as_bytes(), 10) {
+        return false;
+    }
+    let prev_words = ascii_words(prev);
+    let recent_words = ascii_words(recent);
+    if prev_words.len() < 3 || recent_words.len() < 52 {
+        return false;
+    }
+    let mut prev_tris = std::collections::HashSet::with_capacity(prev_words.len());
+    for w in prev_words.windows(3) {
+        prev_tris.insert(fnv1a_word_trigram(w[0], w[1], w[2]));
+    }
+    let recent_total = recent_words.len() - 2;
+    let hits = recent_words
+        .windows(3)
+        .filter(|w| prev_tris.contains(&fnv1a_word_trigram(w[0], w[1], w[2])))
+        .count();
+    let overlap = hits as f64 / recent_total as f64;
+    if overlap >= 0.60 {
+        return true;
+    }
+    if overlap >= 0.25 {
+        let low = recent.to_ascii_lowercase();
+        const BACKTRACK_CUES: &[&str] = &[
+            "wait,",
+            "wait.",
+            "wait \u{2014}",
+            "wait -",
+            "actually,",
+            "hmm,",
+            "hmm.",
+            "hold on",
+            "let me check again",
+            "let me double check",
+            "let me double-check",
+            "let me reconsider",
+            "on second thought",
+        ];
+        let cue_count: usize = BACKTRACK_CUES
+            .iter()
+            .map(|cue| low.matches(cue).count())
+            .sum();
+        if cue_count >= 6 {
+            return true;
+        }
+    }
     false
 }
 
@@ -3232,6 +3337,80 @@ mod tests {
         assert!(
             !reasoning_is_looping(&with_dashes),
             "repeated divider punctuation must not false-trigger reasoning loop detector"
+        );
+    }
+
+    #[test]
+    fn reasoning_is_looping_pass_d_catches_non_verbatim_paraphrase_and_self_doubt_spirals() {
+        // 1. Paraphrase loop: varies wording slightly every turn so no 120-byte
+        // verbatim substring repeats 3x, yet word-trigram overlap exceeds 0.60.
+        let mut paraphrase = String::from(
+            "Initial setup: inspecting async task runner cancellation semantics across bounded concurrency workers. ",
+        );
+        for i in 0..16 {
+            paraphrase.push_str(&format!(
+                "Thought {i}: I need to wrap each worker coroutine inside a cleanup guard so pending tasks do not start when cancelled while active workers run cleanup. "
+            ));
+        }
+        assert!(paraphrase.len() >= 2400);
+        assert!(
+            reasoning_is_looping(&paraphrase),
+            "non-verbatim paraphrase loop must be caught by Pass D"
+        );
+
+        // 2. Self-doubt spinning-wheels spiral: moderate overlap + >=6 backtrack cues
+        // ("Wait,", "Actually,", "Hmm,", "Let me reconsider") in trailing 1000 bytes.
+        let mut self_doubt = String::new();
+        for i in 0..18 {
+            self_doubt.push_str(&format!(
+                "Step {i}: checking cache TTL expiration bucket layout with hash map and doubly linked list indices for eviction order {}. ",
+                i * 7
+            ));
+        }
+        self_doubt.push_str(
+            "Wait, maybe the cache TTL expiration bucket layout needs a tombstone map instead of linked list indices. \
+             Actually, let me reconsider whether the hash map and doubly linked list handle eviction order cleanly. \
+             Hmm, hold on — what if TTL expiration happens lazily during get? \
+             Wait, let me double check the bucket layout with a single hash map. \
+             Actually, on second thought the tombstone approach might complicate eviction order. \
+             Wait, let me check again whether doubly linked list indices work better for TTL expiration. \
+             Hmm, let me reconsider the whole tombstone map design from scratch again.",
+        );
+        assert!(self_doubt.len() >= 2400);
+        assert!(
+            reasoning_is_looping(&self_doubt),
+            "spinning-wheels self-doubt spiral must be caught by Pass D"
+        );
+
+        // 3. Productive varied reasoning with UTF-8 punctuation must NOT false-trigger.
+        let mut productive = String::new();
+        let topics = [
+            "lexing string escapes",
+            "parsing binary precedence",
+            "resolving module imports",
+            "checking lifetime bounds",
+            "lowering match arms",
+            "optimizing tail calls",
+            "emitting bytecode tables",
+            "verifying stack depth",
+            "formatting diagnostic spans",
+            "serializing metadata headers",
+            "validating config schemas",
+            "handling symlink traversal",
+            "flushing buffered pipes",
+            "reaping child processes",
+            "redacting credential tokens",
+            "indexing call graph edges",
+        ];
+        for (i, topic) in topics.iter().enumerate() {
+            productive.push_str(&format!(
+                "Phase {i} — analyzing {topic} in component_{i}.rs: confirm boundary conditions, verify allocator invariants, and update unit test suite_{i} accordingly. "
+            ));
+        }
+        assert!(productive.len() >= 2400);
+        assert!(
+            !reasoning_is_looping(&productive),
+            "varied productive reasoning must not false-trigger Pass D"
         );
     }
 
