@@ -279,6 +279,11 @@ pub struct TurnState {
     pub ran_check_since_last_edit: bool,
     /// Number of pre-completion verification nudges injected this turn (max 1).
     pub pre_completion_verify_nudges: u8,
+    /// Number of pre-completion workspace hygiene nudges injected this turn (max 1).
+    pub pre_completion_hygiene_nudges: u8,
+    /// Consecutive `new_str == old_str` no-op patch rejections; cleared on any
+    /// real file edit.
+    pub consecutive_noop_patches: u32,
     /// True once the one-shot 80% tool-call step-budget notice has been emitted.
     pub budget_warning_sent: bool,
     /// Consecutive non-zero shell runs with explicit error/traceback signatures
@@ -344,6 +349,8 @@ impl TurnState {
             edited_since_last_verify: false,
             ran_check_since_last_edit: false,
             pre_completion_verify_nudges: 0,
+            pre_completion_hygiene_nudges: 0,
+            consecutive_noop_patches: 0,
             budget_warning_sent: false,
             consecutive_script_failures_no_edit: 0,
             edited_files: Vec::new(),
@@ -393,6 +400,7 @@ impl TurnState {
         self.turns_without_workspace_edit = 0;
         self.stuck_recoveries_since_edit = 0;
         self.consecutive_script_failures_no_edit = 0;
+        self.consecutive_noop_patches = 0;
     }
 
     /// Record a non-workspace-writing `bash`/`run` execution outcome to detect

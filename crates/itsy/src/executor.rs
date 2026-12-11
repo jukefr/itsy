@@ -1251,31 +1251,32 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         };
         let trimmed = trim_output(&result.stdout, max_output);
         let red_note = format_output_redaction_note(result.redacted_count);
+        let placeholder_note = format_redaction_placeholder_hint(&command);
         let cwd_note = format_shell_cwd_drift_note(result.shell_cwd.as_deref(), cwd);
         if result.timed_out {
             return json!({
-                "result": format!("{}{red_note}", format_bash_timeout_output(&trimmed)),
+                "result": format!("{}{red_note}{placeholder_note}", format_bash_timeout_output(&trimmed)),
                 "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
                 "command": command,
             });
         }
         if let Some(err) = result.error {
             let body = if trimmed.is_empty() {
-                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`)")
+                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`){placeholder_note}")
             } else {
-                format!("{trimmed}{red_note}\n[shell error: {err} — shell restarted]")
+                format!("{trimmed}{red_note}{placeholder_note}\n[shell error: {err} — shell restarted]")
             };
             return json!({"result": body, "error": err, "command": command});
         }
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
             if result.exit_code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": format!("(no matches found){cwd_note}"), "command": command});
+                return json!({"result": format!("(no matches found){placeholder_note}{cwd_note}"), "command": command});
             }
             let body = if trimmed.is_empty() {
-                format!("(no output){cwd_note}")
+                format!("(no output){placeholder_note}{cwd_note}")
             } else {
-                format!("{trimmed}{red_note}{cwd_note}")
+                format!("{trimmed}{red_note}{placeholder_note}{cwd_note}")
             };
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
@@ -1288,7 +1289,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             return json!({"result": with_hint, "error": format!("Exit code {}", result.exit_code), "command": command});
         }
         return json!({
-            "result": if trimmed.is_empty() { format!("(no output){cwd_note}") } else { format!("{trimmed}{red_note}{cwd_note}") },
+            "result": if trimmed.is_empty() { format!("(no output){placeholder_note}{cwd_note}") } else { format!("{trimmed}{red_note}{placeholder_note}{cwd_note}") },
             "command": command
         });
     }
@@ -1303,13 +1304,14 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     if let Some(ref m) = marker {
         record_bash_mutations_async(m.0.clone(), cwd.to_path_buf(), Some(ctx.read_tracker)).await;
     }
+    let placeholder_note = format_redaction_placeholder_hint(&command);
     match output {
         Ok(combined) => {
             let (clean, red_count) = sanitize_tool_output_checked(&combined);
             let trimmed = trim_output(&clean, 4000);
             let red_note = format_output_redaction_note(red_count);
             json!({
-                "result": if trimmed.is_empty() { "(no output)".to_string() } else { format!("{trimmed}{red_note}") },
+                "result": if trimmed.is_empty() { format!("(no output){placeholder_note}") } else { format!("{trimmed}{red_note}{placeholder_note}") },
                 "command": command
             })
         }
@@ -1318,16 +1320,16 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             let trimmed = trim_output(&clean, 4000);
             let red_note = format_output_redaction_note(red_count);
             if code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": "(no matches found)", "command": command});
+                return json!({"result": format!("(no matches found){placeholder_note}"), "command": command});
             }
             if code == 124 {
                 return json!({
-                    "result": format!("{}{red_note}", format_bash_timeout_output(&trimmed)),
+                    "result": format!("{}{red_note}{placeholder_note}", format_bash_timeout_output(&trimmed)),
                     "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
                     "command": command,
                 });
             }
-            let body = format!("{trimmed}{red_note}");
+            let body = format!("{trimmed}{red_note}{placeholder_note}");
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
                 error_diagnosis,
@@ -1338,6 +1340,18 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             .await;
             json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
+    }
+}
+
+/// Emit a one-line warning ONLY when the model passes `itsy`'s own display
+/// redaction placeholder (`[REDACTED:...]`) back into a shell command or patch
+/// needle — that placeholder only exists in redacted display text, never in the
+/// actual file on disk.
+fn format_redaction_placeholder_hint(input: &str) -> &'static str {
+    if input.contains("[REDACTED:") {
+        "\n[itsy note: your input references itsy's display placeholder [REDACTED:...], which is not stored on disk. Match/replace the underlying secret by key name, prefix regex, or line number instead.]"
+    } else {
+        ""
     }
 }
 
@@ -2499,7 +2513,12 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
             .and_then(|c| c.file_state.get_original(&safe.full_path))
             .as_deref()
             == Some("");
-        return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite)});
+        let mut diag = diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite);
+        let red_hint = format_redaction_placeholder_hint(raw_old);
+        if !red_hint.is_empty() {
+            diag.push_str(red_hint);
+        }
+        return json!({"error": diag});
     }
     if count > 1 {
         let match_lines = find_match_lines(&content, &eff_old, 6);
@@ -2528,15 +2547,25 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
             .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
             .unwrap_or(1);
         let end_line = line_num + eff_old.bytes().filter(|&b| b == b'\n').count();
-        let snippet = format_numbered_window(&content, line_num, end_line, 2, 12);
+        let snippet = format_numbered_window(&content, line_num, end_line, 1, 6);
         let ctx_note = if snippet.is_empty() {
             String::new()
         } else {
             format!("\nCurrent content at line {line_num}:\n{snippet}")
         };
+        let can_overwrite = ctx
+            .and_then(|c| c.file_state.get_original(&safe.full_path))
+            .as_deref()
+            == Some("");
+        let total_lines = content.split('\n').count();
+        let overwrite_tip = if can_overwrite && total_lines <= 40 {
+            format!(" You can also overwrite this {total_lines}-line session-created file directly with write_file.")
+        } else {
+            String::new()
+        };
         return json!({
             "error": format!(
-                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Keep old_str minimal (3-5 lines around the specific lines to change) and provide the updated code in new_str.{ctx_note}"
+                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Modify the target line(s) in new_str and keep old_str minimal (2-5 lines around the change).{overwrite_tip}{ctx_note}"
             )
         });
     }
@@ -4820,5 +4849,31 @@ mod tests {
         let w2 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v2\n"}), dir.path(), &ctx).await;
         assert!(w2.get("error").is_none(), "re-overwriting newly created file must succeed: {w2}");
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn redaction_placeholder_in_patch_or_bash_emits_actionable_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(".env");
+        std::fs::write(&f, "AWS_SECRET_ACCESS_KEY=supersecretvalue123456\n").unwrap();
+        let r = exec_read_and_patch(
+            &json!({
+                "path": f.to_str().unwrap(),
+                "old_str": "AWS_SECRET_ACCESS_KEY=[REDACTED:env_value]",
+                "new_str": "AWS_SECRET_ACCESS_KEY=<your-key>"
+            }),
+            dir.path(),
+        )
+        .await;
+        let err = r["error"].as_str().expect("must error");
+        assert!(
+            err.contains("display placeholder [REDACTED:...]"),
+            "must explain why [REDACTED:...] failed to match on disk: {err}"
+        );
+        assert!(
+            format_redaction_placeholder_hint("sed 's/[REDACTED:env_value]/x/' .env")
+                .contains("not stored on disk")
+        );
+        assert_eq!(format_redaction_placeholder_hint("echo normal command"), "");
     }
 }

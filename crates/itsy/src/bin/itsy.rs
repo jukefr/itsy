@@ -487,6 +487,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
     } else {
         Some(itsy::verification::discover(&session.ro.cwd))
     };
+    let initial_git_head: Option<String> = {
+        let cwd_git = session.ro.cwd.clone();
+        tokio::task::spawn_blocking(move || itsy::verification::current_git_head(&cwd_git))
+            .await
+            .ok()
+            .flatten()
+    };
 
     // Cache the static `messages[0]` system prompt once per session and pin
     // query-dependent `<itsy:context>` onto this turn's user message index so
@@ -1235,10 +1242,26 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     let is_read_guard = err_str.contains("call read_file");
                     let is_noop_patch = err_str.contains("new_str is identical to old_str");
                     if is_noop_patch {
-                        // Gently raise temperature for 1 turn to break greedy
-                        // copy-attractor loops where small models echo old_str
-                        // verbatim into new_str twice in a row.
-                        state.set_recovery_temp(0.55, 1);
+                        state.consecutive_noop_patches += 1;
+                        // Escalate temperature to break greedy copy-attractor
+                        // loops where small models echo old_str verbatim into
+                        // new_str; on a 2nd consecutive no-op, also inject a
+                        // crisp steering nudge.
+                        if state.consecutive_noop_patches >= 2 {
+                            state.set_recovery_temp(0.75, 2);
+                            deferred_user_msgs.push(json!({
+                                "role": "user",
+                                "content": format!(
+                                    "[SYSTEM] Your last {} read_and_patch calls on {patch_file} passed identical old_str and new_str. \
+                                     Stop copying old_str verbatim — put ONLY the 2-4 lines around the change in old_str and write the ACTUAL modified code in new_str.",
+                                    state.consecutive_noop_patches
+                                )
+                            }));
+                        } else {
+                            state.set_recovery_temp(0.60, 1);
+                        }
+                    } else if result.get("error").is_none() {
+                        state.consecutive_noop_patches = 0;
                     }
                     let is_not_found = err_str.contains("not found") && name == "patch";
                     let patch_success = result.get("error").is_none() || is_read_guard;
@@ -1928,6 +1951,54 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         if let Some(GuardAction::Inject { ref message }) = text_streak_action {
             emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             continue;
+        }
+
+        // Deterministic pre-completion workspace hygiene gate: before accepting
+        // a final reply after mutating work, catch leftover git conflict
+        // markers, unfinished merges/rebases, or syntax errors in touched
+        // scripts/configs (including files written via bash).
+        if state.current_category.as_deref() != Some("respond")
+            && content_opt.is_some()
+            && state.had_mutating_call
+            && state.pre_completion_hygiene_nudges == 0
+            && state.tool_calls_this_turn < state.max_tool_calls
+        {
+            let edited_paths = session.shared.read().file_state.edited_paths();
+            let cwd_h = session.ro.cwd.clone();
+            let init_head = initial_git_head.clone();
+            let hygiene_issues = tokio::task::spawn_blocking(move || {
+                itsy::verification::check_workspace_hygiene(&cwd_h, init_head.as_deref(), &edited_paths)
+            })
+            .await
+            .unwrap_or_default();
+            if !hygiene_issues.is_empty() {
+                state.pre_completion_hygiene_nudges += 1;
+                emit_line(
+                    session,
+                    &format!(
+                        "  \x1b[33m⚠ pre-completion hygiene: {} issue(s) found — requesting fix before exit\x1b[0m",
+                        hygiene_issues.len()
+                    ),
+                );
+                let list = hygiene_issues
+                    .iter()
+                    .map(|s| format!("- {s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut locked = session.mutable.lock();
+                if let Some(ref content) = content_opt {
+                    locked
+                        .history
+                        .push(json!({"role": "assistant", "content": content}));
+                }
+                locked.history.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[SYSTEM] Pre-completion check found workspace issue(s) that must be fixed before finishing:\n{list}\nFix these issue(s) and verify cleanly before replying."
+                    ),
+                }));
+                continue;
+            }
         }
 
         // Deterministic pre-completion verification gate: when workspace code
