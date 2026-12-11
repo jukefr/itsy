@@ -1418,8 +1418,18 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             } else {
                                 String::new()
                             };
+                            let err_ctx = {
+                                let target_path = session.ro.cwd.join(&file_path);
+                                tokio::fs::read_to_string(&target_path)
+                                    .await
+                                    .ok()
+                                    .map(|src| itsy::governor::format_error_line_context(&src, &errors))
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("\n\n{s}"))
+                                    .unwrap_or_default()
+                            };
                             let fix_prompt = format!(
-                                "[AUTO-VALIDATE] The edit to {file_path} was saved, but syntax/compiler verification reported errors (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{test_hint}\n\nFix these errors directly. Do NOT rewrite the whole file or repeat the same approach that failed before.",
+                                "[AUTO-VALIDATE] The edit to {file_path} was saved, but syntax/compiler verification reported errors (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{err_ctx}{test_hint}\n\nFix these errors directly using read_and_patch. Do NOT rewrite the whole file or repeat the same approach that failed before.",
                                 errors.join("\n"),
                             );
                             deferred_user_msgs.push(json!({
@@ -1465,9 +1475,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             emit_line(session, &format!("  \x1b[33m◇ DECOMPOSE: {reason}\x1b[0m"));
                             emit_line(session, &format!("  \x1b[90m  Strategy: {kind}\x1b[0m"));
                             state.improvement_attempts.insert(file_path.clone(), 0);
+                            let err_ctx = {
+                                let s = itsy::governor::format_error_line_context(&file_content, &errors);
+                                if s.is_empty() { String::new() } else { format!("\n\n{s}") }
+                            };
                             deferred_user_msgs.push(json!({
                                 "role": "user",
-                                "content": format!("[DECOMPOSE] After {MAX_IMPROVE_ITERATIONS} failed fix attempts, changing strategy.\n\n{instruction}\n\nFile length: {lines} lines."),
+                                "content": format!("[DECOMPOSE] After {MAX_IMPROVE_ITERATIONS} failed fix attempts, changing strategy.\n\n{instruction}{err_ctx}\n\nFile length: {lines} lines."),
                             }));
                             // Avoid using the unused field by recording the
                             // governor's chosen strategy in the trace.
