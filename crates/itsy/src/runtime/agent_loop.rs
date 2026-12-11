@@ -308,6 +308,11 @@ pub struct TurnState {
     /// stagnation spirals (e.g. tweaking a digit or grep pattern 4+ times
     /// while getting identical output).
     pub recent_bash_steps: std::collections::VecDeque<(String, u64)>,
+    /// Digit-normalized base commands (with trailing `| grep`/`| head`/`| tail`
+    /// output filters stripped) for consecutive non-read-only bash calls without
+    /// workspace edits — catches re-running the same failing build/install command
+    /// 4+ times while only changing the trailing output filter.
+    pub recent_filter_pipe_bases: std::collections::VecDeque<String>,
     /// Digit-normalized bash command patterns banned after stagnation detection
     /// (4 consecutive near-identical commands with identical output) until a
     /// real workspace file edit occurs.
@@ -350,6 +355,7 @@ impl TurnState {
             recent_response_keys: std::collections::VecDeque::with_capacity(12),
             blocked_cycle_keys: HashSet::new(),
             recent_bash_steps: std::collections::VecDeque::with_capacity(8),
+            recent_filter_pipe_bases: std::collections::VecDeque::with_capacity(6),
             blocked_stagnant_patterns: Vec::new(),
         }
     }
@@ -378,6 +384,7 @@ impl TurnState {
         self.recent_response_keys.clear();
         self.blocked_cycle_keys.clear();
         self.recent_bash_steps.clear();
+        self.recent_filter_pipe_bases.clear();
         self.blocked_stagnant_patterns.clear();
         self.thinking_cooldown_turns = 0;
         self.consecutive_thinking_aborts = 0;
@@ -523,6 +530,149 @@ impl TurnState {
             "Permission denied",
         ];
         ERROR_MARKERS.iter().any(|m| output.contains(m))
+    }
+
+    /// Strip trailing read-only output-filter pipe stages (`| grep`, `| head`,
+    /// `| tail`, `| wc`, `| cut`, `| sed` without `-i`, `| awk`, `| sort`, `| uniq`)
+    /// from a single-line non-read-only shell command and return the normalized
+    /// underlying base command. Returns `None` when no filter pipe was present,
+    /// when the command uses heredocs/multiline scripts, or when the base
+    /// command itself is read-only.
+    pub fn strip_trailing_filter_pipes(cmd: &str) -> Option<String> {
+        if cmd.contains('\n') || cmd.contains("<<") {
+            return None;
+        }
+        // Split on top-level single `|` (not `||` and not inside quotes).
+        let bytes = cmd.as_bytes();
+        let mut pipe_positions: Vec<usize> = Vec::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            if b == b'|' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                    continue; // logical OR `||`
+                }
+                pipe_positions.push(i);
+            }
+            i += 1;
+        }
+        if pipe_positions.is_empty() {
+            return None;
+        }
+
+        const FILTER_CMDS: &[&str] = &[
+            "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "cut", "tr", "sort", "uniq",
+            "awk", "sed", "cat", "nl",
+        ];
+
+        let mut end = cmd.len();
+        let mut stripped = 0usize;
+        for &pos in pipe_positions.iter().rev() {
+            let seg = cmd[pos + 1..end].trim();
+            // Stop stripping if the trailing segment chains another command via `;` / `&&` / `||`.
+            if seg.contains(';') || seg.contains("&&") || seg.contains("||") || seg.contains('>') {
+                break;
+            }
+            let head = seg.split_whitespace().next().unwrap_or("");
+            if FILTER_CMDS.contains(&head) && !((head == "sed" || head == "awk") && seg.contains("-i"))
+            {
+                end = pos;
+                stripped += 1;
+            } else {
+                break;
+            }
+        }
+        if stripped == 0 {
+            return None;
+        }
+        let base = cmd[..end].trim();
+        if base.is_empty()
+            || crate::tools_impl::dedup::bash_is_read_only(&json!({"command": base}))
+        {
+            return None;
+        }
+        Some(normalize_bash_for_stagnation(base))
+    }
+
+    /// Detect when a non-read-only command piped through a filter (`| tail`,
+    /// `| head`, `| grep`) exited 0 ONLY because bash masked the upstream
+    /// command's failure, while the captured output clearly shows an error.
+    pub fn output_has_masked_pipe_failure(command: &str, output: &str) -> bool {
+        if Self::strip_trailing_filter_pipes(command).is_none() {
+            return false;
+        }
+        const PIPE_FAIL_MARKERS: &[&str] = &[
+            "ERROR:",
+            "subprocess-exited-with-error",
+            "Could not find a version",
+            "No matching distribution",
+            "Traceback (most recent call last)",
+            "ModuleNotFoundError:",
+            "ImportError:",
+            "SyntaxError:",
+            "error[E",
+            "error:",
+            "fatal:",
+            "FAILED",
+            "command not found",
+            "Permission denied",
+        ];
+        PIPE_FAIL_MARKERS.iter().any(|m| output.contains(m))
+    }
+
+    /// Track consecutive non-read-only `bash` calls that re-run the exact same
+    /// base command while only tweaking trailing output-filter pipes (`| grep`,
+    /// `| head`, `| tail`) without editing workspace files. Returns `Some(base)`
+    /// on the 4th consecutive repeat (clearing the window).
+    pub fn record_filter_pipe_base(&mut self, command: &str) -> Option<String> {
+        let Some(base) = Self::strip_trailing_filter_pipes(command) else {
+            self.recent_filter_pipe_bases.clear();
+            return None;
+        };
+        const WINDOW: usize = 4;
+        self.recent_filter_pipe_bases.push_back(base.clone());
+        while self.recent_filter_pipe_bases.len() > 6 {
+            self.recent_filter_pipe_bases.pop_front();
+        }
+        if self.recent_filter_pipe_bases.len() >= WINDOW {
+            let start = self.recent_filter_pipe_bases.len() - WINDOW;
+            if self.recent_filter_pipe_bases.iter().skip(start).all(|b| b == &base) {
+                self.recent_filter_pipe_bases.clear();
+                return Some(base);
+            }
+        }
+        None
     }
 
     /// Record a `bash` command and its sanitized output to detect near-duplicate
@@ -1824,5 +1974,42 @@ mod tests {
         assert!(!s.record_script_failure_no_edit(true));
         assert!(s.record_script_failure_no_edit(true), "4th consecutive failure without edit must fire");
         assert!(!s.record_script_failure_no_edit(true), "counter must reset after firing");
+    }
+
+    #[test]
+    fn filter_pipe_loop_and_masked_pipe_failure_detect_repeated_grep_tweaks() {
+        let mut s = fresh_state();
+        assert_eq!(
+            TurnState::strip_trailing_filter_pipes(
+                "cd /app && pip install foo 2>&1 | grep -E 'error|warn' | head -10"
+            )
+            .as_deref(),
+            Some("cd /app && pip install foo #>&#")
+        );
+        // Read-only base commands must NOT trigger filter-pipe loop detection.
+        assert!(TurnState::strip_trailing_filter_pipes("git log --oneline | grep fix | head -5").is_none());
+
+        // 4 consecutive runs of the same failing install with different grep/tail filters must trigger.
+        let cmds = [
+            "cd /app && pip install pkg 2>&1 | tail -5",
+            "cd /app && pip install pkg 2>&1 | grep -E 'error|Collecting' | head -20",
+            "cd /app && pip install pkg 2>&1 | grep -B3 'ImportError' | head -15",
+            "cd /app && pip install pkg 2>&1 | grep 'Preparing' | tail -10",
+        ];
+        for c in &cmds[..3] {
+            assert!(s.record_filter_pipe_base(c).is_none());
+        }
+        let caught = s.record_filter_pipe_base(cmds[3]);
+        assert!(caught.is_some(), "4th re-run with different filter pipes must fire");
+
+        // Masked pipe failure detects `pip install ... | tail -3` that exited 0 with error output.
+        assert!(TurnState::output_has_masked_pipe_failure(
+            "cd /app && pip install pkg 2>&1 | tail -3",
+            "ERROR: subprocess-exited-with-error"
+        ));
+        assert!(!TurnState::output_has_masked_pipe_failure(
+            "cd /app && pip install pkg 2>&1 | tail -3",
+            "Successfully installed pkg-1.0.0"
+        ));
     }
 }

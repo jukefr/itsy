@@ -1140,16 +1140,26 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     locked.total_mutating_calls += 1;
                     // Clear repeat counters for *other* bash commands ONLY when
                     // this command genuinely wrote/created workspace files or
-                    // dependencies (e.g. `cat > setup.py`, `mv`, `sed -i`), NOT
-                    // on revert/process-control commands (`git reset`, `git checkout`,
-                    // `git apply`) that can form mutating bash cycles.
-                    if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
+                    // dependencies (e.g. `cat > setup.py`, `mv`, `sed -i`) AND
+                    // did not mask an upstream failure through a filter pipe
+                    // (e.g. `pip install broken 2>&1 | tail -3` exiting 0 with
+                    // `ERROR: subprocess-exited-with-error`).
+                    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let out_str = result.get("result").and_then(|v| v.as_str()).unwrap_or("");
+                    let masked_pipe_fail = itsy::runtime::agent_loop::TurnState::output_has_masked_pipe_failure(
+                        cmd_str,
+                        out_str,
+                    );
+                    if itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
+                        && !masked_pipe_fail
+                    {
                         state.edited_since_last_verify = true;
                         state.ran_check_since_last_edit = false;
                         batch_wrote_workspace = true;
                         let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                         locked.reset_other_bash_loop_keys(&current_key);
                         state.recent_bash_steps.clear();
+                        state.recent_filter_pipe_bases.clear();
                         state.stuck_recoveries_since_edit = 0;
                         state.consecutive_script_failures_no_edit = 0;
                     }
@@ -1599,13 +1609,17 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         break;
                     }
                     let writes_ws = itsy::tools_impl::dedup::bash_writes_workspace_file(&args);
+                    let masked_pipe_fail = itsy::runtime::agent_loop::TurnState::output_has_masked_pipe_failure(
+                        command,
+                        &tool_content,
+                    );
                     // Only skip loop tracking on SUCCEEDING workspace-writing
-                    // commands (e.g. `sed -i`, `cat > file`). A FAILED command
-                    // like `pip install ...` exiting 1 did not make progress and
-                    // MUST count toward script-failure and stagnation guards.
-                    let succeeded_ws_write = writes_ws && raw_exit_code == 0;
+                    // commands (e.g. `sed -i`, `cat > file`) whose output did
+                    // not reveal a pipe-masked upstream failure.
+                    let succeeded_ws_write = writes_ws && raw_exit_code == 0 && !masked_pipe_fail;
                     if !succeeded_ws_write {
                         let is_hard_script_fail = raw_exit_code > 1
+                            || masked_pipe_fail
                             || (raw_exit_code == 1
                                 && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
                                     command,
@@ -1624,20 +1638,33 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             }));
                         }
                     }
-                    if name == "bash"
-                        && !succeeded_ws_write
-                        && state.record_bash_outcome(command, &tool_content)
-                    {
-                        emit_line(
-                            session,
-                            "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
-                        );
-                        state.set_recovery_temp(0.65, 2);
-                        state.thinking_cooldown_turns = 0;
-                        deferred_user_msgs.push(json!({
-                            "role": "user",
-                            "content": "[SYSTEM] Your last 4 bash commands were near-identical variations that all produced the exact same output without changing any workspace files. STOP tweaking the same command — step back, re-read the source code, command --help, or error output carefully to check your assumptions (working directory, file paths, flags, or input format), and take a genuinely different step.",
-                        }));
+                    if name == "bash" && !succeeded_ws_write {
+                        if state.record_bash_outcome(command, &tool_content) {
+                            emit_line(
+                                session,
+                                "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
+                            );
+                            state.set_recovery_temp(0.65, 2);
+                            state.thinking_cooldown_turns = 0;
+                            deferred_user_msgs.push(json!({
+                                "role": "user",
+                                "content": "[SYSTEM] Your last 4 bash commands were near-identical variations that all produced the exact same output without changing any workspace files. STOP tweaking the same command — step back, re-read the source code, command --help, or error output carefully to check your assumptions (working directory, file paths, flags, or input format), and take a genuinely different step.",
+                            }));
+                        } else if let Some(base_cmd) = state.record_filter_pipe_base(command) {
+                            emit_line(
+                                session,
+                                "  \x1b[33m⚠ filter-pipe loop: re-ran same command 4× with different output filters — injecting recovery directive\x1b[0m",
+                            );
+                            state.set_recovery_temp(0.65, 2);
+                            state.thinking_cooldown_turns = 0;
+                            let short_base: String = base_cmd.chars().take(100).collect();
+                            deferred_user_msgs.push(json!({
+                                "role": "user",
+                                "content": format!(
+                                    "[SYSTEM] You re-ran the same underlying command (`{short_base}`) 4 times in a row while only changing the trailing output filter (`| grep`/`| head`/`| tail`) without editing any workspace files. STOP re-running and re-grepping the same command — inspect its full error once without narrow grep filters, try a genuinely different tool/package/approach, or edit the relevant source file directly."
+                                ),
+                            }));
+                        }
                     }
                 }
             }
