@@ -59,6 +59,92 @@ pub fn first_n_lines(s: &str, n: usize) -> &str {
     s
 }
 
+/// Extract a compact structural symbol outline (line number + signature) from
+/// the omitted middle slice `omit_start..omit_end` of a large (>400-line) file
+/// so the model can jump directly to relevant `start_line..end_line` ranges
+/// without blind sequential reads or extra `grep` turns.
+fn extract_file_outline(
+    path: &str,
+    lines: &[&str],
+    omit_start: usize,
+    omit_end: usize,
+    max_entries: usize,
+) -> String {
+    if omit_start >= omit_end || omit_end > lines.len() || max_entries == 0 {
+        return String::new();
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let is_doc = matches!(ext.as_deref(), Some("md" | "markdown" | "txt" | "rst"));
+    let is_ini = matches!(ext.as_deref(), Some("toml" | "ini" | "cfg" | "conf"));
+
+    static CODE_SYM_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"^(?:\s{0,4}(?:async\s+)?def\s+\w+|\s{0,4}class\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+\w+|\s{0,2}func\s+(?:\([^)]*\)\s*)?\w+|type\s+\w+\s+(?:struct|interface)\b|module\s+[A-Z]\w*)",
+        )
+        .expect("valid regex literal")
+    });
+    static DOC_HEAD_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^#{1,3}\s+\S").expect("valid regex literal")
+    });
+    static INI_SEC_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^\[[A-Za-z0-9_.\-]+\]\s*$").expect("valid regex literal")
+    });
+
+    let mut matches: Vec<(usize, String)> = Vec::new();
+    for (offset, raw) in lines[omit_start..omit_end].iter().enumerate() {
+        let trimmed_end = raw.trim_end();
+        if trimmed_end.is_empty() || trimmed_end.len() > 240 {
+            continue;
+        }
+        let matched = if is_doc {
+            DOC_HEAD_RE.is_match(trimmed_end)
+        } else if is_ini {
+            INI_SEC_RE.is_match(trimmed_end)
+        } else {
+            CODE_SYM_RE.is_match(trimmed_end)
+        };
+        if matched {
+            let line_no = omit_start + offset + 1;
+            let clean = sanitize_tool_output(trimmed_end);
+            let compact: String = if clean.chars().count() > 76 {
+                let mut s: String = clean.chars().take(73).collect();
+                s.push_str("...");
+                s
+            } else {
+                clean
+            };
+            matches.push((line_no, compact));
+        }
+    }
+    if matches.is_empty() {
+        return String::new();
+    }
+
+    let total_syms = matches.len();
+    let selected: Vec<&(usize, String)> = if total_syms <= max_entries {
+        matches.iter().collect()
+    } else {
+        (0..max_entries)
+            .map(|i| {
+                let idx = (i * (total_syms - 1)) / (max_entries - 1).max(1);
+                &matches[idx]
+            })
+            .collect()
+    };
+
+    let mut out = String::new();
+    for (line_no, text) in selected {
+        out.push_str(&format!("\n  L{line_no:>4}: {text}"));
+    }
+    if total_syms > max_entries {
+        out.push_str(&format!("\n  ... ({} total symbols in omitted range)", total_syms));
+    }
+    out
+}
+
 /// Cap a tool result to a context-aware character limit.
 ///
 /// `context_ratio` is `last_prompt_tokens / detected_window` (0.0 = empty,
@@ -362,10 +448,18 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
                 .map(|(i, clean)| format!("{:>4}│ {clean}", tail_start + i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let outline = extract_file_outline(path, &lines, head_end, tail_start, 35);
+            let divider = if outline.is_empty() {
+                format!("... ({omitted} lines omitted) ...")
+            } else {
+                format!(
+                    "... ({omitted} lines omitted — symbols in omitted range; pass start_line/end_line to inspect):{outline}\n... (end of outline) ..."
+                )
+            };
             let note = format_file_redaction_note(&preview_redacted_lines);
             return json!({
                 "result": format!(
-                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n... ({omitted} lines omitted) ...\n{tail_part}{note}",
+                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n{divider}\n{tail_part}{note}",
                     tail_start + 1
                 )
             });
@@ -4567,5 +4661,25 @@ def run():
         let line4_count = hit.lines().filter(|l| l.contains(":4:") || l.contains("-4-")).count();
         assert_eq!(line3_count, 1, "overlapping -C 1 context must not duplicate line 3:\n{hit}");
         assert_eq!(line4_count, 1, "overlapping -C 1 context must not duplicate line 4:\n{hit}");
+    }
+
+    #[tokio::test]
+    async fn large_file_read_includes_symbol_outline() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big_mod.py");
+        let mut src = String::new();
+        for i in 1..=260 {
+            src.push_str(&format!("# filler line {i}\n"));
+        }
+        src.push_str("class TargetEngine:\n    def compute_hash(self, key):\n        return key\n");
+        for i in 1..=180 {
+            src.push_str(&format!("# tail filler {i}\n"));
+        }
+        std::fs::write(&big, &src).unwrap();
+        let res = exec_read_file(&json!({"path": "big_mod.py"}), dir.path()).await;
+        let text = res["result"].as_str().unwrap();
+        assert!(text.contains("symbols in omitted range"), "got {text}");
+        assert!(text.contains("L 261: class TargetEngine:"), "got {text}");
+        assert!(text.contains("L 262:     def compute_hash(self, key):"), "got {text}");
     }
 }
