@@ -188,6 +188,12 @@ class ItsyAgent(BaseInstalledAgent):
             "--set=features.clarifier=false",
             f"--set=max_tool_calls_per_turn={shlex.quote(max_tool_calls)}",
         ]
+        temp = os.environ.get("ITSY_TEMPERATURE", "").strip()
+        if temp:
+            flags.append(f"--set=temperature={shlex.quote(temp)}")
+        seed = os.environ.get("ITSY_SEED", "").strip()
+        if seed:
+            flags.append(f"--set=seed={shlex.quote(seed)}")
         timeout_prefix = (
             f"timeout -k 10 {trial_timeout} " if trial_timeout > 0 else ""
         )

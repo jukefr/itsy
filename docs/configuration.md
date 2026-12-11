@@ -18,6 +18,9 @@ provider = "ollama"
 name = "mimo-v2.6:latest"
 base_url = "http://localhost:11434/v1"
 timeout = 300
+# Optional deterministic sampling overrides (or pass `--set temperature=0 --set seed=42`):
+# temperature = 0.0
+# seed = 42
 
 [context]
 max_budget_pct = 70
