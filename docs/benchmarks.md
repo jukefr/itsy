@@ -6,7 +6,7 @@ No task-specific prompts, command workarounds, or per-task tuning are used.
 
 ## Test environment
 
-- Agent binary: static `itsy` (`x86_64-unknown-linux-musl`), compared across `v0.2.0`, `v0.2.7`, `v0.2.9`, `v0.2.12` (`1cba1e6`/`9da8cd2`), `v0.2.13` (`83f7446`), `v0.2.14` (`ef52036`, superseded), and `v0.2.15`
+- Agent binary: static `itsy` (`x86_64-unknown-linux-musl`), compared across `v0.2.0`, `v0.2.7`, `v0.2.9`, `v0.2.12` (`1cba1e6`/`9da8cd2`), `v0.2.13` (`83f7446`), `v0.2.14` (`ef52036`, superseded), `v0.2.15` (`48f9fca`, superseded), and `v0.2.16` (exact restoration of `v0.2.13`)
 - Model: `mimo-v2.6:latest` (9.0B Q4_K_M GGUF, 5.8 GiB VRAM)
 - Server: local Ollama (`OLLAMA_CONTEXT_LENGTH=32768`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `LLAMA_ARG_CACHE_RAM=0`)
 - Hardware: AMD Radeon RX 9070 / 9070 XT (16 GB VRAM, ROCm)
@@ -25,32 +25,32 @@ Runs 3 tasks x 1 attempt (120s per-trial cap) to catch runtime, tool, or protoco
 
 ## Release suite (5 difficulty tiers x 2 attempts)
 
-Runs 5 tasks spanning Easy to Hard x 2 attempts = 10 sequential trials (210s per-trial cap, 0 exceptions). Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.15/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.15/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.14/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.14/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/), and [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/).
+Runs 5 tasks spanning Easy to Hard x 2 attempts = 10 sequential trials (210s per-trial cap, 0 exceptions). Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.13/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.13/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.15/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.15/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.14/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.14/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-post-v0.2.11/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9/), [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.7/), and [`.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/`](../.agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.0/).
 
 For context, the table includes published scores from [`Doorman11991/smallcode`](https://github.com/Doorman11991/smallcode) (5 attempts per task on Terminal-Bench 2.0 using a 4x larger 35B MoE model, `Qwen3.6-35B-A3B` IQ2_XXS). Because the models, dataset revisions, and attempt counts differ, treat the reference column as directional context rather than an apples-to-apples comparison.
 
-| Task | Difficulty | `v0.2.9` (9B, 2x) | `v0.2.12` (9B, 2x) | `v0.2.13` (9B, 2x) | `v0.2.14` (superseded) | `v0.2.15` (9B, 2x) | `v0.2.15` trial times | `smallcode` ref (35B, 5x) |
+| Task | Difficulty | `v0.2.9` (9B, 2x) | `v0.2.12` (9B, 2x) | `v0.2.14` (superseded) | `v0.2.15` (superseded) | `v0.2.13` / `v0.2.16` (9B, 2x) | `v0.2.13` trial times | `smallcode` ref (35B, 5x) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `fix-git` | Easy | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 1/2 (50%) | 39.4s fail (1/2), 56.8s pass | 4/5 (80%) |
-| `git-leak-recovery` | Easy-Medium | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 1/2 (50%) | **2/2 (100%)** | 12.0s pass, 77.2s pass | 5/5 (100%) |
-| `pypi-server` | Medium | 1/2 (50%) | **2/2 (100%)** | **2/2 (100%)** | 0/2 (0%) | 1/2 (50%) | 188.7s fail, 78.5s pass | 5/5 (100%) |
+| `fix-git` | Easy | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 1/2 (50%) | **2/2 (100%)** | 68.8s pass, 21.8s pass | 4/5 (80%) |
+| `git-leak-recovery` | Easy-Medium | **2/2 (100%)** | **2/2 (100%)** | 1/2 (50%) | **2/2 (100%)** | **2/2 (100%)** | 18.6s pass, 32.4s pass | 5/5 (100%) |
+| `pypi-server` | Medium | 1/2 (50%) | **2/2 (100%)** | 0/2 (0%) | 1/2 (50%) | **2/2 (100%)** | 38.3s pass, 99.8s pass | 5/5 (100%) |
 | `cobol-modernization` | Medium-Hard | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 0/2 (0%) | 210.1s timeout, 210.1s timeout | 4/5 (80%) |
-| `kv-store-grpc` | Hard | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 32.5s pass, 27.3s pass | 2/5 (40%) |
-| **Overall** | | **7/10, Pass@2 80%** (15m 44s) | **8/10, Pass@2 80%** (17m 04s) | **8/10, Pass@2 80%** (16m 00s) | **5/10, Pass@2 60%** (28m 51s) | **6/10, Pass@2 80%** (18m 35s) | **0 exceptions, 0 non-COBOL timeouts** | **20/25 (80.0%)** |
+| `kv-store-grpc` | Hard | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | **2/2 (100%)** | 60.7s pass, 31.6s pass | 2/5 (40%) |
+| **Overall** | | **7/10, Pass@2 80%** (15m 44s) | **8/10, Pass@2 80%** (17m 04s) | **5/10, Pass@2 60%** (28m 51s) | **6/10, Pass@2 80%** (18m 35s) | **8/10, Pass@2 80%** (16m 00s) | **0 exceptions, 0 non-COBOL warnings** | **20/25 (80.0%)** |
 
-An apples-to-apples audit of 210s Release Suite runs showed `v0.2.14` introduced a real regression: four pre-`v0.2.14` runs (`v0.2.9` through `v0.2.13`) solved 31/32 (96.9%) non-COBOL trials with zero non-COBOL timeouts (plus a second 8-trial `v0.2.13` probe at 7/8, 15/16 combined), whereas six `v0.2.14` branch runs dropped to 34/48 (70.8%, Fisher exact `p = 0.0031`) with +27% tool calls and 3–5x higher loop/thinking warning churn. `v0.2.15` restores the proven `v0.2.13` core prompt, 14-tool `plan` schema, output trimming, compaction, thinking detector, and loop guards while keeping only the surgical, zero-churn improvements from `v0.2.14`, cutting Release Suite runtime back down by 36% (`28m 51s` to `18m 35s`), restoring Pass@2 to 80%, and eliminating non-COBOL timeouts (`0/8`).
+An apples-to-apples audit of 210s Release Suite runs showed every release branch after `v0.2.13` regressed relative to `v0.2.13`. Four pre-`v0.2.14` runs (`v0.2.9` through `v0.2.13`) solved 31/32 (96.9%) non-COBOL trials with zero non-COBOL timeouts, and a follow-up 8-trial probe on `v0.2.13` (`83f7446`) added 7/8 (`15/16` = 93.8% combined, 4/4 on `pypi-server`, 0 non-COBOL timeouts). By contrast, `v0.2.14` dropped to 5/10 (28m 51s, 34/48 = 70.8% across six branch runs, Fisher exact `p = 0.0031`), `v0.2.15` scored 6/10 (18m 35s), and a `v0.2.16-rc` branch combining solo-tested candidates scored 4/10 (23m 45s, 0/2 on `kv-store-grpc`, 27 non-COBOL warnings). `v0.2.16` restores the exact `v0.2.13` (`83f7446`) source tree, prompts, and tool schemas, superseding both `v0.2.14` and `v0.2.15`.
 
-## Tier-1 host micro-bench (`v0.2.12` to `v0.2.15`)
+## Tier-1 host micro-bench (`v0.2.12` to `v0.2.16`)
 
 To track edit accuracy and per-call latency without container overhead, `itsy` also runs a 6-task containerless host micro-benchmark ([`micro_bench.py`](../.agents/skills/fast-eval-loop/scripts/micro_bench.py), 23 assertions):
 
 | Version | Tasks | Assertions | Wall clock | Tool calls | Wasted calls |
 | --- | --- | --- | --- | --- | --- |
 | `v0.2.12` | 6/6 | 23/23 | 104.2s | 48 | 0 |
-| `v0.2.13` (`83f7446`, warm) | 6/6 | 23/23 | 78.1s | 50 | 2 |
-| `v0.2.15` | **6/6** | **23/23** | **84.3s** | **40 (-20%)** | **0 (-2)** |
+| `v0.2.13` / `v0.2.16` (`83f7446`, warm) | **6/6** | **23/23** | **78.1s** | **50** | **2** |
+| `v0.2.15` (superseded) | 6/6 | 23/23 | 84.3s | 40 | 0 |
 
-KV-cache stabilization in `v0.2.13` cut average tool-call latency by 24%, and the `read_and_patch` upgrades kept in `v0.2.15` cut `multi_hunk_patch` from 30.5s / 17 calls / 2 waste down to 17.9s / 7 calls / 0 waste.
+KV-cache stabilization in `v0.2.13` cut Tier-1 wall clock by 25% (`104.2s` to `78.1s`). Although `v0.2.15` reduced tool calls on the host micro-bench, it degraded Release Suite accuracy to 6/10, so `v0.2.16` ships the exact `v0.2.13` binary.
 
 ## Full 89-task Terminal-Bench 2.1 sweep and timeout escalations
 
@@ -74,10 +74,11 @@ Across all 10 trials in `tb21-release-post-v0.2.11` and `tb21-release-v0.2.9`, t
 - `cobol-modernization` (0/2): `mimo-v2.6` compiles and runs GnuCOBOL and inspects the binary `.DAT` layout, but does not finish a byte-identical Python port even when given a 600s timeout.
 - Run-to-run variance: a 9B model has substantial sampling variance on small suites and single-attempt slices. On the `1cba1e6` binary that scored 8/10 (2/2 on `fix-git`, `git-leak-recovery`, `pypi-server`, and `kv-store-grpc`) on the release suite, two 3-task fast runs at 120s landed at 2/3 (5m 26s, `pypi-server` timeout) and 1/3 (4m 12s, `fix-git` picked the wrong dangling commit and `pypi-server` timed out), while `d36ba6c` scored 3/3 in 3m 06s and the final review commit (`9da8cd2`) scored 3/3 in 2m 45s (0 exceptions). A 13-task final re-check across the three non-`code-debug` suites on `1cba1e6` at 300s passed 4/13 (`log-summary-date-ranges`, `nginx-request-logging`, `modernize-scientific-stack`, `portfolio-optimization`) with 0 exceptions.
 
-## Changes in `v0.2.13` to `v0.2.15`
+## Changes in `v0.2.13` to `v0.2.16`
 
 - **`v0.2.13` (KV-cache stabilization):** Started Direct mode (`>16k`) directly on the compact 14-tool `plan` schema from Call #1, cached static `messages[0]` per session with workspace bootstrap and capped `AGENTS.md`/`CLAUDE.md` instructions, pinned per-turn `<itsy:context>` by user-message index, disabled the default LLM clarifier, skipped background LLM auto-titling on local endpoints, and consolidated workspace-aware post-edit verification (`itsy.rs`, `prompts.rs`, `governor.rs`, `verification.rs`).
-- **`v0.2.15` (reverted `v0.2.14` regression while keeping surgical wins):** Reverted the high-churn `v0.2.14` changes that degraded 210s Release Suite stability (Turn-1 prompt/schema mutations, head-shrinking output truncation, Pass D trigram thinking interrupts, 45s SSE stall aborts, compaction/CWD-drift changes, and stacked mid-turn loop nudges). Kept only the isolated, zero-churn improvements: `read_and_patch` post-edit snippets, mismatch diagnostic windows, multi-match previews, exact byte-span indent-resilient matching, and scratch temp overwrites (`executor.rs`, `file_state.rs`); deterministic lossless local JSON tool-arg repair (`repair.rs`, `api.rs`, `itsy.rs`); native `ignore` + `regex` fallback for `search` and `find_files` (`executor.rs`); PATH-filtered verification prompt blocks and `unittest`/`cd` matching (`verification.rs`); `git -C` read-only detection (`dedup.rs`); and TOML/shell syntax checks with error-line context windows in auto-validate (`governor.rs`).
+- **`v0.2.14` and `v0.2.15` (superseded):** Experimental agent harness changes (`v0.2.14` at 5/10, `v0.2.15` partial revert at 6/10, and a follow-up `v0.2.16-rc` branch at 4/10) regressed against `v0.2.13` on the 210s Release Suite.
+- **`v0.2.16` (restoration of `v0.2.13`):** Restored the exact `v0.2.13` (`83f7446`) runtime, tools, prompts, configuration docs, and Harbor benchmark adapter while preserving the archived Release Suite baselines in git history.
 
 ## Changes in `v0.2.12` (`1fbc32e`..`9da8cd2`)
 

@@ -1,0 +1,53 @@
+{
+    "schema_version": 1,
+    "id": "61631c7a-5eda-4cc9-a0f6-619be59696f2",
+    "started_at": "2026-12-11T11:17:28.225668",
+    "updated_at": "2026-12-11T11:33:29.018825",
+    "finished_at": "2026-12-11T11:33:29.018825",
+    "n_total_trials": 10,
+    "stats": {
+        "n_completed_trials": 10,
+        "n_errored_trials": 0,
+        "n_running_trials": 0,
+        "n_pending_trials": 0,
+        "n_cancelled_trials": 0,
+        "n_retries": 0,
+        "evals": {
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-code-debug": {
+                "n_trials": 10,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.8
+                    }
+                ],
+                "pass_at_k": {
+                    "2": 0.8
+                },
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "kv-store-grpc__ser2sQ6",
+                            "pypi-server__gAFU9KK",
+                            "fix-git__ewX4vAH",
+                            "git-leak-recovery__xMeduZk",
+                            "kv-store-grpc__5bvhkTg",
+                            "pypi-server__qQvRfiD",
+                            "fix-git__N7Fwdbd",
+                            "git-leak-recovery__mSXoZVZ"
+                        ],
+                        "0.0": [
+                            "cobol-modernization__NTT7c2H",
+                            "cobol-modernization__FDhiqMf"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}
