@@ -279,6 +279,8 @@ pub struct TurnState {
     pub ran_check_since_last_edit: bool,
     /// Number of pre-completion verification nudges injected this turn (max 1).
     pub pre_completion_verify_nudges: u8,
+    /// True once the one-shot 80% tool-call step-budget notice has been emitted.
+    pub budget_warning_sent: bool,
     /// Consecutive non-zero shell runs with explicit error/traceback signatures
     /// (including exit-code 1 script/compiler failures) without any workspace
     /// file edit in between.
@@ -337,6 +339,7 @@ impl TurnState {
             edited_since_last_verify: false,
             ran_check_since_last_edit: false,
             pre_completion_verify_nudges: 0,
+            budget_warning_sent: false,
             consecutive_script_failures_no_edit: 0,
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),

@@ -1264,26 +1264,24 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     }
                 }
 
-                // Add the tool result to history (capped). Fall back to `error`
-                // whenever `result` is absent or empty so the model never sees
-                // a blank tool reply on shell/tool failure.
+                // Add the tool result to history (capped), always surfacing
+                // non-zero shell exit codes / tool errors even when stdout is
+                // non-empty or `"(no output)"` so the model never mistakes a
+                // failing/timed-out command for success.
+                let tool_err_str = result.get("error").and_then(|v| v.as_str());
                 let tool_content = result
                     .get("result")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .or_else(|| {
-                        result
-                            .get("error")
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
+                    .or_else(|| tool_err_str.map(String::from))
                     .unwrap_or_default();
                 let context_ratio = {
                     let window = itsy::settings::get().detected_window as f32;
                     if window > 0.0 { state.last_prompt_tokens as f32 / window } else { 0.0 }
                 };
-                let capped = itsy::executor::cap_tool_result(&tool_content, context_ratio);
+                let capped_body = itsy::executor::cap_tool_result(&tool_content, context_ratio);
+                let capped = itsy::executor::format_tool_reply_with_error(&capped_body, tool_err_str);
                 session.mutable.lock().history.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
@@ -1659,6 +1657,28 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     }
                 }
                 locked.history.extend(deferred_user_msgs);
+            }
+            // One-shot step-budget notice at 80% of `max_tool_calls` (zero
+            // overhead on turns under 80%, prevents abrupt limit hits mid-debug).
+            if !state.budget_warning_sent
+                && state.max_tool_calls >= 10
+                && state.tool_calls_this_turn.saturating_mul(5) >= state.max_tool_calls.saturating_mul(4)
+                && state.tool_calls_this_turn < state.max_tool_calls
+            {
+                state.budget_warning_sent = true;
+                let used = state.tool_calls_this_turn;
+                let max = state.max_tool_calls;
+                let rem = max.saturating_sub(used);
+                emit_line(
+                    session,
+                    &format!("  \x1b[33m⚠ budget notice: {used}/{max} tool calls used ({rem} remaining)\x1b[0m"),
+                );
+                session.mutable.lock().history.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "[SYSTEM] Tool-call budget notice: you have used {used}/{max} tool calls this turn ({rem} remaining). Prioritize applying your concrete workspace fix and running a final verification check before the limit is reached."
+                    ),
+                }));
             }
             // Reset the text-only streak counter whenever a tool-call batch fires.
             state.per_turn_repeats.insert("__text_only_streak".into(), 0);

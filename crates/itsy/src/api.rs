@@ -256,8 +256,10 @@ impl ItsyApi {
                             .pointer("/function/arguments")
                             .and_then(|v| v.as_str())
                             .unwrap_or("{}");
-                        let args: Value =
-                            serde_json::from_str(args_str).unwrap_or_else(|_| serde_json::json!({}));
+                        let args: Value = serde_json::from_str(args_str)
+                            .ok()
+                            .or_else(|| crate::runtime::features::repair::try_repair_json_locally(args_str))
+                            .unwrap_or_else(|| serde_json::json!({}));
 
                         self.emit(AgentEvent::ToolStart { name: name.clone(), args: args.clone() });
                         let tool_start = std::time::Instant::now();
@@ -284,12 +286,15 @@ impl ItsyApi {
                         }
 
                         let tool_err = tool_result.get("error").and_then(|e| e.as_str()).map(String::from);
-                        let tool_text = tool_result
+                        let tool_body = tool_result
                             .get("result")
                             .and_then(|r| r.as_str())
+                            .filter(|s| !s.is_empty())
                             .map(String::from)
                             .or_else(|| tool_err.clone())
                             .unwrap_or_else(|| tool_result.to_string());
+                        let tool_text =
+                            crate::executor::format_tool_reply_with_error(&tool_body, tool_err.as_deref());
 
                         result.tool_calls.push(serde_json::json!({
                             "name": name,

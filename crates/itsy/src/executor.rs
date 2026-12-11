@@ -107,6 +107,119 @@ fn compress_terminal_noise(s: &str) -> String {
     out.join("\n")
 }
 
+/// Format the final `role: "tool"` text sent to the model by ensuring a
+/// non-empty `error` (such as `"Exit code 1"`, `"Exit code 124"`, or
+/// `"Timed out (killed after 30s)"`) is never silently swallowed when `result`
+/// also contains stdout or `"(no output)"`.
+pub fn format_tool_reply_with_error(capped_result: &str, error: Option<&str>) -> String {
+    let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) else {
+        return capped_result.to_string();
+    };
+    if capped_result.is_empty() {
+        return err.to_string();
+    }
+    if capped_result.contains(err) || capped_result.starts_with("Refused:") {
+        return capped_result.to_string();
+    }
+    if let Some(code_str) = err
+        .strip_prefix("Exit code ")
+        .or_else(|| err.strip_prefix("Exit "))
+    {
+        if let Ok(code) = code_str.trim().parse::<i32>() {
+            return format!("{capped_result}\n[exit code: {code}]");
+        }
+    }
+    format!("{capped_result}\n[error: {err}]")
+}
+
+/// Extract a compact structural symbol outline (line number + signature) from
+/// the omitted middle slice `omit_start..omit_end` of a large (>400-line) file
+/// so the model can jump directly to relevant `start_line..end_line` ranges
+/// without blind sequential reads or extra `grep` turns.
+fn extract_file_outline(
+    path: &str,
+    lines: &[&str],
+    omit_start: usize,
+    omit_end: usize,
+    max_entries: usize,
+) -> String {
+    if omit_start >= omit_end || omit_end > lines.len() || max_entries == 0 {
+        return String::new();
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let is_doc = matches!(ext.as_deref(), Some("md" | "markdown" | "txt" | "rst"));
+    let is_ini = matches!(ext.as_deref(), Some("toml" | "ini" | "cfg" | "conf"));
+
+    static CODE_SYM_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"^(?:\s{0,4}(?:async\s+)?def\s+\w+|\s{0,4}class\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+\w+|\s{0,2}func\s+(?:\([^)]*\)\s*)?\w+|type\s+\w+\s+(?:struct|interface)\b|module\s+[A-Z]\w*)",
+        )
+        .expect("valid regex literal")
+    });
+    static DOC_HEAD_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^#{1,3}\s+\S").expect("valid regex literal")
+    });
+    static INI_SEC_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^\[[A-Za-z0-9_.\-]+\]\s*$").expect("valid regex literal")
+    });
+
+    let mut matches: Vec<(usize, String)> = Vec::new();
+    for (offset, raw) in lines[omit_start..omit_end].iter().enumerate() {
+        let trimmed_end = raw.trim_end();
+        if trimmed_end.is_empty() || trimmed_end.len() > 240 {
+            continue;
+        }
+        let matched = if is_doc {
+            DOC_HEAD_RE.is_match(trimmed_end)
+        } else if is_ini {
+            INI_SEC_RE.is_match(trimmed_end)
+        } else {
+            CODE_SYM_RE.is_match(trimmed_end)
+        };
+        if matched {
+            let line_no = omit_start + offset + 1;
+            let clean = sanitize_tool_output(trimmed_end);
+            let compact: String = if clean.chars().count() > 76 {
+                let mut s: String = clean.chars().take(73).collect();
+                s.push_str("...");
+                s
+            } else {
+                clean
+            };
+            matches.push((line_no, compact));
+        }
+    }
+    if matches.is_empty() {
+        return String::new();
+    }
+
+    // Uniformly sample across the omitted range when there are more symbols
+    // than `max_entries` so late-file symbols stay visible too.
+    let total_syms = matches.len();
+    let selected: Vec<&(usize, String)> = if total_syms <= max_entries {
+        matches.iter().collect()
+    } else {
+        (0..max_entries)
+            .map(|i| {
+                let idx = (i * (total_syms - 1)) / (max_entries - 1).max(1);
+                &matches[idx]
+            })
+            .collect()
+    };
+
+    let mut out = String::new();
+    for (line_no, text) in selected {
+        out.push_str(&format!("\n  L{line_no:>4}: {text}"));
+    }
+    if total_syms > max_entries {
+        out.push_str(&format!("\n  ... ({} total symbols in omitted range)", total_syms));
+    }
+    out
+}
+
 /// Cap a tool result to a context-aware character limit using line-aligned
 /// head + tail truncation (favoring the tail where tracebacks, compiler errors,
 /// and test summaries appear) so critical failure signals are never lost.
@@ -416,10 +529,18 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
                 .map(|(i, clean)| format!("{:>4}│ {clean}", tail_start + i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let outline = extract_file_outline(path, &lines, head_end, tail_start, 35);
+            let divider = if outline.is_empty() {
+                format!("... ({omitted} lines omitted) ...")
+            } else {
+                format!(
+                    "... ({omitted} lines omitted — symbols in omitted range; pass start_line/end_line to inspect):{outline}\n... (end of outline) ..."
+                )
+            };
             let note = format_file_redaction_note(&preview_redacted_lines);
             return json!({
                 "result": format!(
-                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n... ({omitted} lines omitted) ...\n{tail_part}{note}",
+                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n{divider}\n{tail_part}{note}",
                     tail_start + 1
                 )
             });
@@ -4120,5 +4241,48 @@ mod tests {
             "external scratch file in temp dir should allow overwrite: {scratch_ok:?}"
         );
         assert_eq!(std::fs::read_to_string(&scratch_file).unwrap(), "print(2)\n");
+    }
+
+    #[tokio::test]
+    async fn large_file_read_includes_symbol_outline_and_tool_reply_preserves_exit_code() {
+        // 1. Large (>400-line) source file exposes symbol outline in omitted middle range.
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big_mod.py");
+        let mut src = String::new();
+        for i in 1..=260 {
+            src.push_str(&format!("# filler line {i}\n"));
+        }
+        src.push_str("class TargetEngine:\n    def compute_hash(self, key):\n        return key\n");
+        for i in 1..=180 {
+            src.push_str(&format!("# tail filler {i}\n"));
+        }
+        std::fs::write(&big, &src).unwrap();
+        let res = exec_read_file(&json!({"path": "big_mod.py"}), dir.path()).await;
+        let text = res["result"].as_str().unwrap();
+        assert!(text.contains("symbols in omitted range"), "got {text}");
+        assert!(text.contains("L 261: class TargetEngine:"), "got {text}");
+        assert!(text.contains("L 262:     def compute_hash(self, key):"), "got {text}");
+
+        // 2. format_tool_reply_with_error surfaces hidden exit codes & errors cleanly.
+        assert_eq!(
+            format_tool_reply_with_error("(no output)", Some("Exit code 1")),
+            "(no output)\n[exit code: 1]"
+        );
+        assert_eq!(
+            format_tool_reply_with_error("Task started.", Some("Exit code 124")),
+            "Task started.\n[exit code: 124]"
+        );
+        assert_eq!(
+            format_tool_reply_with_error("all ok", None),
+            "all ok"
+        );
+        assert_eq!(
+            format_tool_reply_with_error("Refused: blocking server", Some("Blocking command detected")),
+            "Refused: blocking server"
+        );
+        assert_eq!(
+            format_tool_reply_with_error("", Some("File not found: x.py")),
+            "File not found: x.py"
+        );
     }
 }
