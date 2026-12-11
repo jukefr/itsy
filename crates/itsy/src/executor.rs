@@ -754,8 +754,13 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     }
     ctx.read_tracker.record_write(&safe.full_path, cwd);
     get_read_tracker().record_write(&safe.full_path, cwd);
-    ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
-    get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
+    if existing_before.is_none() {
+        ctx.file_state.record_created(&safe.full_path, content);
+        get_file_state_tracker().record_created(&safe.full_path, content);
+    } else {
+        ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
+        get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
+    }
     let lines = content.split('\n').count();
     if existing_before.is_some() {
         json!({
@@ -2097,6 +2102,69 @@ fn find_unique_indent_shifted_match<'a>(
     found.map(|(s, e, shift)| (&content[s..e], shift))
 }
 
+/// Shortest leading horizontal whitespace (`' '` / `'\t'`) among all non-empty
+/// lines in `s`, or `None` if `s` has no non-empty lines.
+fn min_non_empty_indent(s: &str) -> Option<&str> {
+    let mut best: Option<&str> = None;
+    for line in s.split('\n') {
+        let body = line.strip_suffix('\r').unwrap_or(line);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let ws_len = body
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let ws = &body[..ws_len];
+        best = match best {
+            None => Some(ws),
+            Some(prev) if ws.len() < prev.len() => Some(ws),
+            Some(prev) => Some(prev),
+        };
+    }
+    best
+}
+
+/// True when `a` and `b` have the exact same sequence of trimmed non-empty
+/// lines (meaning the patch is purely changing indentation/whitespace).
+fn trimmed_non_empty_lines_equal(a: &str, b: &str) -> bool {
+    let mut ia = a.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    let mut ib = b.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return true,
+            (Some(la), Some(lb)) if la == lb => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Guard against applying `IndentShift` when `new_str` already carries a
+/// different base indent (which would double-shift it and allow runaway
+/// repeated patches), when the edit is a pure re-indentation, or when
+/// `Remove(extra)` cannot strip `extra` cleanly from every non-empty line.
+fn can_apply_indent_shift(old: &str, new: &str, shift: &IndentShift) -> bool {
+    if trimmed_non_empty_lines_equal(old, new) {
+        return false;
+    }
+    let Some(new_min) = min_non_empty_indent(new) else {
+        return true;
+    };
+    if min_non_empty_indent(old) != Some(new_min) {
+        return false;
+    }
+    if let IndentShift::Remove(extra) = shift {
+        let all_have_prefix = new.split('\n').all(|line| {
+            let body = line.strip_suffix('\r').unwrap_or(line);
+            body.trim().is_empty() || body.starts_with(extra.as_str())
+        });
+        if !all_have_prefix {
+            return false;
+        }
+    }
+    true
+}
+
 /// Find the 1-indexed starting line numbers of up to `limit` occurrences of
 /// `needle` in `content`.
 fn find_match_lines(content: &str, needle: &str, limit: usize) -> Vec<usize> {
@@ -2146,38 +2214,72 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
         let win_len = old_lines.len().min(file_lines.len());
         let mut best_start = 0usize;
         let mut best_score = 0usize;
+        let mut best_non_empty_hits = 0usize;
         for start in 0..=file_lines.len().saturating_sub(win_len) {
             let mut score = 0usize;
+            let mut non_empty_hits = 0usize;
             for j in 0..win_len {
                 let fl = file_lines[start + j];
                 let ol = old_lines[j];
-                if fl == ol {
+                let ol_t = ol.trim();
+                let fl_t = fl.trim();
+                if ol_t.is_empty() && fl_t.is_empty() {
+                    // Blank-line agreement is a weak tie-breaker only; never
+                    // let empty lines fabricate a false match on unrelated text.
+                    score += 1;
+                } else if !ol_t.is_empty() && fl == ol {
                     score += 4;
-                } else if fl.trim() == ol.trim() && !ol.trim().is_empty() {
+                    non_empty_hits += 1;
+                } else if !ol_t.is_empty() && fl_t == ol_t {
                     score += 3;
-                } else if !ol.trim().is_empty()
-                    && !fl.trim().is_empty()
-                    && (fl.contains(ol.trim()) || ol.contains(fl.trim()))
+                    non_empty_hits += 1;
+                } else if !ol_t.is_empty()
+                    && !fl_t.is_empty()
+                    && (fl.contains(ol_t) || ol.contains(fl_t))
                 {
                     score += 1;
+                    non_empty_hits += 1;
                 }
             }
-            if score > best_score {
+            if non_empty_hits > 0
+                && (score > best_score
+                    || (score == best_score && non_empty_hits > best_non_empty_hits))
+            {
                 best_score = score;
                 best_start = start;
+                best_non_empty_hits = non_empty_hits;
             }
         }
-        // Require a real match signal (`>= 3`, or `>= 1` on single-line needles
-        // with substantial overlap) so stray substring hits like `"re"` inside
-        // `"return"` don't point at an unrelated line.
+        // Require a real non-empty match signal (`>= 3`, or `>= 1` on single-line
+        // needles with substantial overlap) so blank lines or stray short tokens
+        // never point at an unrelated line.
         let min_score = if win_len == 1 { 1 } else { 3 };
         let strong_single = win_len > 1
             || best_score >= 3
             || (best_score >= 1 && old_lines[0].trim().len() >= 6);
-        if best_score >= min_score && strong_single {
-            if let Some(j) = (0..win_len).find(|&j| file_lines[best_start + j] != old_lines[j]) {
-                let line_no = best_start + j + 1;
-                let fl = file_lines[best_start + j];
+        if best_non_empty_hits >= 1 && best_score >= min_score && strong_single {
+            // If `old_lines` omitted 1+ lines in the middle, the sliding window
+            // can align on the longer suffix and shift `best_start` downward,
+            // producing a bogus mismatch on `old_lines[0]`. Re-anchor to an
+            // exact/trimmed match of `old_lines[0]` just above `best_start` so
+            // `first mismatch` pinpoints the actual missing/diverging line.
+            let mut cmp_start = best_start;
+            let first_ol_t = old_lines[0].trim();
+            if best_start > 0
+                && !first_ol_t.is_empty()
+                && file_lines[best_start].trim() != first_ol_t
+            {
+                let search_lo = best_start.saturating_sub(8);
+                if let Some(anchor) = (search_lo..best_start)
+                    .find(|&k| file_lines[k].trim() == first_ol_t)
+                {
+                    cmp_start = anchor;
+                }
+            }
+            let cmp_len = old_lines.len().min(file_lines.len() - cmp_start);
+            if let Some(j) = (0..cmp_len).find(|&j| file_lines[cmp_start + j] != old_lines[j]) {
+                let line_no = cmp_start + j + 1;
+                let fl = file_lines[cmp_start + j];
                 let ol = old_lines[j];
                 let diff_idx = fl
                     .chars()
@@ -2186,21 +2288,27 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                     .unwrap_or_else(|| fl.chars().count().min(ol.chars().count()));
                 let f_show = sanitize_tool_output(&mismatch_window(fl, diff_idx, 140));
                 let o_show = sanitize_tool_output(&mismatch_window(ol, diff_idx, 140));
+                let ws_note = if fl.trim_end() == ol.trim_end() {
+                    " (differs only in trailing whitespace)"
+                } else if fl.trim_start() == ol.trim_start() {
+                    " (differs only in leading indentation)"
+                } else {
+                    ""
+                };
                 msg.push_str(&format!(
-                    "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}:\n  file:    {:?}\n  old_str: {:?}",
-                    best_start + 1,
+                    "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}{ws_note}:\n  file:    {:?}\n  old_str: {:?}",
+                    cmp_start + 1,
                     diff_idx + 1,
                     f_show,
                     o_show
                 ));
             }
-            let snippet = format_numbered_window(
-                content,
-                best_start + 1,
-                best_start + win_len,
-                2,
-                14,
-            );
+            let (win_s, win_e, win_ctx, win_cap) = if file_lines.len() <= 20 {
+                (1, file_lines.len(), 0, 20)
+            } else {
+                (cmp_start + 1, (cmp_start + cmp_len).max(best_start + win_len), 2, 14)
+            };
+            let snippet = format_numbered_window(content, win_s, win_e, win_ctx, win_cap);
             if !snippet.is_empty() {
                 msg.push_str(&format!("\nCurrent lines around closest match:\n{snippet}"));
                 showed_window = true;
@@ -2355,16 +2463,25 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
                     .map(|(m, sh)| (m, sh, true))
             });
         if let Some((matched_slice, shift, used_gutter)) = shifted {
-            eff_old = matched_slice.to_string();
-            if used_gutter {
-                eff_new = strip_new_gutter(raw_new);
+            let cand_old = if used_gutter {
+                stripped_old.as_deref().unwrap_or(&eff_old)
+            } else {
+                eff_old.as_str()
+            };
+            let cand_new = if used_gutter {
+                strip_new_gutter(raw_new)
+            } else {
+                eff_new.clone()
+            };
+            if can_apply_indent_shift(cand_old, &cand_new, &shift) {
+                eff_old = matched_slice.to_string();
+                eff_new = shift.apply_to_block(&cand_new);
+                if content.contains("\r\n") {
+                    eff_new = normalize_crlf(&eff_new);
+                }
+                used_indent_shift = true;
+                count = 1;
             }
-            eff_new = shift.apply_to_block(&eff_new);
-            if content.contains("\r\n") {
-                eff_new = normalize_crlf(&eff_new);
-            }
-            used_indent_shift = true;
-            count = 1;
         }
     }
 
@@ -4582,5 +4699,126 @@ mod tests {
 
         let found = find_files_native_fallback("**/*.py", dir.path());
         assert_eq!(found, vec!["pkg/calc.py".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_indent_shift_refuses_reindent_and_mixed_base_indent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prog.py");
+        let original = "def run():\n    if True:\n        x = 1\n        y = 2\n";
+        std::fs::write(&file, original).unwrap();
+
+        // 1. Pure re-indentation (old_str at 4 spaces, new_str at 8 spaces, same trimmed lines)
+        // must NOT double-shift to 12 spaces.
+        let r_reindent = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "    x = 1\n    y = 2",
+                "new_str": "        x = 1\n        y = 2"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(r_reindent.get("error").is_some(), "pure re-indent must not double-shift: {r_reindent}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // 2. Mixed base indent (old_str at 4 spaces, new_str already at file's 8 spaces)
+        // must NOT double-shift new_str to 12 spaces.
+        let r_mixed = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "    x = 1\n    y = 2",
+                "new_str": "        x = 10\n        y = 2"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(r_mixed.get("error").is_some(), "mixed base indent must be rejected instead of double-shifting: {r_mixed}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // 3. Partial Remove prefix: file at 4 spaces, old_str at 8 spaces, new_str has a
+        // line at 4 spaces (cannot strip 4 spaces cleanly from every line) -> must refuse.
+        let file2 = dir.path().join("dedent.py");
+        let orig2 = "def f():\n    a = 1\n    b = 2\n";
+        std::fs::write(&file2, orig2).unwrap();
+        let r_partial = exec_read_and_patch(
+            &json!({
+                "path": file2.to_str().unwrap(),
+                "old_str": "        a = 1\n        b = 2",
+                "new_str": "        a = 2\n    b = 3"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(r_partial.get("error").is_some(), "partial remove shift must be rejected: {r_partial}");
+        assert_eq!(std::fs::read_to_string(&file2).unwrap(), orig2);
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_mismatch_ignores_blank_matches_and_realigns_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("about.md");
+        std::fs::write(
+            &file,
+            "<<<<<<< HEAD\nOld bio line.\n\n Extra line.\n=======\nNew bio line.\n\nShared line. \n>>>>>>> deadbeef\n",
+        )
+        .unwrap();
+
+        // 1. Unrelated old_str containing a blank line must NOT falsely match blank line 3.
+        let r_unrelated = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "### Research Interests\n\nSome other text",
+                "new_str": "updated"
+            }),
+            dir.path(),
+        )
+        .await;
+        let err1 = r_unrelated["error"].as_str().expect("must error");
+        assert!(
+            !err1.contains("Closest match starts at line"),
+            "blank line alone must not fabricate a closest match: {err1}"
+        );
+        assert!(err1.contains("Current "), "tiny file must still print full content: {err1}");
+
+        // 2. old_str that matches line 1 but omits lines 3-4 must re-anchor to line 1 and
+        // report the actual first missing/diverging line (line 3), NOT "line 3: old_str: <<<<<<< HEAD".
+        let r_omitted = exec_read_and_patch(
+            &json!({
+                "path": file.to_str().unwrap(),
+                "old_str": "<<<<<<< HEAD\nOld bio line.\n=======\nNew bio line.\n\nShared line.\n>>>>>> deadbeef",
+                "new_str": "New bio line."
+            }),
+            dir.path(),
+        )
+        .await;
+        let err2 = r_omitted["error"].as_str().expect("must error");
+        assert!(err2.contains("Closest match starts at line 1; first mismatch at line 3"), "got: {err2}");
+        assert!(err2.contains("old_str: \"=======\""), "got: {err2}");
+    }
+
+    #[tokio::test]
+    async fn write_file_allows_overwrite_after_delete_and_recreate() {
+        let dir = min_ctx_dir();
+        mk_ctx!(dir, cfg, flags, mem, rt, fs, sm);
+        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
+        let f = dir.path().join("setup.py");
+        // Pre-existing file gets patched (recording non-empty original), then deleted externally.
+        std::fs::write(&f, "name = 'old'\n").unwrap();
+        let p = exec_read_and_patch_with_ctx(
+            &json!({"path": f.to_str().unwrap(), "old_str": "old", "new_str": "mid"}),
+            dir.path(),
+            Some(&ctx),
+        )
+        .await;
+        assert!(p.get("error").is_none(), "patch should succeed: {p}");
+        std::fs::remove_file(&f).unwrap();
+
+        // Now write_file creates it fresh from scratch; a subsequent write_file overwrite must succeed.
+        let w1 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v1\n"}), dir.path(), &ctx).await;
+        assert!(w1.get("error").is_none(), "fresh create must succeed: {w1}");
+        let w2 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v2\n"}), dir.path(), &ctx).await;
+        assert!(w2.get("error").is_none(), "re-overwriting newly created file must succeed: {w2}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2\n");
     }
 }

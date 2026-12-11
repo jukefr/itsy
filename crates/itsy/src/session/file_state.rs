@@ -262,6 +262,25 @@ impl FileStateTracker {
         );
     }
 
+    /// Record a file newly created from scratch on disk (did not exist prior to
+    /// this write). Unconditionally resets `originals[path]` to `""` so a path
+    /// that existed earlier, was deleted, and was then created via `write_file`
+    /// is accurately recognized as created this session.
+    pub fn record_created(&self, path: &Path, content: &str) {
+        {
+            let mut orig = self.originals.lock();
+            orig.insert(path.to_path_buf(), String::new());
+        }
+        let hash = hash_content(content);
+        let mut g = self.known.lock();
+        let read_count =
+            if self.disabled { 0 } else { g.get(path).map(|e| e.read_count).unwrap_or(0) };
+        g.insert(
+            path.to_path_buf(),
+            Entry { content: content.to_string(), hash, read_count, recorded_at: Instant::now() },
+        );
+    }
+
     /// Drop tracked state for `path` (e.g. after deletion or patch mismatch).
     pub fn forget(&self, path: &Path) {
         self.known.lock().remove(path);

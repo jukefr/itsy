@@ -299,7 +299,19 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
                         Ok(_) => {
                             result.compiled = true;
                         }
-                        Err(e) => result.errors.push(truncate(&e.to_string(), 500)),
+                        Err(e) => {
+                            let mut err_msg = truncate(&e.to_string(), 500);
+                            if err_msg.contains("expected")
+                                && err_msg.contains('{')
+                                && err_msg.contains(':')
+                                && err_msg.contains('}')
+                            {
+                                err_msg.push_str(
+                                    "\nHint: TOML inline tables use `=` between keys and values, not JSON `:` (e.g. {key = \"value\"}).",
+                                );
+                            }
+                            result.errors.push(err_msg);
+                        }
                     },
                     Err(e) => result.errors.push(e.to_string()),
                 }
@@ -989,6 +1001,20 @@ error: could not compile `demo` (lib) due to 1 previous error
         fs::write(dir.path().join("good.toml"), "[section]\nkey = 1\n").unwrap();
         let good_toml = verify_code_in("good.toml", dir.path());
         assert!(good_toml.passed, "valid TOML must pass verify_code_in: {good_toml:?}");
+
+        // JSON-style colon inside a TOML inline table gets a concise syntax hint.
+        fs::write(
+            dir.path().join("inline_colon.toml"),
+            "[tool.pkg]\nmap = {\"a\": \"b\"}\n",
+        )
+        .unwrap();
+        let colon_toml = verify_code_in("inline_colon.toml", dir.path());
+        assert!(!colon_toml.passed, "colon in TOML inline table must fail");
+        assert!(
+            colon_toml.errors.iter().any(|e| e.contains("TOML inline tables use `=`")),
+            "expected TOML inline-table hint, got: {:?}",
+            colon_toml.errors
+        );
 
         // Python syntax error must rewrite sandbox temp path to real file_path
         // and produce an actionable numbered context window around the error line.
