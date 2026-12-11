@@ -68,10 +68,15 @@ pub fn try_repair_json_locally(raw: &str) -> Option<Value> {
     }
 
     // Extract outermost balanced `{ ... }` object if preceded/followed by prose.
-    if let Some(extracted) = extract_balanced_object(&candidate) {
-        let cleaned = strip_trailing_commas(extracted);
-        if let Some(v) = parse_obj(&cleaned) {
-            return Some(v);
+    // Check both the preprocessed candidate AND the raw trimmed input (so an
+    // unmatched quote inside leading prose doesn't break string-state tracking).
+    for source in [candidate.as_str(), trimmed] {
+        if let Some(extracted) = extract_balanced_object(source) {
+            let escaped = escape_raw_controls_in_strings(extracted);
+            let cleaned = strip_trailing_commas(&escaped);
+            if let Some(v) = parse_obj(&cleaned) {
+                return Some(v);
+            }
         }
     }
 
@@ -101,6 +106,11 @@ fn escape_raw_controls_in_strings(input: &str) -> String {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
                 c => out.push(c),
             }
         } else {
@@ -231,7 +241,18 @@ mod tests {
         let v4 = try_repair_json_locally(wrapped).expect("wrapped object must extract cleanly");
         assert_eq!(v4["path"], "src/main.rs");
 
-        // 5. Truly truncated / non-object input must return None (never corrupt).
+        // 5. Raw ANSI/control chars inside string + unmatched quote in leading prose.
+        let with_ansi = "{\"command\": \"echo \x1b[31mhi\x1b[0m\"}";
+        let v5 = try_repair_json_locally(with_ansi).expect("raw ESC control char must repair");
+        assert_eq!(v5["command"], "echo \x1b[31mhi\x1b[0m");
+
+        let odd_quote_prose = "Note \"unclosed prose: {\"path\": \"a.py\", \"content\": \"x = 1\ny = 2\",}";
+        let v6 = try_repair_json_locally(odd_quote_prose)
+            .expect("unmatched quote in leading prose must not break extracted JSON repair");
+        assert_eq!(v6["path"], "a.py");
+        assert_eq!(v6["content"], "x = 1\ny = 2");
+
+        // 6. Truly truncated / non-object input must return None (never corrupt).
         assert!(try_repair_json_locally("{\"path\": \"unterminated").is_none());
         assert!(try_repair_json_locally("[1, 2, 3]").is_none());
         assert!(try_repair_json_locally("").is_none());

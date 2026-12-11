@@ -654,7 +654,7 @@ fn prepare_thinking_disabled_retry(
             body["temperature"] = json!(0.35);
         }
     }
-    cap_retry_max_tokens(body, 2560);
+    cap_retry_max_tokens(body, 4096);
     if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
         let already_steered = msgs
             .last()
@@ -720,7 +720,7 @@ fn prepare_output_loop_retry(body: &mut Value, base_url: &str, tokens: u32) {
         let bumped = (temp + 0.45).clamp(0.6, 0.85);
         body["temperature"] = json!(bumped);
     }
-    cap_retry_max_tokens(body, 2560);
+    cap_retry_max_tokens(body, 4096);
     if let Some(msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut()) {
         let already_steered = msgs
             .last()

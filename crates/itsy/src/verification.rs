@@ -528,6 +528,7 @@ pub fn check_workspace_hygiene(
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut push_candidate = |p: PathBuf| {
         if candidate_files.len() >= 12 || !p.is_file() {
             return;
@@ -560,9 +561,40 @@ pub fn check_workspace_hygiene(
             );
         }
 
-        // Collect modified / unmerged / untracked files from working tree.
+        // Resolve the git repository root so repo-root-relative paths from
+        // `git status` / `git diff` resolve accurately even when `cwd` is a
+        // subdirectory of the repository, and scope git-discovered files to `cwd`.
+        let git_root: PathBuf = std::process::Command::new("git")
+            .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| git_dir.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let mut push_git_rel = |rel: &str| {
+            let full = git_root.join(rel);
+            let canon = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
+            if canon.starts_with(&cwd_canon) || full.starts_with(cwd) {
+                push_candidate(full);
+            }
+        };
+
+        // Collect modified / unmerged / untracked files from working tree
+        // (`-uall` expands new untracked directories; `core.quotepath=false`
+        // prevents octal escaping on UTF-8 paths).
         if let Ok(out) = std::process::Command::new("git")
-            .args(["-C", &cwd.to_string_lossy(), "status", "--porcelain"])
+            .args([
+                "-C",
+                &cwd.to_string_lossy(),
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain",
+                "-uall",
+            ])
             .output()
         {
             if out.status.success() {
@@ -577,7 +609,7 @@ pub fn check_workspace_hygiene(
                     let rel = line[3..].trim();
                     let rel = rel.rsplit(" -> ").next().unwrap_or(rel).trim_matches('"');
                     if !rel.is_empty() {
-                        push_candidate(cwd.join(rel));
+                        push_git_rel(rel);
                     }
                 }
             }
@@ -591,6 +623,8 @@ pub fn check_workspace_hygiene(
                         .args([
                             "-C",
                             &cwd.to_string_lossy(),
+                            "-c",
+                            "core.quotepath=false",
                             "diff",
                             "--name-only",
                             init_sha,
@@ -600,9 +634,9 @@ pub fn check_workspace_hygiene(
                     {
                         if out.status.success() {
                             for rel in String::from_utf8_lossy(&out.stdout).lines() {
-                                let rel = rel.trim();
+                                let rel = rel.trim().trim_matches('"');
                                 if !rel.is_empty() {
-                                    push_candidate(cwd.join(rel));
+                                    push_git_rel(rel);
                                 }
                             }
                         }
@@ -978,6 +1012,37 @@ mod tests {
         assert!(
             issues4.is_empty(),
             "test fixture must not trigger false conflict-marker hygiene warning: {issues4:?}"
+        );
+
+        // 5. Subdirectory cwd resolves git-root-relative paths accurately,
+        // expands untracked nested directories (-uall), and ignores sibling dirs.
+        let sub = root.join("subpkg");
+        let sibling = root.join("otherpkg");
+        fs::create_dir_all(sub.join("nested")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sub.join("doc.md"), "clean\n").unwrap();
+        fs::write(sibling.join("other.json"), "{broken}\n").unwrap();
+        run_git(&["add", "subpkg/doc.md"]);
+        run_git(&["commit", "-q", "-m", "add subpkg"]);
+        let sub_init = current_git_head(&sub).expect("HEAD in subdir");
+
+        fs::write(sub.join("doc.md"), "broken\n<<<<<<< HEAD\n").unwrap();
+        run_git(&["add", "subpkg/doc.md"]);
+        run_git(&["commit", "-q", "-m", "bad subdir commit"]);
+        fs::write(sub.join("nested/bad.json"), "{\"x\": }\n").unwrap();
+
+        let sub_issues = check_workspace_hygiene(&sub, Some(&sub_init), &[]);
+        assert!(
+            sub_issues.iter().any(|i| i.contains("Leftover git conflict marker") && i.contains("doc.md")),
+            "subdirectory hygiene check must catch committed conflict markers: {sub_issues:?}"
+        );
+        assert!(
+            sub_issues.iter().any(|i| i.contains("Syntax error") && i.contains("nested/bad.json")),
+            "subdirectory hygiene check must expand untracked nested dirs: {sub_issues:?}"
+        );
+        assert!(
+            !sub_issues.iter().any(|i| i.contains("other.json")),
+            "subdirectory hygiene check must ignore unrelated sibling packages: {sub_issues:?}"
         );
     }
 }

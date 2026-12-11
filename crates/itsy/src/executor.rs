@@ -306,8 +306,8 @@ pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
         return content.to_string();
     }
 
-    let head_budget = (char_cap * 35) / 100;
-    let tail_budget = (char_cap * 58) / 100;
+    let head_budget = (char_cap * 32) / 100;
+    let tail_budget = (char_cap * 54) / 100;
     let raw_head = crate::security::truncate_utf8(content, head_budget);
     let head = match raw_head.rfind('\n') {
         Some(pos) if pos >= head_budget / 2 => &raw_head[..pos],
@@ -1503,6 +1503,63 @@ fn trim_output(s: &str, max: usize) -> String {
     }
 }
 
+fn search_single_file(
+    re: &regex::Regex,
+    path: &Path,
+    cwd: &Path,
+    max_file_bytes: u64,
+    max_per_file: usize,
+    max_total_out: usize,
+    out: &mut String,
+) {
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > max_file_bytes {
+        return;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    // Skip binary files quickly via NUL byte check.
+    if bytes.iter().take(1024).any(|&b| b == 0) {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let display = path
+        .strip_prefix(cwd)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut match_indices: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if re.is_match(line) {
+            match_indices.push(idx);
+            if match_indices.len() >= max_per_file {
+                break;
+            }
+        }
+    }
+    if match_indices.is_empty() {
+        return;
+    }
+    let match_set: std::collections::HashSet<usize> = match_indices.iter().copied().collect();
+    let mut emitted_up_to: Option<usize> = None;
+    for idx in match_indices {
+        if out.len() >= max_total_out {
+            break;
+        }
+        let lo = idx.saturating_sub(1);
+        let hi = (idx + 1).min(lines.len().saturating_sub(1));
+        let start = emitted_up_to.map(|last| (last + 1).max(lo)).unwrap_or(lo);
+        for (cur, text_line) in lines.iter().enumerate().take(hi + 1).skip(start) {
+            let sep = if match_set.contains(&cur) { ':' } else { '-' };
+            out.push_str(&format!("{display}{}{}{sep}{text_line}\n", sep, cur + 1));
+            emitted_up_to = Some(cur);
+        }
+    }
+}
+
 fn search_native_fallback(pattern: &str, target: &Path, cwd: &Path) -> String {
     let Ok(re) = regex::Regex::new(pattern) else {
         return format!("Invalid regex pattern: {pattern}");
@@ -1513,6 +1570,18 @@ fn search_native_fallback(pattern: &str, target: &Path, cwd: &Path) -> String {
     const MAX_TOTAL_OUT: usize = 3_200;
 
     let mut out = String::new();
+    // If the caller explicitly targeted a single file (including a hidden file
+    // such as `.github/workflows/ci.yml` or `.env.example`), search it directly
+    // just like `rg` does instead of letting directory hidden-file filters skip it.
+    if target.is_file() {
+        search_single_file(&re, target, cwd, MAX_FILE_BYTES, MAX_PER_FILE, MAX_TOTAL_OUT, &mut out);
+        return if out.is_empty() {
+            "No matches found.".to_string()
+        } else {
+            out
+        };
+    }
+
     let mut scanned = 0usize;
     let walker = ignore::WalkBuilder::new(target)
         .hidden(true)
@@ -1534,41 +1603,8 @@ fn search_native_fallback(pattern: &str, target: &Path, cwd: &Path) -> String {
         if !path.is_file() {
             continue;
         }
-        if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-            continue;
-        }
         scanned += 1;
-        let Ok(bytes) = fs::read(path) else {
-            continue;
-        };
-        // Skip binary files quickly via NUL byte check.
-        if bytes.iter().take(1024).any(|&b| b == 0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        let display = path
-            .strip_prefix(cwd)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let mut hits_in_file = 0usize;
-        for (idx, line) in lines.iter().enumerate() {
-            if re.is_match(line) {
-                if hits_in_file >= MAX_PER_FILE || out.len() >= MAX_TOTAL_OUT {
-                    break;
-                }
-                hits_in_file += 1;
-                let lo = idx.saturating_sub(1);
-                let hi = (idx + 1).min(lines.len().saturating_sub(1));
-                for (cur, text_line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
-                    let sep = if cur == idx { ':' } else { '-' };
-                    out.push_str(&format!("{display}{}{}{sep}{text_line}\n", sep, cur + 1));
-                }
-            }
-        }
+        search_single_file(&re, path, cwd, MAX_FILE_BYTES, MAX_PER_FILE, MAX_TOTAL_OUT, &mut out);
     }
     if out.is_empty() {
         "No matches found.".to_string()
@@ -2005,14 +2041,15 @@ impl IndentShift {
     }
 }
 
-/// Find a single unique contiguous line-aligned slice of `content` matching
+/// Find a single unique contiguous line-aligned byte span of `content` matching
 /// `needle` modulo a uniform leading-indentation shift (preserving relative
 /// indentation between every line in the block, refusing mixed tab/space shifts
-/// and refusing ambiguous matches).
-fn find_unique_indent_shifted_match<'a>(
-    content: &'a str,
+/// and refusing ambiguous matches). Returns `(byte_start, byte_end, shift)` so
+/// callers replace the exact matched lines rather than an earlier substring.
+fn find_unique_indent_shifted_match(
+    content: &str,
     needle: &str,
-) -> Option<(&'a str, IndentShift)> {
+) -> Option<(usize, usize, IndentShift)> {
     fn trim_hws(s: &str) -> &str {
         s.trim_end_matches([' ', '\t', '\r'])
     }
@@ -2113,7 +2150,7 @@ fn find_unique_indent_shifted_match<'a>(
         found = Some((byte_start, byte_end, shift));
     }
 
-    found.map(|(s, e, shift)| (&content[s..e], shift))
+    found
 }
 
 /// Shortest leading horizontal whitespace (`' '` / `'\t'`) among all non-empty
@@ -2467,16 +2504,17 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     // matches a single unique block in the file, adapt `new_str` by the exact
     // same indentation delta rather than failing and forcing a re-read loop.
     let mut used_indent_shift = false;
+    let mut exact_match_span: Option<(usize, usize)> = None;
     if count == 0 {
         let shifted = find_unique_indent_shifted_match(&content, &eff_old)
-            .map(|(m, sh)| (m, sh, false))
+            .map(|(s, e, sh)| (s, e, sh, false))
             .or_else(|| {
                 stripped_old
                     .as_deref()
                     .and_then(|so| find_unique_indent_shifted_match(&content, so))
-                    .map(|(m, sh)| (m, sh, true))
+                    .map(|(s, e, sh)| (s, e, sh, true))
             });
-        if let Some((matched_slice, shift, used_gutter)) = shifted {
+        if let Some((byte_start, byte_end, shift, used_gutter)) = shifted {
             let cand_old = if used_gutter {
                 stripped_old.as_deref().unwrap_or(&eff_old)
             } else {
@@ -2488,11 +2526,12 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
                 eff_new.clone()
             };
             if can_apply_indent_shift(cand_old, &cand_new, &shift) {
-                eff_old = matched_slice.to_string();
+                eff_old = content[byte_start..byte_end].to_string();
                 eff_new = shift.apply_to_block(&cand_new);
                 if content.contains("\r\n") {
                     eff_new = normalize_crlf(&eff_new);
                 }
+                exact_match_span = Some((byte_start, byte_end));
                 used_indent_shift = true;
                 count = 1;
             }
@@ -2573,11 +2612,20 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
     }
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(content.clone()));
-    let line_num = content
-        .find(&eff_old)
-        .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
-        .unwrap_or(1);
-    let new_content = content.replacen(&eff_old, &eff_new, 1);
+    let (line_num, new_content) = if let Some((s, e)) = exact_match_span {
+        let ln = content[..s].bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut updated = String::with_capacity(content.len() - (e - s) + eff_new.len());
+        updated.push_str(&content[..s]);
+        updated.push_str(&eff_new);
+        updated.push_str(&content[e..]);
+        (ln, updated)
+    } else {
+        let ln = content
+            .find(&eff_old)
+            .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
+            .unwrap_or(1);
+        (ln, content.replacen(&eff_old, &eff_new, 1))
+    };
     if let Err(e) = fs::write(&safe.full_path, &new_content) {
         return json!({"error": e.to_string()});
     }
@@ -4875,5 +4923,68 @@ mod tests {
                 .contains("not stored on disk")
         );
         assert_eq!(format_redaction_placeholder_hint("echo normal command"), "");
+    }
+
+    #[tokio::test]
+    async fn indent_shift_replaces_exact_matched_span_not_earlier_substring() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("mod.py");
+        let initial = "\
+doc = \"\"\"    x = compute_value(1)
+    y = 2\"\"\"
+
+def run():
+    x = compute_value(1)
+    y = 2
+";
+        std::fs::write(&f, initial).unwrap();
+        let res = exec_read_and_patch(
+            &json!({
+                "path": f.to_str().unwrap(),
+                "old_str": "  x = compute_value(1)\n  y = 2",
+                "new_str": "  x = compute_value(99)\n  y = 2"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res.get("error").is_none(), "expected indent-shift patch to succeed: {res}");
+        assert_eq!(res["line"].as_u64(), Some(5), "must report real matched line 5, not line 1");
+        let after = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            after.starts_with("doc = \"\"\"    x = compute_value(1)\n    y = 2\"\"\"\n"),
+            "earlier substring inside docstring must stay untouched:\n{after}"
+        );
+        assert!(
+            after.contains("def run():\n    x = compute_value(99)\n    y = 2\n"),
+            "actual matched block at line 5 must be updated:\n{after}"
+        );
+    }
+
+    #[test]
+    fn search_native_fallback_handles_explicit_hidden_file_and_dedups_adjacent_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        let ci = wf_dir.join("ci.yml");
+        std::fs::write(&ci, "name: CI\non: push\nrun: cargo test\nrun: cargo clippy\nend: true\n").unwrap();
+
+        let hit = search_native_fallback("run: cargo", &ci, dir.path());
+        assert!(
+            hit.contains(".github/workflows/ci.yml:3:run: cargo test"),
+            "explicit hidden file target must be searched: {hit}"
+        );
+        assert!(
+            hit.contains(".github/workflows/ci.yml:4:run: cargo clippy"),
+            "adjacent match must be included: {hit}"
+        );
+        let line3_count = hit.lines().filter(|l| l.contains(":3:") || l.contains("-3-")).count();
+        let line4_count = hit.lines().filter(|l| l.contains(":4:") || l.contains("-4-")).count();
+        assert_eq!(line3_count, 1, "overlapping -C 1 context must not duplicate line 3:\n{hit}");
+        assert_eq!(line4_count, 1, "overlapping -C 1 context must not duplicate line 4:\n{hit}");
+
+        // High-ratio cap_tool_result stays cleanly bounded even with error signposts.
+        let long_s = (0..120).map(|i| format!("line {i} error: boom\n")).collect::<String>();
+        let capped_high = cap_tool_result(&long_s.repeat(4), 0.80);
+        assert!(capped_high.len() <= 4_100, "high-ratio cap should stay near 4000 bytes, got {}", capped_high.len());
     }
 }

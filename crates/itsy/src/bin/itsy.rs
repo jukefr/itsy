@@ -1582,11 +1582,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // repeated hard failures and never inject file-rewrite advice
                 // for shell commands.
                 let bash_cmd_for_err = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let expected_signal_exit = result
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .is_some_and(|msg| is_expected_signal_test_exit(bash_cmd_for_err, msg));
                 let is_hard_bash_error = result.get("error").map(|e| {
                     let msg = e.as_str().unwrap_or("");
-                    !is_informational_shell_exit_one(&name, msg)
-                        && !is_expected_signal_test_exit(bash_cmd_for_err, msg)
+                    !is_informational_shell_exit_one(&name, msg) && !expected_signal_exit
                 }).unwrap_or(false);
+                let mut decomposed_bash = false;
                 if (name == "bash" || name == "run" || name == "create_and_run")
                     && is_hard_bash_error
                 {
@@ -1635,6 +1639,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             "content": format!("[DECOMPOSE] The shell command has failed 3 times in a row. {instruction}"),
                         }));
                         state.improvement_attempts.insert("__bash".into(), 0);
+                        decomposed_bash = true;
                     }
                 } else if (name == "bash" || name == "run")
                     && result.get("error").is_none()
@@ -1661,7 +1666,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         None => 0,
                         Some(msg) => parse_shell_exit_code(msg).unwrap_or(2),
                     };
-                    let exit_code = if raw_exit_code == 1 { 0 } else { raw_exit_code };
+                    let exit_code = if raw_exit_code == 1 || expected_signal_exit {
+                        0
+                    } else {
+                        raw_exit_code
+                    };
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let bash_signal = {
                         session.mutable.lock().early_stop.record_bash_result(exit_code, command)
@@ -1681,14 +1690,17 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // not reveal a pipe-masked upstream failure.
                     let succeeded_ws_write = writes_ws && raw_exit_code == 0 && !masked_pipe_fail;
                     if !succeeded_ws_write {
-                        let is_hard_script_fail = raw_exit_code > 1
-                            || masked_pipe_fail
-                            || (raw_exit_code == 1
-                                && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
-                                    command,
-                                    &tool_content,
-                                ));
-                        if state.record_script_failure_no_edit(is_hard_script_fail) {
+                        let is_hard_script_fail = !expected_signal_exit
+                            && (raw_exit_code > 1
+                                || masked_pipe_fail
+                                || (raw_exit_code == 1
+                                    && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
+                                        command,
+                                        &tool_content,
+                                    )));
+                        if state.record_script_failure_no_edit(is_hard_script_fail)
+                            && !decomposed_bash
+                        {
                             emit_line(
                                 session,
                                 "  \x1b[33m⚠ script-failure loop: 4 consecutive failing shell runs without workspace edits — injecting recovery directive\x1b[0m",
