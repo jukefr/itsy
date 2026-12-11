@@ -1166,6 +1166,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         };
         let trimmed = trim_output(&result.stdout, max_output);
         let red_note = format_output_redaction_note(result.redacted_count);
+        let cwd_note = format_shell_cwd_drift_note(result.shell_cwd.as_deref(), cwd);
         if result.timed_out {
             return json!({
                 "result": format!("{}{red_note}", format_bash_timeout_output(&trimmed)),
@@ -1184,12 +1185,12 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
             if result.exit_code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": "(no matches found)", "command": command});
+                return json!({"result": format!("(no matches found){cwd_note}"), "command": command});
             }
             let body = if trimmed.is_empty() {
-                "(no output)".to_string()
+                format!("(no output){cwd_note}")
             } else {
-                format!("{trimmed}{red_note}")
+                format!("{trimmed}{red_note}{cwd_note}")
             };
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
@@ -1202,7 +1203,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             return json!({"result": with_hint, "error": format!("Exit code {}", result.exit_code), "command": command});
         }
         return json!({
-            "result": if trimmed.is_empty() { "(no output)".to_string() } else { format!("{trimmed}{red_note}") },
+            "result": if trimmed.is_empty() { format!("(no output){cwd_note}") } else { format!("{trimmed}{red_note}{cwd_note}") },
             "command": command
         });
     }
@@ -1252,6 +1253,23 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             .await;
             json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
+    }
+}
+
+/// Append `\n[cwd: <dir>]` ONLY when the persistent shell's current working
+/// directory has drifted away from the session workspace root `session_cwd`.
+/// Zero extra tokens when the shell remains in the workspace root.
+fn format_shell_cwd_drift_note(shell_cwd: Option<&str>, session_cwd: &Path) -> String {
+    let Some(raw) = shell_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let shell_path = Path::new(raw);
+    let shell_canon = fs::canonicalize(shell_path).unwrap_or_else(|_| shell_path.to_path_buf());
+    let sess_canon = fs::canonicalize(session_cwd).unwrap_or_else(|_| session_cwd.to_path_buf());
+    if shell_canon == sess_canon {
+        String::new()
+    } else {
+        format!("\n[cwd: {}]", sanitize_tool_output(raw))
     }
 }
 
@@ -4284,5 +4302,15 @@ mod tests {
             format_tool_reply_with_error("", Some("File not found: x.py")),
             "File not found: x.py"
         );
+
+        // 3. Persistent shell CWD drift note is silent at workspace root and explicit after `cd`.
+        let sub = dir.path().join("nested_sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            format_shell_cwd_drift_note(Some(dir.path().to_str().unwrap()), dir.path()),
+            ""
+        );
+        let drift = format_shell_cwd_drift_note(Some(sub.to_str().unwrap()), dir.path());
+        assert!(drift.contains("[cwd:") && drift.contains("nested_sub"), "got {drift:?}");
     }
 }

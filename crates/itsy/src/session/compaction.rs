@@ -120,6 +120,8 @@ fn build_artifact_trail(dropped: &[Value], prior_bullets: &[String]) -> Vec<Stri
         );
         let looks_like_err = content.starts_with("Error:")
             || content.contains("Exit code ")
+            || content.contains("[exit code: ")
+            || content.contains("[error: ")
             || content.contains("rejected:")
             || content.contains("not found in ")
             || content.contains("FAILED")
@@ -138,7 +140,10 @@ fn build_artifact_trail(dropped: &[Value], prior_bullets: &[String]) -> Vec<Stri
                 .rev()
                 .find(|l| {
                     let t = l.trim();
-                    !t.is_empty() && !t.starts_with("[note:")
+                    !t.is_empty()
+                        && !t.starts_with("[note:")
+                        && !t.starts_with("[exit code:")
+                        && !t.starts_with("[cwd:")
                 })
                 .unwrap_or(content)
                 .trim();
