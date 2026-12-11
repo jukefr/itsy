@@ -1601,7 +1601,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         break;
                     }
                     let writes_ws = itsy::tools_impl::dedup::bash_writes_workspace_file(&args);
-                    if !writes_ws {
+                    // Only skip loop tracking on SUCCEEDING workspace-writing
+                    // commands (e.g. `sed -i`, `cat > file`). A FAILED command
+                    // like `pip install ...` exiting 1 did not make progress and
+                    // MUST count toward script-failure and stagnation guards.
+                    let succeeded_ws_write = writes_ws && raw_exit_code == 0;
+                    if !succeeded_ws_write {
                         let is_hard_script_fail = raw_exit_code > 1
                             || (raw_exit_code == 1
                                 && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
@@ -1622,7 +1627,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         }
                     }
                     if name == "bash"
-                        && !writes_ws
+                        && !succeeded_ws_write
                         && state.record_bash_outcome(command, &tool_content)
                     {
                         emit_line(

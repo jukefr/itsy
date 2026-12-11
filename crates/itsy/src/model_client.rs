@@ -1027,10 +1027,10 @@ fn reasoning_trigram_collapse(reasoning: &str) -> bool {
         .filter(|w| prev_tris.contains(&fnv1a_word_trigram(w[0], w[1], w[2])))
         .count();
     let overlap = hits as f64 / recent_total as f64;
-    if overlap >= 0.60 {
+    if overlap >= 0.78 {
         return true;
     }
-    if overlap >= 0.25 {
+    if overlap >= 0.30 {
         let low = recent.to_ascii_lowercase();
         const BACKTRACK_CUES: &[&str] = &[
             "wait,",
@@ -1051,7 +1051,7 @@ fn reasoning_trigram_collapse(reasoning: &str) -> bool {
             .iter()
             .map(|cue| low.matches(cue).count())
             .sum();
-        if cue_count >= 6 {
+        if cue_count >= 7 {
             return true;
         }
     }
@@ -3380,6 +3380,23 @@ mod tests {
         assert!(
             reasoning_is_looping(&self_doubt),
             "spinning-wheels self-doubt spiral must be caught by Pass D"
+        );
+
+        // 2b. Structured domain analysis (e.g. translating many fixed-width
+        // record fields with repeated terminology, ~0.60-0.65 trigram overlap
+        // and 0 backtrack cues) must NOT false-trigger Pass D.
+        let mut structured = String::new();
+        for i in 0..24 {
+            structured.push_str(&format!(
+                "Field {i:02} in the fixed width record layout: map offset {} bytes to python field_name_{i} with ascii decoding and range check {}. ",
+                i * 10,
+                i * 3 + 1
+            ));
+        }
+        assert!(structured.len() >= 2400);
+        assert!(
+            !reasoning_is_looping(&structured),
+            "structured multi-field analysis must not false-trigger Pass D"
         );
 
         // 3. Productive varied reasoning with UTF-8 punctuation must NOT false-trigger.
