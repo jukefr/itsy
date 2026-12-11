@@ -59,11 +59,60 @@ pub fn first_n_lines(s: &str, n: usize) -> &str {
     s
 }
 
-/// Cap a tool result to a context-aware character limit.
+/// Collapse terminal `\r` progress-bar overwrites (keeping normal `\r\n` CRLF
+/// intact) and deduplicate runs of >= 4 identical consecutive trimmed lines so
+/// repetitive build/download/check output doesn't crowd out real errors.
+fn compress_terminal_noise(s: &str) -> String {
+    if !s.contains('\r') && !s.contains('\n') {
+        return s.to_string();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for raw in s.split('\n') {
+        let had_crlf = raw.ends_with('\r');
+        let body = raw.strip_suffix('\r').unwrap_or(raw);
+        let cleaned = if body.contains('\r') {
+            body.rsplit('\r')
+                .find(|seg| !seg.trim().is_empty())
+                .unwrap_or("")
+        } else {
+            body
+        };
+        if had_crlf {
+            lines.push(format!("{cleaned}\r"));
+        } else {
+            lines.push(cleaned.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let key = lines[i].trim();
+        let mut j = i + 1;
+        if !key.is_empty() {
+            while j < lines.len() && lines[j].trim() == key {
+                j += 1;
+            }
+        }
+        let run = j - i;
+        if run >= 4 {
+            out.push(lines[i].clone());
+            out.push(format!("... (previous line repeated {} more times)", run - 1));
+        } else {
+            for item in &lines[i..j] {
+                out.push(item.clone());
+            }
+        }
+        i = j;
+    }
+    out.join("\n")
+}
+
+/// Cap a tool result to a context-aware character limit using line-aligned
+/// head + tail truncation (favoring the tail where tracebacks, compiler errors,
+/// and test summaries appear) so critical failure signals are never lost.
 ///
 /// `context_ratio` is `last_prompt_tokens / detected_window` (0.0 = empty,
-/// 1.0 = full). When truncating, return the first 30 lines plus an explicit
-/// grep/offset directive.
+/// 1.0 = full).
 pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
     let char_cap: usize = if context_ratio < 0.40 {
         16_000
@@ -77,21 +126,26 @@ pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
         return content.to_string();
     }
 
-    let head = first_n_lines(content, 30);
-    let head = if head.len() > char_cap {
-        let mut end = char_cap;
-        while end > 0 && !content.is_char_boundary(end) {
-            end -= 1;
-        }
-        &content[..end]
-    } else {
-        head
+    let head_budget = (char_cap * 35) / 100;
+    let tail_budget = (char_cap * 58) / 100;
+    let raw_head = crate::security::truncate_utf8(content, head_budget);
+    let head = match raw_head.rfind('\n') {
+        Some(pos) if pos >= head_budget / 2 => &raw_head[..pos],
+        _ => raw_head,
     };
+    let raw_tail = crate::security::tail_utf8(content, tail_budget);
+    let tail = match raw_tail.find('\n') {
+        Some(pos) if raw_tail.len().saturating_sub(pos + 1) >= tail_budget / 2 => {
+            &raw_tail[pos + 1..]
+        }
+        _ => raw_tail,
+    };
+    let omitted_bytes = content.len().saturating_sub(head.len() + tail.len());
     format!(
         "{head}\n\n\
-         [Output truncated — {} chars total. \
-         Use bash+grep or read_file with start_line/end_line to target a specific range. \
-         Do not re-read the full result.]",
+         [Output truncated — omitted ~{omitted_bytes} of {} chars (showing head + tail). \
+         Use bash+grep or read_file with start_line/end_line to inspect the middle.]\n\n\
+         {tail}",
         content.len()
     )
 }
@@ -1143,13 +1197,27 @@ fn rtk_rewrite(command: &str) -> String {
 }
 
 fn trim_output(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+    let compressed = compress_terminal_noise(s);
+    if compressed.len() <= max {
+        return compressed;
     }
-    let tail_len = (max / 3).clamp(300, 1200);
+    // Favor the tail (~60%) over the head (~35%) on line boundaries so failing
+    // test summaries, compiler errors, and Python/Rust tracebacks at the end of
+    // long command output survive intact.
+    let tail_len = (max * 3 / 5).clamp(300, 2400);
     let head_len = max.saturating_sub(tail_len + 200);
-    let head = crate::security::truncate_utf8(s, head_len);
-    let tail = crate::security::tail_utf8(s, tail_len);
+    let raw_head = crate::security::truncate_utf8(&compressed, head_len);
+    let head = match raw_head.rfind('\n') {
+        Some(pos) if head_len > 0 && pos >= head_len / 2 => &raw_head[..pos],
+        _ => raw_head,
+    };
+    let raw_tail = crate::security::tail_utf8(&compressed, tail_len);
+    let tail = match raw_tail.find('\n') {
+        Some(pos) if raw_tail.len().saturating_sub(pos + 1) >= tail_len / 2 => {
+            &raw_tail[pos + 1..]
+        }
+        _ => raw_tail,
+    };
     format!("{head}\n...(truncated)...\n{tail}")
 }
 
@@ -3927,5 +3995,32 @@ mod tests {
         .await;
         let nerr = noop["error"].as_str().unwrap();
         assert!(nerr.contains("Current content at line 1"), "got {nerr:?}");
+    }
+
+    #[test]
+    fn cap_tool_result_preserves_failure_tail_and_trim_output_compresses_noise() {
+        let mut big = String::new();
+        for i in 0..300 {
+            big.push_str(&format!("[CHECK {i:03}] PASS ok payload line padding text here\n"));
+        }
+        big.push_str("=== FAILURES ===\nFAIL inline_comments: assertion error at tail\n");
+        let capped = cap_tool_result(&big, 0.70); // cap = 4000
+        assert!(capped.len() <= 4300, "got len {}", capped.len());
+        assert!(
+            capped.contains("FAIL inline_comments: assertion error at tail"),
+            "cap_tool_result must preserve failure tail: {capped}"
+        );
+        assert!(capped.contains("[CHECK 000]"), "must also keep head: {capped}");
+
+        // Progress bar `\r` overwrites + repeated identical lines must collapse cleanly.
+        let noisy = format!(
+            "Downloading 10%\rDownloading 50%\rDownloading 100%\n{}ERROR: build failed at final step\n",
+            "warning: unused variable x\n".repeat(40)
+        );
+        let trimmed = trim_output(&noisy, 4000);
+        assert!(trimmed.contains("Downloading 100%"), "got {trimmed:?}");
+        assert!(!trimmed.contains("Downloading 10%"), "got {trimmed:?}");
+        assert!(trimmed.contains("repeated 39 more times"), "got {trimmed:?}");
+        assert!(trimmed.contains("ERROR: build failed at final step"), "got {trimmed:?}");
     }
 }
