@@ -26,6 +26,9 @@ pub struct EarlyStopDetector {
     /// Cleared when the model successfully reads the file — forces
     /// re-read before re-patch rather than a permanent session ban.
     patch_blocked_files: HashSet<PathBuf>,
+    /// Successful edits per file since the last passing verification (or turn
+    /// start) for non-blocking edit doom-loop steering.
+    per_file_edits: HashMap<PathBuf, u32>,
     consecutive_bash_failures: u32,
 }
 
@@ -41,6 +44,7 @@ impl EarlyStopDetector {
             patch_failures: HashMap::new(),
             patch_attempts: HashMap::new(),
             patch_blocked_files: HashSet::new(),
+            per_file_edits: HashMap::new(),
             consecutive_bash_failures: 0,
         }
     }
@@ -217,9 +221,45 @@ impl EarlyStopDetector {
         self.patch_blocked_files.remove(&normalize_path(file_path));
     }
 
+    /// Record a successful file modification (`read_and_patch`, `patch`,
+    /// `write_file`, `append_file`). Every 6 edits to the same file without
+    /// verification passing, returns a gentle non-blocking step-back signal
+    /// (`LoopDetectionMiddleware` pattern) to break trial-and-error edit thrashing.
+    pub fn record_file_edit(&mut self, file_path: &str) -> Option<StopSignal> {
+        const EDIT_DOOM_THRESHOLD: u32 = 6;
+        let norm = normalize_path(file_path);
+        let edits = self.per_file_edits.entry(norm.clone()).or_insert(0);
+        *edits += 1;
+        let count = *edits;
+        if count >= EDIT_DOOM_THRESHOLD && count % EDIT_DOOM_THRESHOLD == 0 {
+            return Some(StopSignal {
+                reason: "edit_doom_loop",
+                message: format!(
+                    "Edited {} {count}× without passing verification — injecting step-back nudge.",
+                    norm.display()
+                ),
+                action: "inject_correction",
+                injection: format!(
+                    "[SYSTEM] You have edited {} {count} times without passing verification. \
+                     Pause and step back before making another incremental tweak: re-read the exact \
+                     requirements and failing test/error output, verify your assumptions from first \
+                     principles, and fix the root cause cleanly.",
+                    norm.display(),
+                ),
+            });
+        }
+        None
+    }
+
+    /// Reset per-file edit thrash counts after a verification command succeeds.
+    pub fn record_verify_pass(&mut self) {
+        self.per_file_edits.clear();
+    }
+
     pub fn new_turn(&mut self) {
         self.patch_failures.clear();
         self.patch_attempts.clear();
+        self.per_file_edits.clear();
         // patch_blocked_files intentionally NOT cleared across turns — the
         // block lifts only after a successful read_file on the same file.
     }
@@ -410,5 +450,28 @@ mod tests {
         let s = d.check_repetition(&buf);
         assert!(s.is_some(), "repeating multi-byte UTF-8 text must trigger without panicking");
         assert_eq!(s.unwrap().reason, "repetition_loop");
+    }
+
+    #[test]
+    fn per_file_edit_doom_loop_steers_at_sixth_edit_and_resets_on_verify() {
+        let mut d = EarlyStopDetector::new();
+        for _ in 0..5 {
+            assert!(d.record_file_edit("src/app.py").is_none());
+        }
+        let sig = d
+            .record_file_edit("./src/app.py")
+            .expect("6th edit to same normalized path must steer");
+        assert_eq!(sig.reason, "edit_doom_loop");
+        assert_eq!(sig.action, "inject_correction");
+        assert!(sig.injection.contains("6 times"));
+
+        // Edits to a different file are tracked independently.
+        assert!(d.record_file_edit("src/other.py").is_none());
+
+        // Passing verification resets the counter.
+        d.record_verify_pass();
+        for _ in 0..5 {
+            assert!(d.record_file_edit("src/app.py").is_none());
+        }
     }
 }

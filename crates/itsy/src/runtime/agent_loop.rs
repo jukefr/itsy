@@ -273,8 +273,16 @@ pub struct TurnState {
     /// Set whenever a workspace file is created/edited or modified by bash;
     /// cleared when an authoritative project verification command succeeds.
     pub edited_since_last_verify: bool,
+    /// Set to `true` whenever a non-writing `bash`/`run` command exits 0 after
+    /// the most recent workspace edit. Used by the pre-completion checklist
+    /// fallback when no formal project test runner (`pytest`/`cargo`/etc.) exists.
+    pub ran_check_since_last_edit: bool,
     /// Number of pre-completion verification nudges injected this turn (max 1).
     pub pre_completion_verify_nudges: u8,
+    /// Consecutive non-zero shell runs with explicit error/traceback signatures
+    /// (including exit-code 1 script/compiler failures) without any workspace
+    /// file edit in between.
+    pub consecutive_script_failures_no_edit: u32,
 
     // ── tracking ────────────────────────────────────────────────
     pub edited_files: Vec<String>,
@@ -327,7 +335,9 @@ impl TurnState {
             had_mutating_call: false,
             empty_retry_injected: false,
             edited_since_last_verify: false,
+            ran_check_since_last_edit: false,
             pre_completion_verify_nudges: 0,
+            consecutive_script_failures_no_edit: 0,
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),
             per_turn_repeats: HashMap::new(),
@@ -372,6 +382,24 @@ impl TurnState {
         self.recovery_temp_turns = 0;
         self.turns_without_workspace_edit = 0;
         self.stuck_recoveries_since_edit = 0;
+        self.consecutive_script_failures_no_edit = 0;
+    }
+
+    /// Record a non-workspace-writing `bash`/`run` execution outcome to detect
+    /// spinning script/compiler failure loops (4 consecutive failing runs with
+    /// zero workspace edits in between, including exit-1 Python/compiler errors).
+    /// Returns `true` when the threshold is hit (resetting the counter).
+    pub fn record_script_failure_no_edit(&mut self, is_hard_failure: bool) -> bool {
+        if !is_hard_failure {
+            self.consecutive_script_failures_no_edit = 0;
+            return false;
+        }
+        self.consecutive_script_failures_no_edit += 1;
+        if self.consecutive_script_failures_no_edit >= 4 {
+            self.consecutive_script_failures_no_edit = 0;
+            return true;
+        }
+        false
     }
 
     /// Consume one stuck-recovery attempt if both the per-segment (without a
@@ -459,6 +487,39 @@ impl TurnState {
             });
         }
         None
+    }
+
+    /// Test whether a shell command exiting with code 1 represents a real
+    /// script/compiler/runtime failure rather than an informational non-zero
+    /// probe (`grep` no-match, `diff` differences, `test`/`[`).
+    pub fn is_hard_script_exit_one(command: &str, output: &str) -> bool {
+        if crate::tools_impl::dedup::bash_is_read_only(&json!({"command": command})) {
+            return false;
+        }
+        const ERROR_MARKERS: &[&str] = &[
+            "Traceback (most recent call last)",
+            "SyntaxError:",
+            "TypeError:",
+            "ValueError:",
+            "NameError:",
+            "AttributeError:",
+            "ImportError:",
+            "ModuleNotFoundError:",
+            "AssertionError",
+            "IndentationError:",
+            "KeyError:",
+            "IndexError:",
+            "RuntimeError:",
+            "error[E",
+            "error:",
+            "fatal:",
+            "FAILED",
+            "FAIL:",
+            "command not found",
+            "No such file or directory",
+            "Permission denied",
+        ];
+        ERROR_MARKERS.iter().any(|m| output.contains(m))
     }
 
     /// Record a `bash` command and its sanitized output to detect near-duplicate
@@ -1719,5 +1780,46 @@ mod tests {
             !injected.contains("stop calling tools"),
             "must not suggest wrapping up when latest batch errored: {injected:?}"
         );
+    }
+
+    #[test]
+    fn hard_script_exit_one_distinguishes_tracebacks_from_read_only_probes() {
+        assert!(TurnState::is_hard_script_exit_one(
+            "python3 -c 'import missing'",
+            "Traceback (most recent call last):\nModuleNotFoundError: No module named 'missing'"
+        ));
+        assert!(TurnState::is_hard_script_exit_one(
+            "gcc main.c",
+            "main.c:3:1: error: expected ';'"
+        ));
+        // Read-only grep/diff exit 1 must NEVER be flagged as hard script failure.
+        assert!(!TurnState::is_hard_script_exit_one(
+            "grep -rn 'error:' src/",
+            "src/a.rs:10: error: literal string"
+        ));
+        assert!(!TurnState::is_hard_script_exit_one(
+            "diff a.txt b.txt",
+            "1c1\n< FAILED\n---\n> OK"
+        ));
+        // Benign non-read-only exit 1 without failure markers is ignored.
+        assert!(!TurnState::is_hard_script_exit_one(
+            "python3 check.py",
+            "status: pending"
+        ));
+    }
+
+    #[test]
+    fn script_failure_no_edit_loop_fires_at_four_and_resets_on_edit() {
+        let mut s = fresh_state();
+        assert!(!s.record_script_failure_no_edit(true));
+        assert!(!s.record_script_failure_no_edit(true));
+        assert!(!s.record_script_failure_no_edit(true));
+        // File edit resets the streak so edit -> test -> edit -> test never false-triggers.
+        s.clear_cycle_state_after_file_edit();
+        assert!(!s.record_script_failure_no_edit(true));
+        assert!(!s.record_script_failure_no_edit(true));
+        assert!(!s.record_script_failure_no_edit(true));
+        assert!(s.record_script_failure_no_edit(true), "4th consecutive failure without edit must fire");
+        assert!(!s.record_script_failure_no_edit(true), "counter must reset after firing");
     }
 }

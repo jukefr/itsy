@@ -1099,6 +1099,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         .is_none_or(is_code_or_config_edit)
                     {
                         state.edited_since_last_verify = true;
+                        state.ran_check_since_last_edit = false;
                     }
                     batch_had_mutating = true;
                     batch_wrote_workspace = true;
@@ -1108,7 +1109,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         // Signal that a subsequent read_file on this path is
                         // legitimate — reset its loop counter so the agent can
                         // re-read after patching.
-                        session.mutable.lock().mutated_paths.insert(p.to_string());
+                        let edit_doom_sig = {
+                            let mut locked = session.mutable.lock();
+                            locked.mutated_paths.insert(p.to_string());
+                            locked.early_stop.record_file_edit(p)
+                        };
+                        if let Some(sig) = edit_doom_sig {
+                            emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", sig.message));
+                            deferred_user_msgs.push(json!({"role": "user", "content": sig.injection}));
+                        }
                     }
                     // Reset all bash loop counters and cycle history after any
                     // successful file edit: legitimate edit -> verify -> edit ->
@@ -1126,11 +1135,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // `git apply`) that can form mutating bash cycles.
                     if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
                         state.edited_since_last_verify = true;
+                        state.ran_check_since_last_edit = false;
                         batch_wrote_workspace = true;
                         let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                         locked.reset_other_bash_loop_keys(&current_key);
                         state.recent_bash_steps.clear();
                         state.stuck_recoveries_since_edit = 0;
+                        state.consecutive_script_failures_no_edit = 0;
                     }
                 }
 
@@ -1535,11 +1546,15 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 {
                     state.improvement_attempts.insert("__bash".into(), 0);
                     let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    if !itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
+                        state.ran_check_since_last_edit = true;
+                    }
                     if verification_targets
                         .as_ref()
                         .is_some_and(|vt| vt.matches_command(cmd_str))
                     {
                         state.edited_since_last_verify = false;
+                        session.mutable.lock().early_stop.record_verify_pass();
                     }
                 }
 
@@ -1547,14 +1562,11 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // Exit code 1 is informational for many programs (pdflatex, diff,
                 // test, grep) — only count exit codes > 1 as hard failures.
                 if name == "bash" || name == "run" {
-                    let exit_code = match result.get("error").and_then(|e| e.as_str()) {
+                    let raw_exit_code = match result.get("error").and_then(|e| e.as_str()) {
                         None => 0,
-                        Some(msg) => match parse_shell_exit_code(msg) {
-                            Some(1) => 0, // exit 1 = informational, not a hard failure
-                            Some(c) => c,
-                            None => 2,
-                        },
+                        Some(msg) => parse_shell_exit_code(msg).unwrap_or(2),
                     };
+                    let exit_code = if raw_exit_code == 1 { 0 } else { raw_exit_code };
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let bash_signal = {
                         session.mutable.lock().early_stop.record_bash_result(exit_code, command)
@@ -1564,8 +1576,29 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
+                    let writes_ws = itsy::tools_impl::dedup::bash_writes_workspace_file(&args);
+                    if !writes_ws {
+                        let is_hard_script_fail = raw_exit_code > 1
+                            || (raw_exit_code == 1
+                                && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
+                                    command,
+                                    &tool_content,
+                                ));
+                        if state.record_script_failure_no_edit(is_hard_script_fail) {
+                            emit_line(
+                                session,
+                                "  \x1b[33m⚠ script-failure loop: 4 consecutive failing shell runs without workspace edits — injecting recovery directive\x1b[0m",
+                            );
+                            state.set_recovery_temp(0.6, 2);
+                            state.thinking_cooldown_turns = 0;
+                            deferred_user_msgs.push(json!({
+                                "role": "user",
+                                "content": "[SYSTEM] Your last 4 shell runs all failed with errors without modifying any workspace files. Stop tweaking the same failing probe — read the exact traceback/error above carefully, inspect or fix the underlying workspace source file, or change your verification command.",
+                            }));
+                        }
+                    }
                     if name == "bash"
-                        && !itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
+                        && !writes_ws
                         && state.record_bash_outcome(command, &tool_content)
                     {
                         emit_line(
@@ -1815,9 +1848,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         }
 
         // Deterministic pre-completion verification gate: when workspace code
-        // files were modified after the last passing project verification
-        // command and an executable verification runner is available on `$PATH`,
-        // nudge once to run it before closing.
+        // files were modified after the last passing verification:
+        // 1. If a detected project verification runner is available on `$PATH`,
+        //    request it explicitly (`pytest`, `cargo test`, etc.).
+        // 2. Otherwise (standalone scripts, configs, repos without formal test
+        //    suites), if no successful shell check ran after the latest edit on
+        //    an action task, nudge once to verify changes against requirements
+        //    (`PreCompletionChecklistMiddleware` pattern).
         let available_verify_cmds: Vec<String> = verification_targets
             .as_ref()
             .map(|vt| vt.available_commands())
@@ -1827,29 +1864,46 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             && state.edited_since_last_verify
             && state.pre_completion_verify_nudges == 0
             && state.tool_calls_this_turn < state.max_tool_calls
-            && !available_verify_cmds.is_empty()
         {
-            state.pre_completion_verify_nudges += 1;
-            let cmds = available_verify_cmds.join(" or ");
-            emit_line(
-                session,
-                &format!(
-                    "  \x1b[33m⚠ pre-completion verification: edits unverified — requesting `{cmds}`\x1b[0m"
-                ),
-            );
-            let mut locked = session.mutable.lock();
-            if let Some(ref content) = content_opt {
-                locked
-                    .history
-                    .push(json!({"role": "assistant", "content": content}));
-            }
-            locked.history.push(json!({
-                "role": "user",
-                "content": format!(
+            let nudge_prompt = if !available_verify_cmds.is_empty() {
+                let cmds = available_verify_cmds.join(" or ");
+                emit_line(
+                    session,
+                    &format!(
+                        "  \x1b[33m⚠ pre-completion verification: edits unverified — requesting `{cmds}`\x1b[0m"
+                    ),
+                );
+                Some(format!(
                     "[SYSTEM] You modified workspace files without running the project verification command ({cmds}) after your latest edit. Run it now to verify everything passes before declaring the task complete."
-                ),
-            }));
-            continue;
+                ))
+            } else if !state.ran_check_since_last_edit
+                && matches!(task_type, "coding" | "editing" | "backend" | "debugging" | "multi_step")
+            {
+                emit_line(
+                    session,
+                    "  \x1b[33m⚠ pre-completion checklist: workspace edits unverified — requesting verification check\x1b[0m",
+                );
+                Some(
+                    "[SYSTEM] You modified workspace files without running any verification check after your latest edit. Before concluding, run a quick verification command (execute the modified script/binary, inspect the generated output, or check edge cases against the user's requirements) to confirm everything works."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            if let Some(prompt) = nudge_prompt {
+                state.pre_completion_verify_nudges += 1;
+                let mut locked = session.mutable.lock();
+                if let Some(ref content) = content_opt {
+                    locked
+                        .history
+                        .push(json!({"role": "assistant", "content": content}));
+                }
+                locked.history.push(json!({
+                    "role": "user",
+                    "content": prompt,
+                }));
+                continue;
+            }
         }
 
         // Stream/print the final response.
