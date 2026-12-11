@@ -1142,7 +1142,7 @@ fn rtk_rewrite(command: &str) -> String {
     command.to_string()
 }
 
-fn trim_output(s: &str, max: usize) -> String {
+pub fn trim_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }

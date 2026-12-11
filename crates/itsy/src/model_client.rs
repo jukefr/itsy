@@ -816,7 +816,7 @@ fn has_lexical_variety(bytes: &[u8]) -> bool {
 /// sentence/JSON key). Checks only the tail of `text` so it is O(1) per chunk
 /// and avoids false positives on normal code, numeric/hex/null arrays,
 /// Markdown tables, or whitespace/ASCII dividers.
-fn output_is_degenerating(text: &str) -> bool {
+pub fn output_is_degenerating(text: &str) -> bool {
     let bytes = text.as_bytes();
     let n = bytes.len();
     if n < 240 {
@@ -913,7 +913,7 @@ fn count_non_overlapping(haystack: &[u8], needle: &[u8]) -> usize {
 /// around an identical 120+ byte core 3+ times), while avoiding false positives
 /// when the model legitimately quotes a traceback or before/after code block
 /// twice during analysis.
-fn reasoning_is_looping(reasoning: &str) -> bool {
+pub fn reasoning_is_looping(reasoning: &str) -> bool {
     if reasoning.len() < 1500 {
         return false;
     }
