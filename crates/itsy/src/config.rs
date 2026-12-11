@@ -56,6 +56,14 @@ pub struct ModelConfig {
     pub timeout: u64,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Optional explicit sampling temperature override (0.0–2.0). When `None`,
+    /// uses adaptive/default temperature (0.1 for coding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Optional RNG seed forwarded to OpenAI-compatible servers (Ollama,
+    /// llama.cpp, vLLM, OpenAI) for reproducible evaluation runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +852,8 @@ fn base_default_config() -> Config {
             base_url: "http://localhost:1234/v1".into(),
             timeout: 300,
             api_key: None,
+            temperature: None,
+            seed: None,
         },
         context: ContextConfig {
             max_budget_pct: 70,
@@ -1416,6 +1426,8 @@ temp_adapt = true
                 base_url: "http://localhost".into(),
                 timeout: 60,
                 api_key: Some("cfg-key".into()),
+                temperature: None,
+                seed: None,
             },
             context: ContextConfig { max_budget_pct: 70, detected_window: 32_768, working_memory_tokens: 8192, summary_threshold: 8000 },
             tools: ToolsConfig { bash_timeout: 30, tool_routing: "direct".into(), web_browse: false, shell_persist: true, shell_contain: false, rtk: true },
