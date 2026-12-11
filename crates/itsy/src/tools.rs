@@ -137,12 +137,20 @@ pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &Tool
                 .chain(deps.mcp_tools.iter())
                 .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
                 .collect();
+            let graph_disabled = config.code_graph.disable;
             let filtered: Vec<Value> = all_tools
                 .iter()
                 .filter(|t| {
                     t.pointer("/function/name")
                         .and_then(|v| v.as_str())
-                        .map(|n| allowed.contains(&n) || extra_names.contains(n))
+                        .map(|n| {
+                            if graph_disabled
+                                && matches!(n, "graph_search" | "explain_symbol" | "list_projects")
+                            {
+                                return false;
+                            }
+                            allowed.contains(&n) || extra_names.contains(n)
+                        })
                         .unwrap_or(false)
                 })
                 .cloned()
@@ -268,5 +276,26 @@ mod tests {
         let tools = get_all_tools(&cfg, Some("respond"), &ToolDeps::default());
         assert!(tools.is_empty(),
             "respond category must strip tools, got {} tools", tools.len());
+    }
+
+    #[test]
+    fn plan_category_is_lean_orthogonal_and_gates_disabled_code_graph() {
+        let mut cfg = test_config();
+        cfg.code_graph.disable = false;
+        let with_graph: Vec<String> = get_all_tools(&cfg, Some("plan"), &ToolDeps::default())
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert_eq!(with_graph.len(), 10, "expected 10 orthogonal tools with graph: {with_graph:?}");
+        assert!(with_graph.iter().any(|n| n == "graph_search"));
+        assert!(!with_graph.iter().any(|n| n == "find_and_read" || n == "search_and_read"));
+
+        cfg.code_graph.disable = true;
+        let without_graph: Vec<String> = get_all_tools(&cfg, Some("plan"), &ToolDeps::default())
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        assert_eq!(without_graph.len(), 9, "expected 9 orthogonal tools without graph: {without_graph:?}");
+        assert!(!without_graph.iter().any(|n| n == "graph_search"));
     }
 }
