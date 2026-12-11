@@ -105,15 +105,8 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     messages.extend(processed);
     let messages = consolidate_system_messages(messages);
 
-    // Temperature precedence: explicit stuck-loop recovery override > user/CLI
-    // `--set temperature=` override > adaptive/default temperature (0.1).
-    let (cfg_temp, cfg_seed) = {
-        let s = crate::settings::get();
-        (s.temperature, s.seed)
-    };
+    // Adaptive temperature: bumps with repair history if enabled.
     let temperature = if let Some(t) = ctx.temperature_override {
-        t
-    } else if let Some(t) = cfg_temp {
         t
     } else if ctx.temp_adapt {
         let task = ctx.current_task_type.unwrap_or("coding");
@@ -165,7 +158,6 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         "messages": messages,
     });
     apply_token_and_temp_fields(&mut body, ctx.base_url, ctx.model_name, max_tokens, temperature);
-    apply_seed_field(&mut body, ctx.base_url, ctx.model_name, cfg_seed);
     // INTENTIONAL: only include `tools` when the list is non-empty.
     // Qwen3 via llama-server interprets `"tools": []` as "tool use
     // enabled with no tools", which still triggers the tool-call
@@ -473,13 +465,7 @@ pub async fn chat_completion_streaming(
     messages.extend(processed);
     let messages = consolidate_system_messages(messages);
 
-    let (cfg_temp, cfg_seed) = {
-        let s = crate::settings::get();
-        (s.temperature, s.seed)
-    };
     let temperature = if let Some(t) = ctx.temperature_override {
-        t
-    } else if let Some(t) = cfg_temp {
         t
     } else if ctx.temp_adapt {
         let task = ctx.current_task_type.unwrap_or("coding");
@@ -519,7 +505,6 @@ pub async fn chat_completion_streaming(
         body["stream_options"] = json!({"include_usage": true});
     }
     apply_token_and_temp_fields(&mut body, ctx.base_url, ctx.model_name, max_tokens, temperature);
-    apply_seed_field(&mut body, ctx.base_url, ctx.model_name, cfg_seed);
     if !ctx.tools.is_empty() {
         body["tools"] = json!(ctx.tools);
     }
@@ -1994,27 +1979,6 @@ fn apply_token_and_temp_fields(
     }
 }
 
-/// Forward an optional RNG `seed` to OpenAI-compatible endpoints (Ollama,
-/// llama.cpp, vLLM, OpenAI) when configured via `[model].seed` or `--set seed=N`.
-fn apply_seed_field(body: &mut Value, base_url: &str, model_name: &str, seed: Option<u64>) {
-    let Some(s) = seed else {
-        return;
-    };
-    let url_lower = base_url.to_ascii_lowercase();
-    let model_lower = model_name.to_ascii_lowercase();
-    let is_openai_reasoning = url_lower.contains("api.openai.com")
-        && (model_lower.starts_with("o1")
-            || model_lower.starts_with("o3")
-            || model_lower.starts_with("o4")
-            || model_lower.starts_with("gpt-5")
-            || model_lower.contains("/o1")
-            || model_lower.contains("/o3")
-            || model_lower.contains("/o4"));
-    if !is_openai_reasoning {
-        body["seed"] = json!(s);
-    }
-}
-
 fn strip_trailing_json_commas(input: &str) -> String {
     static TRAILING_COMMA_RE: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| {
@@ -2770,14 +2734,8 @@ mod tests {
 
         let mut local_body = json!({});
         apply_token_and_temp_fields(&mut local_body, "http://localhost:8080/v1", "o3-local", 4096, 0.2);
-        apply_seed_field(&mut local_body, "http://localhost:8080/v1", "o3-local", Some(42));
         assert_eq!(local_body["max_tokens"], 4096);
         assert_eq!(local_body["temperature"], 0.2);
-        assert_eq!(local_body["seed"], 42);
-
-        let mut cloud_body = json!({});
-        apply_seed_field(&mut cloud_body, "https://api.openai.com/v1", "o3-mini", Some(42));
-        assert!(cloud_body.get("seed").is_none());
     }
 
     #[test]

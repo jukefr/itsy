@@ -487,13 +487,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
     } else {
         Some(itsy::verification::discover(&session.ro.cwd))
     };
-    let initial_git_head = {
-        let cwd_g = session.ro.cwd.clone();
-        tokio::task::spawn_blocking(move || itsy::verification::current_git_head(&cwd_g))
-            .await
-            .ok()
-            .flatten()
-    };
 
     // Cache the static `messages[0]` system prompt once per session and pin
     // query-dependent `<itsy:context>` onto this turn's user message index so
@@ -951,27 +944,17 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 let mut args: Value = match serde_json::from_str(args_str) {
                     Ok(v) => v,
                     Err(_) => {
-                        if let Some(repaired) =
-                            itsy::runtime::features::repair::try_repair_json_locally(args_str)
-                        {
-                            repaired
-                        } else if !is_local_llm_endpoint(&cfg.model.base_url) {
-                            // Remote endpoints can afford an out-of-band LLM repair call
-                            // without evicting a local single-slot KV prefix cache.
-                            let repair = itsy::runtime::features::repair::repair_tool_call(
-                                args_str,
-                                "Invalid JSON",
-                                "",
-                            )
-                            .await;
-                            if repair.ok {
-                                if let Some(rep) = repair.repaired_call {
-                                    serde_json::from_str(&rep).unwrap_or_else(|_| json!({}))
-                                } else {
-                                    json!({})
-                                }
+                        // Repair attempt via features adapter.
+                        let repair = itsy::runtime::features::repair::repair_tool_call(
+                            args_str,
+                            "Invalid JSON",
+                            "",
+                        )
+                        .await;
+                        if repair.ok {
+                            if let Some(rep) = repair.repaired_call {
+                                serde_json::from_str(&rep).unwrap_or_else(|_| json!({}))
                             } else {
-                                emit_err(session, &format!("  \x1b[31m✗ Failed to parse args for {name}\x1b[0m"));
                                 json!({})
                             }
                         } else {
@@ -1424,18 +1407,8 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             } else {
                                 String::new()
                             };
-                            let err_ctx = {
-                                let target_path = session.ro.cwd.join(&file_path);
-                                tokio::fs::read_to_string(&target_path)
-                                    .await
-                                    .ok()
-                                    .map(|src| itsy::governor::format_error_line_context(&src, &errors))
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| format!("\n\n{s}"))
-                                    .unwrap_or_default()
-                            };
                             let fix_prompt = format!(
-                                "[AUTO-VALIDATE] The edit to {file_path} was saved, but syntax/compiler verification reported errors (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{err_ctx}{test_hint}\n\nFix these errors directly using read_and_patch. Do NOT rewrite the whole file or repeat the same approach that failed before.",
+                                "[AUTO-VALIDATE] The edit to {file_path} was saved, but syntax/compiler verification reported errors (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{test_hint}\n\nFix these errors directly. Do NOT rewrite the whole file or repeat the same approach that failed before.",
                                 errors.join("\n"),
                             );
                             deferred_user_msgs.push(json!({
@@ -1481,13 +1454,9 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             emit_line(session, &format!("  \x1b[33m◇ DECOMPOSE: {reason}\x1b[0m"));
                             emit_line(session, &format!("  \x1b[90m  Strategy: {kind}\x1b[0m"));
                             state.improvement_attempts.insert(file_path.clone(), 0);
-                            let err_ctx = {
-                                let s = itsy::governor::format_error_line_context(&file_content, &errors);
-                                if s.is_empty() { String::new() } else { format!("\n\n{s}") }
-                            };
                             deferred_user_msgs.push(json!({
                                 "role": "user",
-                                "content": format!("[DECOMPOSE] After {MAX_IMPROVE_ITERATIONS} failed fix attempts, changing strategy.\n\n{instruction}{err_ctx}\n\nFile length: {lines} lines."),
+                                "content": format!("[DECOMPOSE] After {MAX_IMPROVE_ITERATIONS} failed fix attempts, changing strategy.\n\n{instruction}\n\nFile length: {lines} lines."),
                             }));
                             // Avoid using the unused field by recording the
                             // governor's chosen strategy in the trace.
@@ -1843,54 +1812,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         if let Some(GuardAction::Inject { ref message }) = text_streak_action {
             emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
             continue;
-        }
-
-        // Deterministic pre-completion workspace hygiene gate: before accepting
-        // a final reply after mutating work, catch leftover git conflict
-        // markers, unfinished merges/rebases, or syntax errors in touched
-        // scripts/configs (including files written via bash).
-        if state.current_category.as_deref() != Some("respond")
-            && content_opt.is_some()
-            && state.had_mutating_call
-            && state.pre_completion_hygiene_nudges == 0
-            && state.tool_calls_this_turn < state.max_tool_calls
-        {
-            let edited_paths = session.shared.read().file_state.edited_paths();
-            let cwd_h = session.ro.cwd.clone();
-            let init_head = initial_git_head.clone();
-            let hygiene_issues = tokio::task::spawn_blocking(move || {
-                itsy::verification::check_workspace_hygiene(&cwd_h, init_head.as_deref(), &edited_paths)
-            })
-            .await
-            .unwrap_or_default();
-            if !hygiene_issues.is_empty() {
-                state.pre_completion_hygiene_nudges += 1;
-                emit_line(
-                    session,
-                    &format!(
-                        "  \x1b[33m⚠ pre-completion hygiene: {} issue(s) found — requesting fix before exit\x1b[0m",
-                        hygiene_issues.len()
-                    ),
-                );
-                let list = hygiene_issues
-                    .iter()
-                    .map(|s| format!("- {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let mut locked = session.mutable.lock();
-                if let Some(ref content) = content_opt {
-                    locked
-                        .history
-                        .push(json!({"role": "assistant", "content": content}));
-                }
-                locked.history.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "[SYSTEM] Pre-completion check found workspace issue(s) that must be fixed before finishing:\n{list}\nFix these issue(s) and verify cleanly before replying."
-                    ),
-                }));
-                continue;
-            }
         }
 
         // Deterministic pre-completion verification gate: when workspace code

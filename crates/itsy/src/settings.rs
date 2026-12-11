@@ -77,10 +77,6 @@ pub struct Settings {
     /// Reasoning-token budget per turn (was `ITSY_THINKING_BUDGET`).
     /// 0 = use per-task heuristic.
     pub thinking_budget: u32,
-    /// Optional explicit base sampling temperature (0.0–2.0). `None` = adaptive/default.
-    pub temperature: Option<f64>,
-    /// Optional RNG seed forwarded in OpenAI-compatible chat requests.
-    pub seed: Option<u64>,
 
     // ── context ──────────────────────────────────────────────────
     /// Detected context window (auto-detected from /props, fallback to configured).
@@ -191,8 +187,6 @@ impl Settings {
 
             max_output_tokens: 0,
             thinking_budget: 0,
-            temperature: None,
-            seed: None,
 
             // ── context ──────────────────────────────────────────────
             detected_window: 0,
@@ -261,8 +255,6 @@ impl Settings {
         s.provider = cfg.model.provider.clone();
         s.base_url = cfg.model.base_url.clone();
         s.api_key = cfg.model.api_key.clone();
-        s.temperature = cfg.model.temperature;
-        s.seed = cfg.model.seed;
         s.model_strong = cfg.models.as_ref().map(|m| m.strong.clone());
         s.detected_window = cfg.context.detected_window;
         s.max_budget_pct = cfg.context.max_budget_pct;
@@ -341,26 +333,6 @@ impl Settings {
             }
             "model.api_key" | "api_key" => {
                 self.api_key = if value.is_empty() { None } else { Some(value.to_string()) };
-            }
-            "model.temperature" | "temperature" => {
-                let v = value.trim().to_ascii_lowercase();
-                if v.is_empty() || v == "none" || v == "auto" {
-                    self.temperature = None;
-                } else {
-                    let t = parse_f64(&v)?;
-                    if !t.is_finite() || !(0.0..=2.0).contains(&t) {
-                        return Err(format!("temperature must be between 0.0 and 2.0, got `{value}`"));
-                    }
-                    self.temperature = Some(t);
-                }
-            }
-            "model.seed" | "seed" => {
-                let v = value.trim().to_ascii_lowercase();
-                if v.is_empty() || v == "none" || v == "auto" {
-                    self.seed = None;
-                } else {
-                    self.seed = Some(parse_u64(&v)?);
-                }
             }
             "context.detected_window" | "detected_window" => {
                 self.detected_window = parse_u32(value)?;
@@ -465,8 +437,6 @@ impl Settings {
         cfg.model.provider = self.provider.clone();
         cfg.model.base_url = self.base_url.clone();
         cfg.model.api_key = self.api_key.clone();
-        cfg.model.temperature = self.temperature;
-        cfg.model.seed = self.seed;
 
         cfg.context.detected_window = self.detected_window;
         cfg.context.max_budget_pct = self.max_budget_pct;
@@ -824,30 +794,5 @@ mod tests {
         assert!(cfg.traces.disable);
         assert!(!cfg.security.allow_outside_paths);
         assert!(!cfg.updates.check);
-    }
-
-    #[test]
-    fn override_temperature_and_seed_validate_and_sync() {
-        let mut cfg = crate::config::load_config(&crate::config::Flags::default());
-        let mut s = from_full_config(&cfg);
-        assert_eq!(s.temperature, None);
-        assert_eq!(s.seed, None);
-
-        s.apply_set_override("temperature", "0").unwrap();
-        s.apply_set_override("seed", "42").unwrap();
-        assert_eq!(s.temperature, Some(0.0));
-        assert_eq!(s.seed, Some(42));
-        s.apply_to_config(&mut cfg);
-        assert_eq!(cfg.model.temperature, Some(0.0));
-        assert_eq!(cfg.model.seed, Some(42));
-
-        assert!(s.apply_set_override("model.temperature", "-0.1").is_err());
-        assert!(s.apply_set_override("model.temperature", "2.5").is_err());
-        assert!(s.apply_set_override("model.seed", "not-a-number").is_err());
-
-        s.apply_set_override("model.temperature", "auto").unwrap();
-        s.apply_set_override("model.seed", "none").unwrap();
-        assert_eq!(s.temperature, None);
-        assert_eq!(s.seed, None);
     }
 }

@@ -216,8 +216,6 @@ mod tests {
                 base_url: "http://localhost:0/v1".into(),
                 timeout: 60,
                 api_key: None,
-                temperature: None,
-                seed: None,
             },
             context: ContextConfig {
                 max_budget_pct: 70,

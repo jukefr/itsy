@@ -136,24 +136,7 @@ pub fn bash_is_read_only(args: &Value) -> bool {
             return false;
         }
         if head == "git" {
-            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            let mut idx = 1usize;
-            while idx < tokens.len() {
-                let tok = tokens[idx];
-                if matches!(
-                    tok,
-                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
-                ) {
-                    idx += 2;
-                    continue;
-                }
-                if tok.starts_with('-') {
-                    idx += 1;
-                    continue;
-                }
-                break;
-            }
-            let sub = tokens.get(idx).copied().unwrap_or("");
+            let sub = trimmed.split_whitespace().nth(1).unwrap_or("");
             const GIT_READONLY: &[&str] = &[
                 "status", "diff", "log", "show", "branch", "remote",
                 "blame", "tag", "config", "ls-files", "ls-tree",
@@ -632,10 +615,6 @@ mod tests {
         // Read-only git merge-base / od / inspection loops must be classified as read-only.
         assert!(bash_is_read_only(&b("cd /app && git merge-base --is-ancestor abc master && echo yes || echo no")));
         assert!(bash_is_read_only(&b("for h in a b c; do git show --stat $h | head -20; done")));
-        assert!(bash_is_read_only(&b("git -C /app/repo status && git -C /app/repo log --oneline -5")));
-        assert!(bash_is_read_only(&b("git --no-pager -C /app/repo diff HEAD~1")));
-        assert!(!bash_is_read_only(&b("git -C /app/repo commit -m msg")));
-        assert!(!bash_is_read_only(&b("git -C /app/repo merge abc")));
         assert!(bash_is_read_only(&b("od -c data/ACCOUNTS.DAT | head -20")));
         // Loops containing mutating commands remain impure (both single-line and multiline).
         assert!(!bash_is_read_only(&b("for f in a b; do rm $f; done")));

@@ -280,7 +280,6 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
             }
             "js" | "mjs" => Some(("node", vec!["--check".into(), sandbox_file.to_string_lossy().into()])),
             "go" => Some(("gofmt", vec!["-e".into(), sandbox_file.to_string_lossy().into()])),
-            "sh" => Some(("bash", vec!["-n".into(), sandbox_file.to_string_lossy().into()])),
             "json" => {
                 match fs::read_to_string(&full) {
                     Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
@@ -288,30 +287,6 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
                             result.compiled = true;
                         }
                         Err(e) => result.errors.push(e.to_string()),
-                    },
-                    Err(e) => result.errors.push(e.to_string()),
-                }
-                None
-            }
-            "toml" => {
-                match fs::read_to_string(&full) {
-                    Ok(content) => match toml::from_str::<toml::Value>(&content) {
-                        Ok(_) => {
-                            result.compiled = true;
-                        }
-                        Err(e) => {
-                            let mut err_msg = truncate(&e.to_string(), 500);
-                            if err_msg.contains("expected")
-                                && err_msg.contains('{')
-                                && err_msg.contains(':')
-                                && err_msg.contains('}')
-                            {
-                                err_msg.push_str(
-                                    "\nHint: TOML inline tables use `=` between keys and values, not JSON `:` (e.g. {key = \"value\"}).",
-                                );
-                            }
-                            result.errors.push(err_msg);
-                        }
                     },
                     Err(e) => result.errors.push(e.to_string()),
                 }
@@ -328,15 +303,7 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
         if which::which(cmd).is_ok() {
             match run_with_timeout(cmd, &args, &workdir, Duration::from_secs(15)) {
                 Ok(()) => result.compiled = true,
-                Err(e) => {
-                    let sandbox_str = sandbox_file.to_string_lossy();
-                    let cleaned = if !sandbox_str.is_empty() {
-                        e.replace(sandbox_str.as_ref(), file_path)
-                    } else {
-                        e
-                    };
-                    result.errors.push(truncate(&cleaned, 500));
-                }
+                Err(e) => result.errors.push(truncate(&e, 500)),
             }
         } else {
             // Syntax tool not installed in this environment — don't emit a bogus compile error.
@@ -377,56 +344,6 @@ fn find_manifest_dir(file: &Path, cwd: &Path, manifest: &str) -> Option<PathBuf>
     } else {
         None
     }
-}
-
-/// Extract the first 1-based source line number mentioned in compiler/syntax
-/// error messages (Python `line 53`, Rust/Go/TS/C `file.rs:9:5`, TypeScript
-/// `app.ts(12,5)`, bash `line 7:`, JSON/TOML `at line 4`).
-pub fn extract_error_line_number(errors: &[String]) -> Option<usize> {
-    static RE_LINE_WORD: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?i)\bline\s+(\d+)\b").unwrap());
-    static RE_FILE_COLON: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"\.(?:rs|py|js|mjs|cjs|ts|tsx|go|sh|bash|c|cc|cpp|cxx|h|hpp|json|toml):(\d+)(?::\d+)?")
-            .unwrap()
-    });
-    static RE_TS_PAREN: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"\.(?:ts|tsx|js|mjs)\((\d+),\s*\d+\)").unwrap());
-
-    for err in errors {
-        for re in [&*RE_LINE_WORD, &*RE_FILE_COLON, &*RE_TS_PAREN] {
-            if let Some(caps) = re.captures(err) {
-                if let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<usize>().ok()) {
-                    if n >= 1 {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Format a compact, secret-redacted numbered context window (5 lines before,
-/// 3 lines after) around the first reported error line in `file_content` so
-/// `[AUTO-VALIDATE]` / `[DECOMPOSE]` gives small models immediate visibility
-/// into unclosed delimiters or prior-line syntax bugs without an extra read.
-pub fn format_error_line_context(file_content: &str, errors: &[String]) -> String {
-    let Some(err_line) = extract_error_line_number(errors) else {
-        return String::new();
-    };
-    let lines: Vec<&str> = file_content.split('\n').collect();
-    if lines.is_empty() || err_line > lines.len() {
-        return String::new();
-    }
-    let lo = err_line.saturating_sub(5).max(1);
-    let hi = (err_line + 3).min(lines.len());
-    let mut out = format!("Context around line {err_line}:\n");
-    for idx in lo..=hi {
-        let marker = if idx == err_line { ">>>" } else { "   " };
-        let safe_line = crate::security::sanitize_tool_output(lines[idx - 1]);
-        out.push_str(&format!("{marker}{idx:>4}│ {safe_line}\n"));
-    }
-    out.trim_end_matches('\n').to_string()
 }
 
 /// Filter workspace compiler output strictly to hard errors in the edited file
@@ -988,64 +905,5 @@ error: could not compile `demo` (lib) due to 1 previous error
         let good = verify_code_in("src/lib.rs", dir.path());
         assert!(good.passed, "valid Rust file should pass verify_code_in: {good:?}");
         assert!(good.errors.is_empty());
-    }
-
-    #[test]
-    fn verify_code_in_validates_toml_and_rewrites_sandbox_paths_with_line_context() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("bad.toml"), "[section\nkey = 1\n").unwrap();
-        let bad_toml = verify_code_in("bad.toml", dir.path());
-        assert!(!bad_toml.passed, "invalid TOML must fail verify_code_in");
-        assert!(!bad_toml.errors.is_empty());
-
-        fs::write(dir.path().join("good.toml"), "[section]\nkey = 1\n").unwrap();
-        let good_toml = verify_code_in("good.toml", dir.path());
-        assert!(good_toml.passed, "valid TOML must pass verify_code_in: {good_toml:?}");
-
-        // JSON-style colon inside a TOML inline table gets a concise syntax hint.
-        fs::write(
-            dir.path().join("inline_colon.toml"),
-            "[tool.pkg]\nmap = {\"a\": \"b\"}\n",
-        )
-        .unwrap();
-        let colon_toml = verify_code_in("inline_colon.toml", dir.path());
-        assert!(!colon_toml.passed, "colon in TOML inline table must fail");
-        assert!(
-            colon_toml.errors.iter().any(|e| e.contains("TOML inline tables use `=`")),
-            "expected TOML inline-table hint, got: {:?}",
-            colon_toml.errors
-        );
-
-        // Python syntax error must rewrite sandbox temp path to real file_path
-        // and produce an actionable numbered context window around the error line.
-        if which::which("python3").is_ok() {
-            let py_src = "def f(x):\n    y = (\n        x + 1\n    return y\n";
-            fs::write(dir.path().join("broken.py"), py_src).unwrap();
-            let bad_py = verify_code_in("broken.py", dir.path());
-            assert!(!bad_py.passed, "syntax-broken Python must fail");
-            let joined = bad_py.errors.join("\n");
-            assert!(
-                joined.contains("broken.py") && !joined.contains(".tmp"),
-                "sandbox temp path must be replaced with file_path: {joined:?}"
-            );
-            let ctx = format_error_line_context(py_src, &bad_py.errors);
-            assert!(ctx.contains("Context around line"), "got {ctx:?}");
-            assert!(ctx.contains(">>>"), "must highlight reported error line: {ctx:?}");
-            assert!(ctx.contains("y = ("), "must include prior unclosed-paren line: {ctx:?}");
-        }
-
-        // Line extraction works across Rust, TypeScript, and JSON formats.
-        assert_eq!(
-            extract_error_line_number(&["src/lib.rs:9:5: error[E0308]: mismatched types".into()]),
-            Some(9)
-        );
-        assert_eq!(
-            extract_error_line_number(&["app.ts(14,3): error TS2304: Cannot find name".into()]),
-            Some(14)
-        );
-        assert_eq!(
-            extract_error_line_number(&["expected value at line 3 column 7".into()]),
-            Some(3)
-        );
     }
 }

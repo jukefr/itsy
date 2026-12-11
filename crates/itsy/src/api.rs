@@ -256,10 +256,8 @@ impl ItsyApi {
                             .pointer("/function/arguments")
                             .and_then(|v| v.as_str())
                             .unwrap_or("{}");
-                        let args: Value = serde_json::from_str(args_str)
-                            .ok()
-                            .or_else(|| crate::runtime::features::repair::try_repair_json_locally(args_str))
-                            .unwrap_or_else(|| serde_json::json!({}));
+                        let args: Value =
+                            serde_json::from_str(args_str).unwrap_or_else(|_| serde_json::json!({}));
 
                         self.emit(AgentEvent::ToolStart { name: name.clone(), args: args.clone() });
                         let tool_start = std::time::Instant::now();
@@ -392,7 +390,7 @@ mod tests {
             ContextConfig, GitConfig, ModelConfig, ToolsConfig, TuiConfig,
         };
         Config {
-            model: ModelConfig { provider: "openai".into(), name: "test".into(), base_url: "http://localhost:1234/v1".into(), timeout: 60, api_key: None, temperature: None, seed: None },
+            model: ModelConfig { provider: "openai".into(), name: "test".into(), base_url: "http://localhost:1234/v1".into(), timeout: 60, api_key: None },
             context: ContextConfig { max_budget_pct: 70, detected_window: 32_768, working_memory_tokens: 8192, summary_threshold: 8000 },
             tools: ToolsConfig { bash_timeout: 30, tool_routing: "direct".into(), web_browse: false, shell_persist: true, shell_contain: false, rtk: true },
             tui: TuiConfig { show_token_usage: false, auto_approve: false, theme: "dark".into(), classic: false },

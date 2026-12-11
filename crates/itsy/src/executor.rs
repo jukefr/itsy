@@ -59,92 +59,6 @@ pub fn first_n_lines(s: &str, n: usize) -> &str {
     s
 }
 
-/// Extract a compact structural symbol outline (line number + signature) from
-/// the omitted middle slice `omit_start..omit_end` of a large (>400-line) file
-/// so the model can jump directly to relevant `start_line..end_line` ranges
-/// without blind sequential reads or extra `grep` turns.
-fn extract_file_outline(
-    path: &str,
-    lines: &[&str],
-    omit_start: usize,
-    omit_end: usize,
-    max_entries: usize,
-) -> String {
-    if omit_start >= omit_end || omit_end > lines.len() || max_entries == 0 {
-        return String::new();
-    }
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let is_doc = matches!(ext.as_deref(), Some("md" | "markdown" | "txt" | "rst"));
-    let is_ini = matches!(ext.as_deref(), Some("toml" | "ini" | "cfg" | "conf"));
-
-    static CODE_SYM_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
-            r"^(?:\s{0,4}(?:async\s+)?def\s+\w+|\s{0,4}class\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+\w+|\s{0,2}func\s+(?:\([^)]*\)\s*)?\w+|type\s+\w+\s+(?:struct|interface)\b|module\s+[A-Z]\w*)",
-        )
-        .expect("valid regex literal")
-    });
-    static DOC_HEAD_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^#{1,3}\s+\S").expect("valid regex literal")
-    });
-    static INI_SEC_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^\[[A-Za-z0-9_.\-]+\]\s*$").expect("valid regex literal")
-    });
-
-    let mut matches: Vec<(usize, String)> = Vec::new();
-    for (offset, raw) in lines[omit_start..omit_end].iter().enumerate() {
-        let trimmed_end = raw.trim_end();
-        if trimmed_end.is_empty() || trimmed_end.len() > 240 {
-            continue;
-        }
-        let matched = if is_doc {
-            DOC_HEAD_RE.is_match(trimmed_end)
-        } else if is_ini {
-            INI_SEC_RE.is_match(trimmed_end)
-        } else {
-            CODE_SYM_RE.is_match(trimmed_end)
-        };
-        if matched {
-            let line_no = omit_start + offset + 1;
-            let clean = sanitize_tool_output(trimmed_end);
-            let compact: String = if clean.chars().count() > 76 {
-                let mut s: String = clean.chars().take(73).collect();
-                s.push_str("...");
-                s
-            } else {
-                clean
-            };
-            matches.push((line_no, compact));
-        }
-    }
-    if matches.is_empty() {
-        return String::new();
-    }
-
-    let total_syms = matches.len();
-    let selected: Vec<&(usize, String)> = if total_syms <= max_entries {
-        matches.iter().collect()
-    } else {
-        (0..max_entries)
-            .map(|i| {
-                let idx = (i * (total_syms - 1)) / (max_entries - 1).max(1);
-                &matches[idx]
-            })
-            .collect()
-    };
-
-    let mut out = String::new();
-    for (line_no, text) in selected {
-        out.push_str(&format!("\n  L{line_no:>4}: {text}"));
-    }
-    if total_syms > max_entries {
-        out.push_str(&format!("\n  ... ({} total symbols in omitted range)", total_syms));
-    }
-    out
-}
-
 /// Cap a tool result to a context-aware character limit.
 ///
 /// `context_ratio` is `last_prompt_tokens / detected_window` (0.0 = empty,
@@ -448,18 +362,10 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
                 .map(|(i, clean)| format!("{:>4}│ {clean}", tail_start + i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let outline = extract_file_outline(path, &lines, head_end, tail_start, 35);
-            let divider = if outline.is_empty() {
-                format!("... ({omitted} lines omitted) ...")
-            } else {
-                format!(
-                    "... ({omitted} lines omitted — symbols in omitted range; pass start_line/end_line to inspect):{outline}\n... (end of outline) ..."
-                )
-            };
             let note = format_file_redaction_note(&preview_redacted_lines);
             return json!({
                 "result": format!(
-                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n{divider}\n{tail_part}{note}",
+                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n... ({omitted} lines omitted) ...\n{tail_part}{note}",
                     tail_start + 1
                 )
             });
@@ -512,33 +418,6 @@ async fn exec_read_original_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exec
     }
 }
 
-/// Returns true when `full_path` lives under an OS scratch directory (`/tmp`,
-/// `/var/tmp`, or `std::env::temp_dir()`) AND is outside the active workspace
-/// `cwd`. Scratch scripts created outside the project can be freely rewritten
-/// with `write_file`, while existing workspace files (including workspaces
-/// residing under `/tmp/...`) keep strict overwrite protection.
-fn is_scratch_temp_path(full_path: &Path, cwd: &Path) -> bool {
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if full_path.starts_with(&cwd_canon) || full_path.starts_with(cwd) {
-        return false;
-    }
-    let sys_tmp = std::env::temp_dir();
-    let sys_tmp_canon = fs::canonicalize(&sys_tmp).unwrap_or_else(|_| sys_tmp.clone());
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut roots: Vec<PathBuf> = vec![sys_tmp, sys_tmp_canon];
-    #[cfg(unix)]
-    {
-        for p in ["/tmp", "/var/tmp"] {
-            let pb = PathBuf::from(p);
-            if let Ok(canon) = fs::canonicalize(&pb) {
-                roots.push(canon);
-            }
-            roots.push(pb);
-        }
-    }
-    roots.iter().any(|root| full_path.starts_with(root) && full_path != root)
-}
-
 async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(path) = extract_path_arg(args) else {
         return missing_path_error("write_file", args);
@@ -549,17 +428,16 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     };
     // Refuse to clobber pre-existing repository files — those must use
     // read_and_patch so the model always works from current content.
-    // However, allow overwriting files created from scratch during this session
-    // OR scratch files under system temp dirs outside `cwd` (e.g. `/tmp/test.py`)
-    // so rewriting a throwaway script doesn't waste a turn.
+    // However, if the agent created this file from scratch during the current
+    // session (recorded original == ""), allow overwriting it cleanly so a
+    // full rewrite of a newly authored script doesn't waste an entire turn.
     let created_this_session = ctx
         .file_state
         .get_original(&safe.full_path)
         .as_deref()
         == Some("");
-    let allow_scratch_overwrite = is_scratch_temp_path(&safe.full_path, cwd);
     let existing_before = if safe.full_path.exists() {
-        if !created_this_session && !allow_scratch_overwrite {
+        if !created_this_session {
             return json!({
                 "error": format!(
                     "write_file rejected: '{path}' already exists. \
@@ -593,13 +471,8 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     }
     ctx.read_tracker.record_write(&safe.full_path, cwd);
     get_read_tracker().record_write(&safe.full_path, cwd);
-    if existing_before.is_none() {
-        ctx.file_state.record_created(&safe.full_path, content);
-        get_file_state_tracker().record_created(&safe.full_path, content);
-    } else {
-        ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
-        get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
-    }
+    ctx.file_state.record_write_with_original(&safe.full_path, Some(""), content);
+    get_file_state_tracker().record_write_with_original(&safe.full_path, Some(""), content);
     let lines = content.split('\n').count();
     if existing_before.is_some() {
         json!({
@@ -1090,31 +963,30 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         };
         let trimmed = trim_output(&result.stdout, max_output);
         let red_note = format_output_redaction_note(result.redacted_count);
-        let placeholder_note = format_redaction_placeholder_hint(&command);
         if result.timed_out {
             return json!({
-                "result": format!("{}{red_note}{placeholder_note}", format_bash_timeout_output(&trimmed)),
+                "result": format!("{}{red_note}", format_bash_timeout_output(&trimmed)),
                 "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
                 "command": command,
             });
         }
         if let Some(err) = result.error {
             let body = if trimmed.is_empty() {
-                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`){placeholder_note}")
+                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`)")
             } else {
-                format!("{trimmed}{red_note}{placeholder_note}\n[shell error: {err} — shell restarted]")
+                format!("{trimmed}{red_note}\n[shell error: {err} — shell restarted]")
             };
             return json!({"result": body, "error": err, "command": command});
         }
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
             if result.exit_code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": format!("(no matches found){placeholder_note}"), "command": command});
+                return json!({"result": "(no matches found)", "command": command});
             }
             let body = if trimmed.is_empty() {
-                format!("(no output){placeholder_note}")
+                "(no output)".to_string()
             } else {
-                format!("{trimmed}{red_note}{placeholder_note}")
+                format!("{trimmed}{red_note}")
             };
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
@@ -1127,7 +999,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             return json!({"result": with_hint, "error": format!("Exit code {}", result.exit_code), "command": command});
         }
         return json!({
-            "result": if trimmed.is_empty() { format!("(no output){placeholder_note}") } else { format!("{trimmed}{red_note}{placeholder_note}") },
+            "result": if trimmed.is_empty() { "(no output)".to_string() } else { format!("{trimmed}{red_note}") },
             "command": command
         });
     }
@@ -1142,14 +1014,13 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     if let Some(ref m) = marker {
         record_bash_mutations_async(m.0.clone(), cwd.to_path_buf(), Some(ctx.read_tracker)).await;
     }
-    let placeholder_note = format_redaction_placeholder_hint(&command);
     match output {
         Ok(combined) => {
             let (clean, red_count) = sanitize_tool_output_checked(&combined);
             let trimmed = trim_output(&clean, 4000);
             let red_note = format_output_redaction_note(red_count);
             json!({
-                "result": if trimmed.is_empty() { format!("(no output){placeholder_note}") } else { format!("{trimmed}{red_note}{placeholder_note}") },
+                "result": if trimmed.is_empty() { "(no output)".to_string() } else { format!("{trimmed}{red_note}") },
                 "command": command
             })
         }
@@ -1158,16 +1029,16 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             let trimmed = trim_output(&clean, 4000);
             let red_note = format_output_redaction_note(red_count);
             if code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": format!("(no matches found){placeholder_note}"), "command": command});
+                return json!({"result": "(no matches found)", "command": command});
             }
             if code == 124 {
                 return json!({
-                    "result": format!("{}{red_note}{placeholder_note}", format_bash_timeout_output(&trimmed)),
+                    "result": format!("{}{red_note}", format_bash_timeout_output(&trimmed)),
                     "error": format!("Timed out (killed after {bash_timeout_secs}s)"),
                     "command": command,
                 });
             }
-            let body = format!("{trimmed}{red_note}{placeholder_note}");
+            let body = format!("{trimmed}{red_note}");
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
                 error_diagnosis,
@@ -1178,18 +1049,6 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             .await;
             json!({"result": with_hint, "error": format!("Exit code {}", code), "command": command})
         }
-    }
-}
-
-/// Emit a one-line warning ONLY when the model passes `itsy`'s own display
-/// redaction placeholder (`[REDACTED:...]`) back into a shell command or patch
-/// needle — that placeholder only exists in redacted display text, never in the
-/// actual file on disk.
-fn format_redaction_placeholder_hint(input: &str) -> &'static str {
-    if input.contains("[REDACTED:") {
-        "\n[itsy note: your input references itsy's display placeholder [REDACTED:...], which is not stored on disk. Match/replace the underlying secret by key name, prefix regex, or line number instead.]"
-    } else {
-        ""
     }
 }
 
@@ -1294,183 +1153,23 @@ fn trim_output(s: &str, max: usize) -> String {
     format!("{head}\n...(truncated)...\n{tail}")
 }
 
-fn search_single_file(
-    re: &regex::Regex,
-    path: &Path,
-    cwd: &Path,
-    max_file_bytes: u64,
-    max_per_file: usize,
-    max_total_out: usize,
-    out: &mut String,
-) {
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX) > max_file_bytes {
-        return;
-    }
-    let Ok(bytes) = fs::read(path) else {
-        return;
-    };
-    // Skip binary files quickly via NUL byte check.
-    if bytes.iter().take(1024).any(|&b| b == 0) {
-        return;
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return;
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    let display = path
-        .strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let mut match_indices: Vec<usize> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if re.is_match(line) {
-            match_indices.push(idx);
-            if match_indices.len() >= max_per_file {
-                break;
-            }
-        }
-    }
-    if match_indices.is_empty() {
-        return;
-    }
-    let match_set: std::collections::HashSet<usize> = match_indices.iter().copied().collect();
-    let mut emitted_up_to: Option<usize> = None;
-    for idx in match_indices {
-        if out.len() >= max_total_out {
-            break;
-        }
-        let lo = idx.saturating_sub(1);
-        let hi = (idx + 1).min(lines.len().saturating_sub(1));
-        let start = emitted_up_to.map(|last| (last + 1).max(lo)).unwrap_or(lo);
-        for (cur, text_line) in lines.iter().enumerate().take(hi + 1).skip(start) {
-            let sep = if match_set.contains(&cur) { ':' } else { '-' };
-            out.push_str(&format!("{display}{}{}{sep}{text_line}\n", sep, cur + 1));
-            emitted_up_to = Some(cur);
-        }
-    }
-}
-
-fn search_native_fallback(pattern: &str, target: &Path, cwd: &Path) -> String {
-    let Ok(re) = regex::Regex::new(pattern) else {
-        return format!("Invalid regex pattern: {pattern}");
-    };
-    const MAX_FILES: usize = 4_000;
-    const MAX_FILE_BYTES: u64 = 1024 * 1024;
-    const MAX_PER_FILE: usize = 10;
-    const MAX_TOTAL_OUT: usize = 3_200;
-
-    let mut out = String::new();
-    // If the caller explicitly targeted a single file (including a hidden file
-    // such as `.github/workflows/ci.yml` or `.env.example`), search it directly
-    // just like `rg` does instead of letting directory hidden-file filters skip it.
-    if target.is_file() {
-        search_single_file(&re, target, cwd, MAX_FILE_BYTES, MAX_PER_FILE, MAX_TOTAL_OUT, &mut out);
-        return if out.is_empty() {
-            "No matches found.".to_string()
-        } else {
-            out
-        };
-    }
-
-    let mut scanned = 0usize;
-    let walker = ignore::WalkBuilder::new(target)
-        .hidden(true)
-        .git_ignore(true)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__"
-            )
-        })
-        .build();
-
-    for entry in walker.flatten() {
-        if scanned >= MAX_FILES || out.len() >= MAX_TOTAL_OUT {
-            break;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        scanned += 1;
-        search_single_file(&re, path, cwd, MAX_FILE_BYTES, MAX_PER_FILE, MAX_TOTAL_OUT, &mut out);
-    }
-    if out.is_empty() {
-        "No matches found.".to_string()
-    } else {
-        out
-    }
-}
-
-fn find_files_native_fallback(pattern: &str, cwd: &Path) -> Vec<String> {
-    let mut builder = ignore::overrides::OverrideBuilder::new(cwd);
-    let _ = builder.add("!.git/**");
-    let _ = builder.add("!node_modules/**");
-    let _ = builder.add("!target/**");
-    let _ = builder.add(pattern);
-    let Ok(overrides) = builder.build() else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    let walker = ignore::WalkBuilder::new(cwd)
-        .hidden(true)
-        .git_ignore(true)
-        .overrides(overrides)
-        .build();
-    for entry in walker.flatten() {
-        if files.len() >= 30 {
-            break;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(cwd)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if !rel.is_empty() {
-            files.push(rel);
-        }
-    }
-    files
-}
-
 async fn exec_search(args: &Value, cwd: &Path) -> Value {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
     let path = extract_path_arg(args).map(|p| p.to_string());
-    let safe_resolved = match path {
+    let safe_path: String = match path {
         Some(p) => match safe_resolve_path(&p, cwd, PathOptions::default()) {
-            Ok(s) => Some(s),
+            Ok(s) => s.full_path.to_string_lossy().into_owned(),
             Err(e) => return json!({"error": format!("search rejected: {e}")}),
         },
-        None => None,
+        None => ".".into(),
     };
-    let raw = if which::which("rg").is_ok() {
-        let safe_path = safe_resolved
-            .as_ref()
-            .map(|s| s.full_path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".into());
-        let cmd = format!(
-            "{} -- {}",
-            build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
-            escape_shell_arg(&safe_path),
-        );
-        let out = run_shell_async(cmd, cwd.to_path_buf()).await;
-        out.unwrap_or_else(|_| "No matches found.".into())
-    } else {
-        let target = safe_resolved
-            .map(|s| s.full_path)
-            .unwrap_or_else(|| cwd.to_path_buf());
-        let pat_owned = pattern.to_string();
-        let cwd_owned = cwd.to_path_buf();
-        tokio::task::spawn_blocking(move || search_native_fallback(&pat_owned, &target, &cwd_owned))
-            .await
-            .unwrap_or_else(|_| "No matches found.".into())
-    };
+    let cmd = format!(
+        "{} -- {}",
+        build_command("rg", &["--line-number", "--max-count", "10", "-C", "1", "-e"], &[pattern]),
+        escape_shell_arg(&safe_path),
+    );
+    let out = run_shell_async(cmd, cwd.to_path_buf()).await;
+    let raw = out.unwrap_or_else(|_| "No matches found.".into());
     let (clean, red_count) = sanitize_tool_output_checked(&raw);
     let red_note = format_output_redaction_note(red_count);
     json!({"result": format!("{}{red_note}", truncate(&clean, 3000))})
@@ -1483,35 +1182,22 @@ async fn exec_find_files(args: &Value, cwd: &Path) -> Value {
         let listing = format_smart_listing(cwd, hint, 50);
         return json!({"result": listing});
     }
-    if which::which("rg").is_ok() {
-        let cmd = format!(
-            "rg --files {} {} {}",
-            escape_shell_arg(&format!("--glob={pattern}")),
-            escape_shell_arg("--glob=!node_modules"),
-            escape_shell_arg("--glob=!.git"),
-        );
-        match run_shell_async(cmd, cwd.to_path_buf()).await {
-            Ok(output) => {
-                let files: Vec<&str> = output.lines().take(30).filter(|l| !l.is_empty()).collect();
-                if files.is_empty() {
-                    json!({"result": "No files found."})
-                } else {
-                    json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
-                }
+    let cmd = format!(
+        "rg --files {} {} {}",
+        escape_shell_arg(&format!("--glob={pattern}")),
+        escape_shell_arg("--glob=!node_modules"),
+        escape_shell_arg("--glob=!.git"),
+    );
+    match run_shell_async(cmd, cwd.to_path_buf()).await {
+        Ok(output) => {
+            let files: Vec<&str> = output.lines().take(30).filter(|l| !l.is_empty()).collect();
+            if files.is_empty() {
+                json!({"result": "No files found."})
+            } else {
+                json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
             }
-            Err(_) => json!({"result": "No files found."}),
         }
-    } else {
-        let pat_owned = pattern.to_string();
-        let cwd_owned = cwd.to_path_buf();
-        let files = tokio::task::spawn_blocking(move || find_files_native_fallback(&pat_owned, &cwd_owned))
-            .await
-            .unwrap_or_default();
-        if files.is_empty() {
-            json!({"result": "No files found."})
-        } else {
-            json!({"result": format!("Found {} files:\n{}", files.len(), files.join("\n"))})
-        }
+        Err(_) => json!({"result": "No files found."}),
     }
 }
 
@@ -1759,369 +1445,42 @@ fn mismatch_window(s: &str, diff_char_idx: usize, max_chars: usize) -> String {
     out
 }
 
-/// Format a compact 1-indexed numbered window of `content` around
-/// `[start_line_1..=end_line_1]` with `context_lines` of surrounding lines
-/// (capped at `max_lines`), passing all lines through `sanitize_lines_checked`
-/// so secret patterns are always redacted cleanly.
-fn format_numbered_window(
-    content: &str,
-    start_line_1: usize,
-    end_line_1: usize,
-    context_lines: usize,
-    max_lines: usize,
-) -> String {
-    let lines: Vec<&str> = content.split('\n').collect();
-    if lines.is_empty() || max_lines == 0 {
-        return String::new();
-    }
-    let total = lines.len();
-    let s1 = start_line_1.max(1).min(total);
-    let e1 = end_line_1.max(s1).min(total);
-    let lo = s1.saturating_sub(1).saturating_sub(context_lines);
-    let hi = (e1 + context_lines).min(total);
-    let show_hi = hi.min(lo + max_lines);
-    let (clean_slice, redacted_lines) = sanitize_lines_checked(&lines, lo..show_hi);
-    let mut out: String = clean_slice
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("{:>4}│ {l}", lo + i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if hi > show_hi {
-        out.push_str(&format!("\n... (+{} more edited lines)", hi - show_hi));
-    }
-    let note = format_file_redaction_note(&redacted_lines);
-    if !note.is_empty() {
-        out.push_str(&note);
-    }
-    out
-}
-
-/// Constant indentation delta between a file block and `old_str` when every
-/// non-empty line differs only by a uniform leading prefix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IndentShift {
-    /// File lines carry `extra` leading whitespace before `old_str`'s indent.
-    Add(String),
-    /// `old_str` lines carry `extra` leading whitespace before the file's indent.
-    Remove(String),
-}
-
-impl IndentShift {
-    fn apply_to_block(&self, block: &str) -> String {
-        block
-            .split('\n')
-            .map(|line| {
-                let (body, cr) = match line.strip_suffix('\r') {
-                    Some(b) => (b, "\r"),
-                    None => (line, ""),
-                };
-                if body.trim().is_empty() {
-                    return line.to_string();
-                }
-                match self {
-                    IndentShift::Add(extra) => format!("{extra}{body}{cr}"),
-                    IndentShift::Remove(extra) => {
-                        let stripped = body.strip_prefix(extra.as_str()).unwrap_or(body);
-                        format!("{stripped}{cr}")
-                    }
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-/// Find a single unique contiguous line-aligned byte span of `content` matching
-/// `needle` modulo a uniform leading-indentation shift (preserving relative
-/// indentation between every line in the block, refusing mixed tab/space shifts
-/// and refusing ambiguous matches). Returns `(byte_start, byte_end, shift)` so
-/// callers replace the exact matched lines rather than an earlier substring.
-fn find_unique_indent_shifted_match(
-    content: &str,
-    needle: &str,
-) -> Option<(usize, usize, IndentShift)> {
-    fn trim_hws(s: &str) -> &str {
-        s.trim_end_matches([' ', '\t', '\r'])
-    }
-    fn leading_ws(s: &str) -> &str {
-        let idx = s
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        &s[..idx]
-    }
-
-    let has_trailing_nl = needle.ends_with('\n');
-    let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
-    let needle_lines: Vec<&str> = needle_body.split('\n').collect();
-    let first_non_empty = needle_lines.iter().position(|l| !l.trim().is_empty())?;
-    let non_empty_count = needle_lines.iter().filter(|l| !l.trim().is_empty()).count();
-    // Require either multi-line context or a substantial single line (>= 12 chars)
-    // so tiny tokens like `return` never fuzzy-match across nesting levels.
-    if needle_lines.len() < 2
-        && (non_empty_count == 0 || needle_lines[first_non_empty].trim().len() < 12)
-    {
-        return None;
-    }
-
-    let mut file_lines: Vec<(usize, usize, &str)> = Vec::new();
-    let mut offset = 0usize;
-    for raw in content.split('\n') {
-        let start = offset;
-        let end = start + raw.len();
-        file_lines.push((start, end, raw));
-        offset = end + 1;
-    }
-    let win_len = needle_lines.len();
-    if file_lines.len() < win_len {
-        return None;
-    }
-
-    let mut found: Option<(usize, usize, IndentShift)> = None;
-    for start in 0..=file_lines.len() - win_len {
-        let anchor_file = trim_hws(file_lines[start + first_non_empty].2);
-        let anchor_needle = trim_hws(needle_lines[first_non_empty]);
-        let fl_ws = leading_ws(anchor_file);
-        let nl_ws = leading_ws(anchor_needle);
-        if anchor_file[fl_ws.len()..] != anchor_needle[nl_ws.len()..] {
-            continue;
-        }
-        let shift = if fl_ws == nl_ws {
-            continue; // No indentation shift (already handled by exact / trailing-ws pass).
-        } else if let Some(extra) = fl_ws.strip_prefix(nl_ws) {
-            IndentShift::Add(extra.to_string())
-        } else if let Some(extra) = nl_ws.strip_prefix(fl_ws) {
-            IndentShift::Remove(extra.to_string())
-        } else {
-            continue; // Mixed tabs/spaces — never guess.
-        };
-
-        let all_match = (0..win_len).all(|j| {
-            let fl = trim_hws(file_lines[start + j].2);
-            let nl = trim_hws(needle_lines[j]);
-            if nl.trim().is_empty() {
-                return fl.trim().is_empty();
-            }
-            if fl.trim().is_empty() {
-                return false;
-            }
-            let f_ws = leading_ws(fl);
-            let n_ws = leading_ws(nl);
-            if fl[f_ws.len()..] != nl[n_ws.len()..] {
-                return false;
-            }
-            match &shift {
-                IndentShift::Add(extra) => {
-                    f_ws.strip_prefix(extra.as_str()) == Some(n_ws)
-                }
-                IndentShift::Remove(extra) => {
-                    n_ws.strip_prefix(extra.as_str()) == Some(f_ws)
-                }
-            }
-        });
-        if !all_match {
-            continue;
-        }
-
-        let byte_start = file_lines[start].0;
-        let last_line = file_lines[start + win_len - 1];
-        let mut byte_end = last_line.1;
-        if has_trailing_nl {
-            if content.as_bytes().get(byte_end) != Some(&b'\n') {
-                continue;
-            }
-            byte_end += 1;
-        } else if !needle.ends_with('\r') && last_line.2.ends_with('\r') {
-            byte_end -= 1;
-        }
-        if found.is_some() {
-            return None; // Ambiguous — refuse fuzzy indentation replacement.
-        }
-        found = Some((byte_start, byte_end, shift));
-    }
-
-    found
-}
-
-/// Shortest leading horizontal whitespace (`' '` / `'\t'`) among all non-empty
-/// lines in `s`, or `None` if `s` has no non-empty lines.
-fn min_non_empty_indent(s: &str) -> Option<&str> {
-    let mut best: Option<&str> = None;
-    for line in s.split('\n') {
-        let body = line.strip_suffix('\r').unwrap_or(line);
-        if body.trim().is_empty() {
-            continue;
-        }
-        let ws_len = body
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        let ws = &body[..ws_len];
-        best = match best {
-            None => Some(ws),
-            Some(prev) if ws.len() < prev.len() => Some(ws),
-            Some(prev) => Some(prev),
-        };
-    }
-    best
-}
-
-/// True when `a` and `b` have the exact same sequence of trimmed non-empty
-/// lines (meaning the patch is purely changing indentation/whitespace).
-fn trimmed_non_empty_lines_equal(a: &str, b: &str) -> bool {
-    let mut ia = a.split('\n').map(str::trim).filter(|l| !l.is_empty());
-    let mut ib = b.split('\n').map(str::trim).filter(|l| !l.is_empty());
-    loop {
-        match (ia.next(), ib.next()) {
-            (None, None) => return true,
-            (Some(la), Some(lb)) if la == lb => continue,
-            _ => return false,
-        }
-    }
-}
-
-/// Guard against applying `IndentShift` when `new_str` already carries a
-/// different base indent (which would double-shift it and allow runaway
-/// repeated patches), when the edit is a pure re-indentation, or when
-/// `Remove(extra)` cannot strip `extra` cleanly from every non-empty line.
-fn can_apply_indent_shift(old: &str, new: &str, shift: &IndentShift) -> bool {
-    if trimmed_non_empty_lines_equal(old, new) {
-        return false;
-    }
-    let Some(new_min) = min_non_empty_indent(new) else {
-        return true;
-    };
-    if min_non_empty_indent(old) != Some(new_min) {
-        return false;
-    }
-    if let IndentShift::Remove(extra) = shift {
-        let all_have_prefix = new.split('\n').all(|line| {
-            let body = line.strip_suffix('\r').unwrap_or(line);
-            body.trim().is_empty() || body.starts_with(extra.as_str())
-        });
-        if !all_have_prefix {
-            return false;
-        }
-    }
-    true
-}
-
-/// Find the 1-indexed starting line numbers of up to `limit` occurrences of
-/// `needle` in `content`.
-fn find_match_lines(content: &str, needle: &str, limit: usize) -> Vec<usize> {
-    if needle.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    let mut from = 0usize;
-    let mut line_no = 1usize;
-    while lines.len() < limit {
-        let Some(rel) = content[from..].find(needle) else {
-            break;
-        };
-        let match_start = from + rel;
-        line_no += content[from..match_start].bytes().filter(|&b| b == b'\n').count();
-        lines.push(line_no);
-        let next_from = match_start + needle.len();
-        line_no += content[match_start..next_from].bytes().filter(|&b| b == b'\n').count();
-        from = next_from;
-    }
-    lines
-}
-
-fn format_multi_match_previews(content: &str, match_lines: &[usize], max_previews: usize) -> String {
-    let mut blocks = Vec::new();
-    for (idx, &line_no) in match_lines.iter().take(max_previews).enumerate() {
-        let win_start = line_no.saturating_sub(2).max(1);
-        let win_end = line_no + 1;
-        let snippet = format_numbered_window(content, win_start, win_end, 0, 4);
-        if !snippet.is_empty() {
-            blocks.push(format!("Match {} (line {line_no}):\n{snippet}", idx + 1));
-        }
-    }
-    blocks.join("\n")
-}
-
 /// Build an actionable mismatch diagnostic when `old_str` isn't found in `content`,
-/// showing the closest matching window, exact first diverging line + column, and
-/// a numbered context window so the model can self-correct without an extra read.
+/// showing the closest matching window and exact first diverging line + column.
 fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwrite: bool) -> String {
     let file_lines: Vec<&str> = content.split('\n').collect();
     let old_lines: Vec<&str> = old_str.split('\n').collect();
     let mut msg = format!("old_str not found in {path}.");
-    let mut showed_window = false;
 
     if !old_lines.is_empty() && !file_lines.is_empty() && file_lines.len() <= 2000 {
         let win_len = old_lines.len().min(file_lines.len());
         let mut best_start = 0usize;
         let mut best_score = 0usize;
-        let mut best_non_empty_hits = 0usize;
         for start in 0..=file_lines.len().saturating_sub(win_len) {
             let mut score = 0usize;
-            let mut non_empty_hits = 0usize;
             for j in 0..win_len {
                 let fl = file_lines[start + j];
                 let ol = old_lines[j];
-                let ol_t = ol.trim();
-                let fl_t = fl.trim();
-                if ol_t.is_empty() && fl_t.is_empty() {
-                    // Blank-line agreement is a weak tie-breaker only; never
-                    // let empty lines fabricate a false match on unrelated text.
-                    score += 1;
-                } else if !ol_t.is_empty() && fl == ol {
+                if fl == ol {
                     score += 4;
-                    non_empty_hits += 1;
-                } else if !ol_t.is_empty() && fl_t == ol_t {
+                } else if fl.trim() == ol.trim() && !ol.trim().is_empty() {
                     score += 3;
-                    non_empty_hits += 1;
-                } else if !ol_t.is_empty()
-                    && !fl_t.is_empty()
-                    && (fl.contains(ol_t) || ol.contains(fl_t))
+                } else if !ol.trim().is_empty()
+                    && !fl.trim().is_empty()
+                    && (fl.contains(ol.trim()) || ol.contains(fl.trim()))
                 {
                     score += 1;
-                    non_empty_hits += 1;
                 }
             }
-            if non_empty_hits > 0
-                && (score > best_score
-                    || (score == best_score && non_empty_hits > best_non_empty_hits))
-            {
+            if score > best_score {
                 best_score = score;
                 best_start = start;
-                best_non_empty_hits = non_empty_hits;
             }
         }
-        // Require a real non-empty match signal (`>= 3`, or `>= 1` on single-line
-        // needles with substantial overlap) so blank lines or stray short tokens
-        // never point at an unrelated line.
-        let min_score = if win_len == 1 { 1 } else { 3 };
-        let strong_single = win_len > 1
-            || best_score >= 3
-            || (best_score >= 1 && old_lines[0].trim().len() >= 6);
-        if best_non_empty_hits >= 1 && best_score >= min_score && strong_single {
-            // If `old_lines` omitted 1+ lines in the middle, the sliding window
-            // can align on the longer suffix and shift `best_start` downward,
-            // producing a bogus mismatch on `old_lines[0]`. Re-anchor to an
-            // exact/trimmed match of `old_lines[0]` just above `best_start` so
-            // `first mismatch` pinpoints the actual missing/diverging line.
-            let mut cmp_start = best_start;
-            let first_ol_t = old_lines[0].trim();
-            if best_start > 0
-                && !first_ol_t.is_empty()
-                && file_lines[best_start].trim() != first_ol_t
-            {
-                let search_lo = best_start.saturating_sub(8);
-                if let Some(anchor) = (search_lo..best_start)
-                    .find(|&k| file_lines[k].trim() == first_ol_t)
-                {
-                    cmp_start = anchor;
-                }
-            }
-            let cmp_len = old_lines.len().min(file_lines.len() - cmp_start);
-            if let Some(j) = (0..cmp_len).find(|&j| file_lines[cmp_start + j] != old_lines[j]) {
-                let line_no = cmp_start + j + 1;
-                let fl = file_lines[cmp_start + j];
+        if best_score > 0 {
+            if let Some(j) = (0..win_len).find(|&j| file_lines[best_start + j] != old_lines[j]) {
+                let line_no = best_start + j + 1;
+                let fl = file_lines[best_start + j];
                 let ol = old_lines[j];
                 let diff_idx = fl
                     .chars()
@@ -2130,38 +1489,14 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                     .unwrap_or_else(|| fl.chars().count().min(ol.chars().count()));
                 let f_show = sanitize_tool_output(&mismatch_window(fl, diff_idx, 140));
                 let o_show = sanitize_tool_output(&mismatch_window(ol, diff_idx, 140));
-                let ws_note = if fl.trim_end() == ol.trim_end() {
-                    " (differs only in trailing whitespace)"
-                } else if fl.trim_start() == ol.trim_start() {
-                    " (differs only in leading indentation)"
-                } else {
-                    ""
-                };
                 msg.push_str(&format!(
-                    "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}{ws_note}:\n  file:    {:?}\n  old_str: {:?}",
-                    cmp_start + 1,
+                    "\nClosest match starts at line {}; first mismatch at line {line_no}, col {}:\n  file:    {:?}\n  old_str: {:?}",
+                    best_start + 1,
                     diff_idx + 1,
                     f_show,
                     o_show
                 ));
             }
-            let (win_s, win_e, win_ctx, win_cap) = if file_lines.len() <= 20 {
-                (1, file_lines.len(), 0, 20)
-            } else {
-                (cmp_start + 1, (cmp_start + cmp_len).max(best_start + win_len), 2, 14)
-            };
-            let snippet = format_numbered_window(content, win_s, win_e, win_ctx, win_cap);
-            if !snippet.is_empty() {
-                msg.push_str(&format!("\nCurrent lines around closest match:\n{snippet}"));
-                showed_window = true;
-            }
-        }
-    }
-
-    if !showed_window && !file_lines.is_empty() && file_lines.len() <= 40 {
-        let snippet = format_numbered_window(content, 1, file_lines.len(), 0, 40);
-        if !snippet.is_empty() {
-            msg.push_str(&format!("\nCurrent {path} ({} lines):\n{snippet}", file_lines.len()));
         }
     }
 
@@ -2290,45 +1625,6 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         }
     }
 
-    // Indentation-resilient fallback (OpenHands FileEditor pattern): if every
-    // non-empty line differs only by a uniform leading indentation shift and
-    // matches a single unique block in the file, adapt `new_str` by the exact
-    // same indentation delta rather than failing and forcing a re-read loop.
-    let mut used_indent_shift = false;
-    let mut exact_match_span: Option<(usize, usize)> = None;
-    if count == 0 {
-        let shifted = find_unique_indent_shifted_match(&content, &eff_old)
-            .map(|(s, e, sh)| (s, e, sh, false))
-            .or_else(|| {
-                stripped_old
-                    .as_deref()
-                    .and_then(|so| find_unique_indent_shifted_match(&content, so))
-                    .map(|(s, e, sh)| (s, e, sh, true))
-            });
-        if let Some((byte_start, byte_end, shift, used_gutter)) = shifted {
-            let cand_old = if used_gutter {
-                stripped_old.as_deref().unwrap_or(&eff_old)
-            } else {
-                eff_old.as_str()
-            };
-            let cand_new = if used_gutter {
-                strip_new_gutter(raw_new)
-            } else {
-                eff_new.clone()
-            };
-            if can_apply_indent_shift(cand_old, &cand_new, &shift) {
-                eff_old = content[byte_start..byte_end].to_string();
-                eff_new = shift.apply_to_block(&cand_new);
-                if content.contains("\r\n") {
-                    eff_new = normalize_crlf(&eff_new);
-                }
-                exact_match_span = Some((byte_start, byte_end));
-                used_indent_shift = true;
-                count = 1;
-            }
-        }
-    }
-
     if count == 0 {
         // Forget the read-dedup entry so an immediate follow-up `read_file`
         // returns fresh numbered lines instead of "unchanged since last read".
@@ -2343,80 +1639,25 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
             .and_then(|c| c.file_state.get_original(&safe.full_path))
             .as_deref()
             == Some("");
-        let mut diag = diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite);
-        let red_hint = format_redaction_placeholder_hint(raw_old);
-        if !red_hint.is_empty() {
-            diag.push_str(red_hint);
-        }
-        return json!({"error": diag});
+        return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite)});
     }
     if count > 1 {
-        let match_lines = find_match_lines(&content, &eff_old, 6);
-        let loc_hint = if match_lines.is_empty() {
-            String::new()
-        } else {
-            let shown: Vec<String> = match_lines.iter().map(|n| n.to_string()).collect();
-            let more = if count > match_lines.len() { ", ..." } else { "" };
-            format!(" (lines {}{more})", shown.join(", "))
-        };
-        let previews = format_multi_match_previews(&content, &match_lines, 3);
-        let preview_block = if previews.is_empty() {
-            String::new()
-        } else {
-            format!("\n{previews}")
-        };
-        return json!({
-            "error": format!(
-                "old_str matches {count} locations in {path}{loc_hint}. Include 1-2 surrounding lines to make old_str unique.{preview_block}"
-            )
-        });
+        return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
     }
     if eff_old == eff_new {
-        let line_num = content
-            .find(&eff_old)
-            .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
-            .unwrap_or(1);
-        let end_line = line_num + eff_old.bytes().filter(|&b| b == b'\n').count();
-        let snippet = format_numbered_window(&content, line_num, end_line, 1, 6);
-        let ctx_note = if snippet.is_empty() {
-            String::new()
-        } else {
-            format!("\nCurrent content at line {line_num}:\n{snippet}")
-        };
-        let can_overwrite = ctx
-            .and_then(|c| c.file_state.get_original(&safe.full_path))
-            .as_deref()
-            == Some("");
-        let total_lines = content.split('\n').count();
-        let overwrite_tip = if can_overwrite && total_lines <= 40 {
-            format!(" You can also overwrite this {total_lines}-line session-created file directly with write_file.")
-        } else {
-            String::new()
-        };
         return json!({
-            "error": format!(
-                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Modify the target line(s) in new_str and keep old_str minimal (2-5 lines around the change).{overwrite_tip}{ctx_note}"
-            )
+            "error": "read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str."
         });
     }
     if let Some(c) = ctx {
         c.snapshot_manager.note(&safe.full_path, Some(content.clone()));
     }
     get_snapshot_manager(cwd.to_path_buf()).note(&safe.full_path, Some(content.clone()));
-    let (line_num, new_content) = if let Some((s, e)) = exact_match_span {
-        let ln = content[..s].bytes().filter(|&b| b == b'\n').count() + 1;
-        let mut updated = String::with_capacity(content.len() - (e - s) + eff_new.len());
-        updated.push_str(&content[..s]);
-        updated.push_str(&eff_new);
-        updated.push_str(&content[e..]);
-        (ln, updated)
-    } else {
-        let ln = content
-            .find(&eff_old)
-            .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
-            .unwrap_or(1);
-        (ln, content.replacen(&eff_old, &eff_new, 1))
-    };
+    let line_num = content
+        .find(&eff_old)
+        .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
+        .unwrap_or(1);
+    let new_content = content.replacen(&eff_old, &eff_new, 1);
     if let Err(e) = fs::write(&safe.full_path, &new_content) {
         return json!({"error": e.to_string()});
     }
@@ -2429,19 +1670,7 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     if let Some(fs_tui) = ctx.and_then(|c| c.fullscreen.as_ref()) {
         fs_tui.add_diff(path, &eff_old, &eff_new, line_num as u32);
     }
-    let end_line = line_num + eff_new.bytes().filter(|&b| b == b'\n').count();
-    let snippet = format_numbered_window(&new_content, line_num, end_line, 3, 24);
-    let shift_note = if used_indent_shift {
-        " (matched ignoring indentation shift)"
-    } else {
-        ""
-    };
-    let result_msg = if snippet.is_empty() {
-        format!("Read and patched {path} at line {line_num}{shift_note}")
-    } else {
-        format!("Read and patched {path} at line {line_num}{shift_note}:\n{snippet}")
-    };
-    json!({"result": result_msg, "action": "Edited", "path": path, "line": line_num})
+    json!({"result": format!("Read and patched {path} at line {line_num}"), "action": "Edited", "path": path, "line": line_num})
 }
 
 #[cfg(test)]
@@ -3207,7 +2436,7 @@ mod tests {
             ContextConfig, GitConfig, ModelConfig, ToolsConfig, TuiConfig,
         };
         crate::Config {
-            model: ModelConfig { provider: "x".into(), name: "y".into(), base_url: "http://0".into(), timeout: 60, api_key: None, temperature: None, seed: None },
+            model: ModelConfig { provider: "x".into(), name: "y".into(), base_url: "http://0".into(), timeout: 60, api_key: None },
             context: ContextConfig { max_budget_pct: 70, detected_window: 32768, working_memory_tokens: 8192, summary_threshold: 8000 },
             tools: ToolsConfig { bash_timeout: 30, tool_routing: "direct".into(), web_browse: false, shell_persist: true, shell_contain: false, rtk: true },
             tui: TuiConfig { show_token_usage: false, auto_approve: false, theme: "dark".into(), classic: false },
@@ -4284,411 +3513,5 @@ mod tests {
         let partial = format_bash_timeout_output("Compiling foo...");
         assert!(partial.starts_with("Compiling foo..."), "got {partial:?}");
         assert!(partial.contains("were killed"), "got {partial:?}");
-    }
-
-    #[tokio::test]
-    async fn read_and_patch_returns_numbered_post_edit_snippet_with_secret_redaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("app.py");
-        std::fs::write(
-            &f,
-            "line1\nAWS_KEY = \"AKIA1234567890123456\"\ndef run():\n    return 1\nline5\n",
-        )
-        .unwrap();
-        let res = exec_read_and_patch(
-            &json!({"path": "app.py", "old_str": "    return 1", "new_str": "    return 42"}),
-            dir.path(),
-        )
-        .await;
-        assert!(res.get("error").is_none(), "got {res:?}");
-        let out = res["result"].as_str().unwrap();
-        assert!(out.contains("Read and patched app.py at line 4"), "got {out:?}");
-        assert!(out.contains("   4│     return 42"), "must show edited line in post-edit window: {out:?}");
-        assert!(out.contains("   3│ def run():"), "must show surrounding context: {out:?}");
-        assert!(!out.contains("AKIA1234567890123456"), "must redact secrets in post-edit window: {out:?}");
-        assert!(out.contains("[REDACTED:aws_key]"), "got {out:?}");
-    }
-
-    #[tokio::test]
-    async fn read_and_patch_handles_unique_indentation_shift_and_refuses_ambiguous_or_mixed_tabs() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("nested.py");
-        std::fs::write(
-            &f,
-            "class A:\n    def f(self, x):\n        if x > 0:\n            return x + 1\n        return 0\n",
-        )
-        .unwrap();
-        // Model under-indents by 4 spaces (4/8 instead of 8/12) — unique block must shift cleanly.
-        let res = exec_read_and_patch(
-            &json!({
-                "path": "nested.py",
-                "old_str": "    if x > 0:\n        return x + 1",
-                "new_str": "    if x > 0:\n        return x * 2"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(res.get("error").is_none(), "expected unique indent-shift match: {res:?}");
-        assert!(
-            res["result"].as_str().unwrap().contains("matched ignoring indentation shift"),
-            "got {res:?}"
-        );
-        let after = std::fs::read_to_string(&f).unwrap();
-        assert!(
-            after.contains("        if x > 0:\n            return x * 2\n"),
-            "new_str must preserve file's 8/12 indentation: {after:?}"
-        );
-
-        // Ambiguous shifted block must be rejected.
-        let amb = dir.path().join("amb.py");
-        std::fs::write(&amb, "    if ok:\n        run()\n        if ok:\n            run()\n").unwrap();
-        let res_amb = exec_read_and_patch(
-            &json!({
-                "path": "amb.py",
-                "old_str": "if ok:\n    run()",
-                "new_str": "if ok:\n    stop()"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(res_amb.get("error").is_some(), "ambiguous indent shift must be rejected: {res_amb:?}");
-
-        // Mixed tabs vs spaces must NOT fuzzy-match.
-        let mk = dir.path().join("Makefile");
-        std::fs::write(&mk, "all:\n\techo hello\n\techo world\n").unwrap();
-        let res_tab = exec_read_and_patch(
-            &json!({
-                "path": "Makefile",
-                "old_str": "    echo hello\n    echo world",
-                "new_str": "    echo hi\n    echo world"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(res_tab.get("error").is_some(), "mixed tab/space shift must be rejected: {res_tab:?}");
-    }
-
-    #[tokio::test]
-    async fn read_and_patch_reports_match_lines_and_mismatch_context_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("dup.py");
-        std::fs::write(&f, "def a():\n    x = 1\n\ndef b():\n    x = 1\n").unwrap();
-        let multi = exec_read_and_patch(
-            &json!({"path": "dup.py", "old_str": "    x = 1", "new_str": "    x = 2"}),
-            dir.path(),
-        )
-        .await;
-        let err = multi["error"].as_str().unwrap();
-        assert!(err.contains("lines 2, 5"), "multi-match error must report line numbers: {err:?}");
-
-        // Mismatch must include current numbered lines so model doesn't need an extra read_file.
-        let miss = exec_read_and_patch(
-            &json!({"path": "dup.py", "old_str": "def b():\n    x = 999", "new_str": "def b():\n    x = 2"}),
-            dir.path(),
-        )
-        .await;
-        let merr = miss["error"].as_str().unwrap();
-        assert!(merr.contains("   4│ def b():"), "mismatch must show surrounding numbered lines: {merr:?}");
-        assert!(merr.contains("   5│     x = 1"), "got {merr:?}");
-
-        // Identical no-op must show current line content.
-        let noop = exec_read_and_patch(
-            &json!({"path": "dup.py", "old_str": "def a():\n    x = 1", "new_str": "def a():\n    x = 1"}),
-            dir.path(),
-        )
-        .await;
-        let nerr = noop["error"].as_str().unwrap();
-        assert!(nerr.contains("Current content at line 1"), "got {nerr:?}");
-    }
-
-    #[tokio::test]
-    async fn multi_match_error_includes_context_previews_and_scratch_tmp_allows_overwrite() {
-        let workspace = tempfile::tempdir().unwrap();
-        let f = workspace.path().join("machines.py");
-        std::fs::write(
-            &f,
-            "class TicketMachine:\n    def run(self):\n        if self.state == 'open':\n            return 1\n\nclass OrderMachine:\n    def run(self):\n        if self.state == 'open':\n            return 2\n",
-        )
-        .unwrap();
-        let multi = exec_read_and_patch(
-            &json!({"path": "machines.py", "old_str": "        if self.state == 'open':", "new_str": "        if self.state == 'ready':"}),
-            workspace.path(),
-        )
-        .await;
-        let err = multi["error"].as_str().unwrap();
-        assert!(err.contains("Match 1 (line 3):"), "got {err:?}");
-        assert!(err.contains("class TicketMachine:"), "preview must expose enclosing context: {err:?}");
-        assert!(err.contains("Match 2 (line 8):"), "got {err:?}");
-        assert!(err.contains("class OrderMachine:"), "preview must expose second enclosing context: {err:?}");
-
-        // Existing workspace file (even though workspace lives under /tmp) MUST still reject write_file.
-        mk_ctx!(workspace, cfg, flags, mem, rt, fs, sm);
-        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
-        let ws_reject = exec_write_file(
-            &json!({"path": "machines.py", "content": "# clobber\n"}),
-            workspace.path(),
-            &ctx,
-        )
-        .await;
-        assert!(
-            ws_reject.get("error").and_then(|v| v.as_str()).is_some_and(|e| e.contains("already exists")),
-            "workspace file under temp dir must still reject overwrite: {ws_reject:?}"
-        );
-
-        // External scratch file in system temp dir outside cwd MAY be overwritten cleanly.
-        let scratch_dir = tempfile::tempdir().unwrap();
-        let scratch_file = scratch_dir.path().join("probe.py");
-        std::fs::write(&scratch_file, "print(1)\n").unwrap();
-        let scratch_ok = exec_write_file(
-            &json!({"path": scratch_file.to_string_lossy(), "content": "print(2)\n"}),
-            workspace.path(),
-            &ctx,
-        )
-        .await;
-        assert!(
-            scratch_ok.get("error").is_none(),
-            "external scratch file in temp dir should allow overwrite: {scratch_ok:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&scratch_file).unwrap(), "print(2)\n");
-    }
-
-    #[test]
-    fn native_search_and_find_files_work_without_rg() {
-        // Native `ignore`+`regex` fallbacks work with zero external `rg` binary.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
-        std::fs::write(dir.path().join("pkg/calc.py"), "def compute():\n    return 42\n").unwrap();
-        std::fs::write(dir.path().join("pkg/bin.dat"), [0u8, 1, 2, 3, 4]).unwrap();
-
-        let search_out = search_native_fallback("return 42", dir.path(), dir.path());
-        assert!(search_out.contains("pkg/calc.py") && search_out.contains("return 42"), "got {search_out:?}");
-
-        let found = find_files_native_fallback("**/*.py", dir.path());
-        assert_eq!(found, vec!["pkg/calc.py".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn read_and_patch_indent_shift_refuses_reindent_and_mixed_base_indent() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("prog.py");
-        let original = "def run():\n    if True:\n        x = 1\n        y = 2\n";
-        std::fs::write(&file, original).unwrap();
-
-        // 1. Pure re-indentation (old_str at 4 spaces, new_str at 8 spaces, same trimmed lines)
-        // must NOT double-shift to 12 spaces.
-        let r_reindent = exec_read_and_patch(
-            &json!({
-                "path": file.to_str().unwrap(),
-                "old_str": "    x = 1\n    y = 2",
-                "new_str": "        x = 1\n        y = 2"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(r_reindent.get("error").is_some(), "pure re-indent must not double-shift: {r_reindent}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
-
-        // 2. Mixed base indent (old_str at 4 spaces, new_str already at file's 8 spaces)
-        // must NOT double-shift new_str to 12 spaces.
-        let r_mixed = exec_read_and_patch(
-            &json!({
-                "path": file.to_str().unwrap(),
-                "old_str": "    x = 1\n    y = 2",
-                "new_str": "        x = 10\n        y = 2"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(r_mixed.get("error").is_some(), "mixed base indent must be rejected instead of double-shifting: {r_mixed}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
-
-        // 3. Partial Remove prefix: file at 4 spaces, old_str at 8 spaces, new_str has a
-        // line at 4 spaces (cannot strip 4 spaces cleanly from every line) -> must refuse.
-        let file2 = dir.path().join("dedent.py");
-        let orig2 = "def f():\n    a = 1\n    b = 2\n";
-        std::fs::write(&file2, orig2).unwrap();
-        let r_partial = exec_read_and_patch(
-            &json!({
-                "path": file2.to_str().unwrap(),
-                "old_str": "        a = 1\n        b = 2",
-                "new_str": "        a = 2\n    b = 3"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(r_partial.get("error").is_some(), "partial remove shift must be rejected: {r_partial}");
-        assert_eq!(std::fs::read_to_string(&file2).unwrap(), orig2);
-    }
-
-    #[tokio::test]
-    async fn read_and_patch_mismatch_ignores_blank_matches_and_realigns_anchor() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("about.md");
-        std::fs::write(
-            &file,
-            "<<<<<<< HEAD\nOld bio line.\n\n Extra line.\n=======\nNew bio line.\n\nShared line. \n>>>>>>> deadbeef\n",
-        )
-        .unwrap();
-
-        // 1. Unrelated old_str containing a blank line must NOT falsely match blank line 3.
-        let r_unrelated = exec_read_and_patch(
-            &json!({
-                "path": file.to_str().unwrap(),
-                "old_str": "### Research Interests\n\nSome other text",
-                "new_str": "updated"
-            }),
-            dir.path(),
-        )
-        .await;
-        let err1 = r_unrelated["error"].as_str().expect("must error");
-        assert!(
-            !err1.contains("Closest match starts at line"),
-            "blank line alone must not fabricate a closest match: {err1}"
-        );
-        assert!(err1.contains("Current "), "tiny file must still print full content: {err1}");
-
-        // 2. old_str that matches line 1 but omits lines 3-4 must re-anchor to line 1 and
-        // report the actual first missing/diverging line (line 3), NOT "line 3: old_str: <<<<<<< HEAD".
-        let r_omitted = exec_read_and_patch(
-            &json!({
-                "path": file.to_str().unwrap(),
-                "old_str": "<<<<<<< HEAD\nOld bio line.\n=======\nNew bio line.\n\nShared line.\n>>>>>> deadbeef",
-                "new_str": "New bio line."
-            }),
-            dir.path(),
-        )
-        .await;
-        let err2 = r_omitted["error"].as_str().expect("must error");
-        assert!(err2.contains("Closest match starts at line 1; first mismatch at line 3"), "got: {err2}");
-        assert!(err2.contains("old_str: \"=======\""), "got: {err2}");
-    }
-
-    #[tokio::test]
-    async fn write_file_allows_overwrite_after_delete_and_recreate() {
-        let dir = min_ctx_dir();
-        mk_ctx!(dir, cfg, flags, mem, rt, fs, sm);
-        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
-        let f = dir.path().join("setup.py");
-        // Pre-existing file gets patched (recording non-empty original), then deleted externally.
-        std::fs::write(&f, "name = 'old'\n").unwrap();
-        let p = exec_read_and_patch_with_ctx(
-            &json!({"path": f.to_str().unwrap(), "old_str": "old", "new_str": "mid"}),
-            dir.path(),
-            Some(&ctx),
-        )
-        .await;
-        assert!(p.get("error").is_none(), "patch should succeed: {p}");
-        std::fs::remove_file(&f).unwrap();
-
-        // Now write_file creates it fresh from scratch; a subsequent write_file overwrite must succeed.
-        let w1 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v1\n"}), dir.path(), &ctx).await;
-        assert!(w1.get("error").is_none(), "fresh create must succeed: {w1}");
-        let w2 = exec_write_file(&json!({"path": f.to_str().unwrap(), "content": "v2\n"}), dir.path(), &ctx).await;
-        assert!(w2.get("error").is_none(), "re-overwriting newly created file must succeed: {w2}");
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v2\n");
-    }
-
-    #[tokio::test]
-    async fn redaction_placeholder_in_patch_or_bash_emits_actionable_note() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join(".env");
-        std::fs::write(&f, "AWS_SECRET_ACCESS_KEY=supersecretvalue123456\n").unwrap();
-        let r = exec_read_and_patch(
-            &json!({
-                "path": f.to_str().unwrap(),
-                "old_str": "AWS_SECRET_ACCESS_KEY=[REDACTED:env_value]",
-                "new_str": "AWS_SECRET_ACCESS_KEY=<your-key>"
-            }),
-            dir.path(),
-        )
-        .await;
-        let err = r["error"].as_str().expect("must error");
-        assert!(
-            err.contains("display placeholder [REDACTED:...]"),
-            "must explain why [REDACTED:...] failed to match on disk: {err}"
-        );
-        assert!(
-            format_redaction_placeholder_hint("sed 's/[REDACTED:env_value]/x/' .env")
-                .contains("not stored on disk")
-        );
-        assert_eq!(format_redaction_placeholder_hint("echo normal command"), "");
-    }
-
-    #[tokio::test]
-    async fn indent_shift_replaces_exact_matched_span_not_earlier_substring() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("mod.py");
-        let initial = "\
-doc = \"\"\"    x = compute_value(1)
-    y = 2\"\"\"
-
-def run():
-    x = compute_value(1)
-    y = 2
-";
-        std::fs::write(&f, initial).unwrap();
-        let res = exec_read_and_patch(
-            &json!({
-                "path": f.to_str().unwrap(),
-                "old_str": "  x = compute_value(1)\n  y = 2",
-                "new_str": "  x = compute_value(99)\n  y = 2"
-            }),
-            dir.path(),
-        )
-        .await;
-        assert!(res.get("error").is_none(), "expected indent-shift patch to succeed: {res}");
-        assert_eq!(res["line"].as_u64(), Some(5), "must report real matched line 5, not line 1");
-        let after = std::fs::read_to_string(&f).unwrap();
-        assert!(
-            after.starts_with("doc = \"\"\"    x = compute_value(1)\n    y = 2\"\"\"\n"),
-            "earlier substring inside docstring must stay untouched:\n{after}"
-        );
-        assert!(
-            after.contains("def run():\n    x = compute_value(99)\n    y = 2\n"),
-            "actual matched block at line 5 must be updated:\n{after}"
-        );
-    }
-
-    #[test]
-    fn search_native_fallback_handles_explicit_hidden_file_and_dedups_adjacent_context() {
-        let dir = tempfile::tempdir().unwrap();
-        let wf_dir = dir.path().join(".github/workflows");
-        std::fs::create_dir_all(&wf_dir).unwrap();
-        let ci = wf_dir.join("ci.yml");
-        std::fs::write(&ci, "name: CI\non: push\nrun: cargo test\nrun: cargo clippy\nend: true\n").unwrap();
-
-        let hit = search_native_fallback("run: cargo", &ci, dir.path());
-        assert!(
-            hit.contains(".github/workflows/ci.yml:3:run: cargo test"),
-            "explicit hidden file target must be searched: {hit}"
-        );
-        assert!(
-            hit.contains(".github/workflows/ci.yml:4:run: cargo clippy"),
-            "adjacent match must be included: {hit}"
-        );
-        let line3_count = hit.lines().filter(|l| l.contains(":3:") || l.contains("-3-")).count();
-        let line4_count = hit.lines().filter(|l| l.contains(":4:") || l.contains("-4-")).count();
-        assert_eq!(line3_count, 1, "overlapping -C 1 context must not duplicate line 3:\n{hit}");
-        assert_eq!(line4_count, 1, "overlapping -C 1 context must not duplicate line 4:\n{hit}");
-    }
-
-    #[tokio::test]
-    async fn large_file_read_includes_symbol_outline() {
-        let dir = tempfile::tempdir().unwrap();
-        let big = dir.path().join("big_mod.py");
-        let mut src = String::new();
-        for i in 1..=260 {
-            src.push_str(&format!("# filler line {i}\n"));
-        }
-        src.push_str("class TargetEngine:\n    def compute_hash(self, key):\n        return key\n");
-        for i in 1..=180 {
-            src.push_str(&format!("# tail filler {i}\n"));
-        }
-        std::fs::write(&big, &src).unwrap();
-        let res = exec_read_file(&json!({"path": "big_mod.py"}), dir.path()).await;
-        let text = res["result"].as_str().unwrap();
-        assert!(text.contains("symbols in omitted range"), "got {text}");
-        assert!(text.contains("L 261: class TargetEngine:"), "got {text}");
-        assert!(text.contains("L 262:     def compute_hash(self, key):"), "got {text}");
     }
 }

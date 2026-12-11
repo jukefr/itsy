@@ -540,8 +540,6 @@ pub fn run() -> Result<ConfigFile> {
             base_url: normalized_base,
             timeout: 600,
             api_key,
-            temperature: None,
-            seed: None,
         }),
         context: Some(ContextConfig {
             max_budget_pct,
@@ -605,8 +603,6 @@ pub fn write_default() -> Result<ConfigFile> {
             base_url: "http://localhost:1234/v1".into(),
             timeout: 300,
             api_key: None,
-            temperature: None,
-            seed: None,
         }),
         context: Some(ContextConfig {
             max_budget_pct: 70,

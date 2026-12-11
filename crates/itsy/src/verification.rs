@@ -52,16 +52,18 @@ impl VerificationTargets {
     }
 
     pub fn prompt_block(&self) -> Option<String> {
-        let available = self.available_commands();
-        if self.assets.is_empty() && available.is_empty() {
+        if self.assets.is_empty() && self.commands.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(2);
         if !self.assets.is_empty() {
             parts.push(format!("verification assets: {}", self.assets.join(", ")));
         }
-        if !available.is_empty() {
-            parts.push(format!("preferred commands: {}", available.join(" | ")));
+        if !self.commands.is_empty() {
+            parts.push(format!(
+                "preferred commands: {}",
+                self.recommended_commands().join(" | ")
+            ));
         }
         Some(format!(
             "Project-native verification detected — {}. Prefer these over ad-hoc spot checks before declaring the task complete.",
@@ -178,32 +180,8 @@ fn collect_root(root: &Path, out: &mut Collector) {
                 normalize_command("python -m pytest"),
                 normalize_command("python3 -m pytest"),
                 normalize_command("uv run pytest"),
-                normalize_command("python -m unittest"),
-                normalize_command("python3 -m unittest"),
             ],
         );
-        // If `pytest` is not installed on `$PATH`, also expose Python's stdlib
-        // unittest runner so `available_commands()` and the pre-completion gate
-        // still work cleanly in minimal Python environments.
-        if which::which("pytest").is_err() {
-            let py = if which::which("python3").is_ok() {
-                "python3"
-            } else {
-                "python"
-            };
-            let display = if tests_dir.is_dir() {
-                format!("{py} -m unittest discover -s tests")
-            } else {
-                format!("{py} -m unittest discover")
-            };
-            out.add_command(
-                display,
-                vec![
-                    normalize_command("python3 -m unittest"),
-                    normalize_command("python -m unittest"),
-                ],
-            );
-        }
     }
 
     for rel in ["tests/test_outputs.py", "test_outputs.py"] {
@@ -378,31 +356,12 @@ fn display_path(path: &Path) -> String {
 fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-fn matches_single_segment(
-    commands: &[&VerificationCommand],
-    segment: &str,
+fn matches_any_command<'a>(
+    mut commands: impl Iterator<Item = &'a VerificationCommand>,
+    command: &str,
 ) -> bool {
-    let mut norm = normalize_command(segment);
-    // Strip leading shell environment assignments (`RUST_BACKTRACE=1 cargo test`).
-    loop {
-        let Some(first) = norm.split_whitespace().next() else {
-            return false;
-        };
-        let is_env_assign = first
-            .split_once('=')
-            .is_some_and(|(k, _)| {
-                !k.is_empty()
-                    && k.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !k.as_bytes()[0].is_ascii_digit()
-            });
-        if is_env_assign {
-            norm = norm[first.len()..].trim_start().to_string();
-        } else {
-            break;
-        }
-    }
-    commands.iter().any(|candidate| {
+    let norm = normalize_command(command);
+    commands.any(|candidate| {
         candidate.prefixes.iter().any(|prefix| {
             norm == *prefix
                 || norm
@@ -411,288 +370,6 @@ fn matches_single_segment(
                     .unwrap_or(false)
         })
     })
-}
-
-fn matches_any_command<'a>(
-    commands: impl Iterator<Item = &'a VerificationCommand>,
-    command: &str,
-) -> bool {
-    let cmds: Vec<&'a VerificationCommand> = commands.collect();
-    if matches_single_segment(&cmds, command) {
-        return true;
-    }
-    // Also match compound shell commands such as `cd /app && pytest -q` or
-    // `cd work; python3 -m unittest discover -s tests 2>&1 | tail -20`.
-    for part in command.split([';', '\n']) {
-        for clause in part.split("&&") {
-            let head = clause.split('|').next().unwrap_or(clause).trim();
-            if !head.is_empty() && matches_single_segment(&cmds, head) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Locate the `.git` directory for `cwd` (walking up parents and handling
-/// gitdir pointer files for worktrees/submodules).
-fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
-    let mut cur = Some(cwd);
-    while let Some(dir) = cur {
-        let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
-            return Some(dot_git);
-        }
-        if dot_git.is_file() {
-            if let Ok(text) = fs::read_to_string(&dot_git) {
-                if let Some(rest) = text.trim().strip_prefix("gitdir:") {
-                    let p = PathBuf::from(rest.trim());
-                    let resolved = if p.is_absolute() { p } else { dir.join(p) };
-                    if resolved.is_dir() {
-                        return Some(resolved);
-                    }
-                }
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-/// Return the current `HEAD` commit hash if `cwd` is inside a git repository
-/// with at least one commit. Runs in ~2ms and returns `None` outside git repos.
-pub fn current_git_head(cwd: &Path) -> Option<String> {
-    find_git_dir(cwd)?;
-    let out = std::process::Command::new("git")
-        .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.is_empty() { None } else { Some(sha) }
-}
-
-/// True when `line` is an unquoted column-0 git merge conflict marker line
-/// (`<<<<<<< <ref>` or `>>>>>>> <ref>`), avoiding false positives on source
-/// code string literals or test fixtures.
-fn is_conflict_marker_line(line: &str) -> bool {
-    let trimmed = line.trim_end_matches('\r');
-    let rest = if let Some(r) = trimmed.strip_prefix("<<<<<<< ") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix(">>>>>>> ") {
-        r
-    } else {
-        return false;
-    };
-    let label = rest.trim();
-    !label.is_empty()
-        && label.len() <= 120
-        && !label.contains(['"', '\'', '`', '\\', ';', '(', ')', '{', '}'])
-}
-
-/// Skip obvious test files when scanning for literal conflict markers so unit
-/// tests that intentionally construct conflict-marker fixtures are never flagged.
-fn is_likely_test_file(path: &Path) -> bool {
-    for comp in path.components() {
-        if let std::path::Component::Normal(name) = comp {
-            let s = name.to_string_lossy();
-            if matches!(s.as_ref(), "tests" | "test" | "__tests__" | "fixtures") {
-                return true;
-            }
-        }
-    }
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        if stem.starts_with("test_") || stem.ends_with("_test") || stem.ends_with(".test") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Deterministic, zero-LLM workspace hygiene check run right before finishing
-/// an action turn. Catches high-confidence mistakes without executing user code:
-/// 1. Unfinished git merge / rebase / cherry-pick (`MERGE_HEAD` / `REBASE_HEAD`).
-/// 2. Leftover git conflict markers (`<<<<<<< ` / `>>>>>>> `) in files touched
-///    this turn (via edit tools, working-tree diff, or commits made since
-///    `initial_git_head`).
-/// 3. Syntax errors (`governor::verify_code_in`) in recently modified/created
-///    `.py`/`.json`/`.toml`/`.sh` files (including files written via `bash`).
-pub fn check_workspace_hygiene(
-    cwd: &Path,
-    initial_git_head: Option<&str>,
-    edited_paths: &[PathBuf],
-) -> Vec<String> {
-    let mut issues: Vec<String> = Vec::new();
-    let mut candidate_files: Vec<PathBuf> = Vec::new();
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-
-    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let mut push_candidate = |p: PathBuf| {
-        if candidate_files.len() >= 12 || !p.is_file() {
-            return;
-        }
-        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if seen.insert(canon) {
-            candidate_files.push(p);
-        }
-    };
-
-    for p in edited_paths {
-        push_candidate(p.clone());
-    }
-
-    if let Some(git_dir) = find_git_dir(cwd) {
-        if git_dir.join("MERGE_HEAD").exists() {
-            issues.push(
-                "Git merge is still in progress (.git/MERGE_HEAD exists) — resolve conflicts and commit (or abort) before finishing.".to_string(),
-            );
-        } else if git_dir.join("REBASE_HEAD").exists()
-            || git_dir.join("rebase-merge").exists()
-            || git_dir.join("rebase-apply").exists()
-        {
-            issues.push(
-                "Git rebase is still in progress — resolve conflicts and finish (or abort) the rebase before finishing.".to_string(),
-            );
-        } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
-            issues.push(
-                "Git cherry-pick is still in progress (.git/CHERRY_PICK_HEAD exists) — complete or abort it before finishing.".to_string(),
-            );
-        }
-
-        // Resolve the git repository root so repo-root-relative paths from
-        // `git status` / `git diff` resolve accurately even when `cwd` is a
-        // subdirectory of the repository, and scope git-discovered files to `cwd`.
-        let git_root: PathBuf = std::process::Command::new("git")
-            .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--show-toplevel"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| git_dir.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| cwd.to_path_buf());
-        let mut push_git_rel = |rel: &str| {
-            let full = git_root.join(rel);
-            let canon = fs::canonicalize(&full).unwrap_or_else(|_| full.clone());
-            if canon.starts_with(&cwd_canon) || full.starts_with(cwd) {
-                push_candidate(full);
-            }
-        };
-
-        // Collect modified / unmerged / untracked files from working tree
-        // (`-uall` expands new untracked directories; `core.quotepath=false`
-        // prevents octal escaping on UTF-8 paths).
-        if let Ok(out) = std::process::Command::new("git")
-            .args([
-                "-C",
-                &cwd.to_string_lossy(),
-                "-c",
-                "core.quotepath=false",
-                "status",
-                "--porcelain",
-                "-uall",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if line.len() < 4 {
-                        continue;
-                    }
-                    let status = &line[..2];
-                    if status.contains('D') {
-                        continue;
-                    }
-                    let rel = line[3..].trim();
-                    let rel = rel.rsplit(" -> ").next().unwrap_or(rel).trim_matches('"');
-                    if !rel.is_empty() {
-                        push_git_rel(rel);
-                    }
-                }
-            }
-        }
-
-        // Also inspect files committed during this turn (HEAD moved since turn start).
-        if let Some(init_sha) = initial_git_head {
-            if let Some(cur_sha) = current_git_head(cwd) {
-                if cur_sha != init_sha {
-                    if let Ok(out) = std::process::Command::new("git")
-                        .args([
-                            "-C",
-                            &cwd.to_string_lossy(),
-                            "-c",
-                            "core.quotepath=false",
-                            "diff",
-                            "--name-only",
-                            init_sha,
-                            &cur_sha,
-                        ])
-                        .output()
-                    {
-                        if out.status.success() {
-                            for rel in String::from_utf8_lossy(&out.stdout).lines() {
-                                let rel = rel.trim().trim_matches('"');
-                                if !rel.is_empty() {
-                                    push_git_rel(rel);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut syntax_checked = 0usize;
-    for path in &candidate_files {
-        let Ok(meta) = fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() > 256 * 1024 {
-            continue;
-        }
-        let rel_display = path
-            .strip_prefix(cwd)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-
-        if !is_likely_test_file(path) {
-            if let Ok(text) = fs::read_to_string(path) {
-                for (idx, line) in text.lines().enumerate() {
-                    if is_conflict_marker_line(line) {
-                        issues.push(format!(
-                            "Leftover git conflict marker in {rel_display} at line {}: {}",
-                            idx + 1,
-                            line.trim_end_matches('\r')
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if syntax_checked < 5 {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "py" | "json" | "toml" | "sh") {
-                syntax_checked += 1;
-                let res = crate::governor::verify_code_in(&rel_display, cwd);
-                if !res.passed && !res.errors.is_empty() {
-                    let first = res.errors[0].lines().next().unwrap_or(&res.errors[0]);
-                    issues.push(format!("Syntax error in {rel_display}: {first}"));
-                }
-            }
-        }
-    }
-
-    issues
 }
 
 #[cfg(test)]
@@ -920,129 +597,6 @@ mod tests {
         assert!(
             fake.available_commands().is_empty(),
             "missing test runner binary must be excluded from available_commands()"
-        );
-        assert!(
-            fake.prompt_block().is_none(),
-            "unavailable commands must not be advertised in prompt_block()"
-        );
-    }
-
-    #[test]
-    fn matches_command_handles_cd_chains_pipes_env_vars_and_unittest() {
-        let dir = tmp_dir();
-        fs::write(dir.path().join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\n").unwrap();
-        fs::create_dir_all(dir.path().join("tests")).unwrap();
-        fs::write(dir.path().join("tests/test_math.py"), "import unittest\n").unwrap();
-        let targets = discover(dir.path());
-        assert!(targets.matches_command("cd /tmp/work && cargo test --quiet 2>&1 | tail -20"));
-        assert!(targets.matches_command("RUST_BACKTRACE=1 cargo test"));
-        assert!(targets.matches_command("cd /app && python3 -m unittest discover -s tests -v"));
-        assert!(targets.matches_command("python -m pytest -q"));
-        assert!(!targets.matches_command("cd /app && cargo testify"));
-    }
-
-    #[test]
-    fn workspace_hygiene_catches_conflict_markers_unfinished_merge_and_syntax_errors() {
-        let dir = tmp_dir();
-        let root = dir.path();
-
-        // Initialize a real git repo with one clean commit.
-        let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(["-C", &root.to_string_lossy()])
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .status()
-                .expect("git must run");
-            assert!(status.success(), "git {args:?} failed");
-        };
-        run_git(&["init", "-q"]);
-        fs::write(root.join("about.md"), "Clean bio.\n").unwrap();
-        fs::write(root.join("app.py"), "x = 1\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "init"]);
-
-        let init_head = current_git_head(root).expect("HEAD should exist");
-        assert!(
-            check_workspace_hygiene(root, Some(&init_head), &[]).is_empty(),
-            "clean repo must have zero hygiene issues"
-        );
-
-        // 1. Leftover conflict marker committed into HEAD during this turn is caught.
-        fs::write(root.join("about.md"), "New bio.\n>>>>>>> deadbeef\n").unwrap();
-        run_git(&["add", "about.md"]);
-        run_git(&["commit", "-q", "-m", "bad merge"]);
-        let issues = check_workspace_hygiene(root, Some(&init_head), &[]);
-        assert!(
-            issues.iter().any(|i| i.contains("Leftover git conflict marker") && i.contains("about.md")),
-            "must catch newly committed leftover conflict marker: {issues:?}"
-        );
-
-        // 2. Fixing conflict marker clears the issue; syntax-broken JSON written via bash is caught.
-        fs::write(root.join("about.md"), "New bio.\n").unwrap();
-        fs::write(root.join("cfg.json"), "{\"broken\": }\n").unwrap();
-        let issues2 = check_workspace_hygiene(root, Some(&init_head), &[]);
-        assert!(
-            !issues2.iter().any(|i| i.contains("conflict marker")),
-            "resolved file must clear conflict warning: {issues2:?}"
-        );
-        assert!(
-            issues2.iter().any(|i| i.contains("Syntax error in cfg.json")),
-            "must catch broken JSON written outside write_file: {issues2:?}"
-        );
-
-        // 3. Unfinished MERGE_HEAD is caught.
-        fs::write(root.join(".git/MERGE_HEAD"), format!("{init_head}\n")).unwrap();
-        let issues3 = check_workspace_hygiene(root, Some(&init_head), &[]);
-        assert!(
-            issues3.iter().any(|i| i.contains("Git merge is still in progress")),
-            "must catch unfinished MERGE_HEAD: {issues3:?}"
-        );
-        let _ = fs::remove_file(root.join(".git/MERGE_HEAD"));
-        let _ = fs::remove_file(root.join("cfg.json"));
-
-        // 4. Quoted conflict marker inside a test file is NOT flagged.
-        fs::create_dir_all(root.join("tests")).unwrap();
-        let test_f = root.join("tests/test_merge.py");
-        fs::write(&test_f, "s = '>>>>>>> branch'\n").unwrap();
-        let issues4 = check_workspace_hygiene(root, Some(&init_head), &[test_f]);
-        assert!(
-            issues4.is_empty(),
-            "test fixture must not trigger false conflict-marker hygiene warning: {issues4:?}"
-        );
-
-        // 5. Subdirectory cwd resolves git-root-relative paths accurately,
-        // expands untracked nested directories (-uall), and ignores sibling dirs.
-        let sub = root.join("subpkg");
-        let sibling = root.join("otherpkg");
-        fs::create_dir_all(sub.join("nested")).unwrap();
-        fs::create_dir_all(&sibling).unwrap();
-        fs::write(sub.join("doc.md"), "clean\n").unwrap();
-        fs::write(sibling.join("other.json"), "{broken}\n").unwrap();
-        run_git(&["add", "subpkg/doc.md"]);
-        run_git(&["commit", "-q", "-m", "add subpkg"]);
-        let sub_init = current_git_head(&sub).expect("HEAD in subdir");
-
-        fs::write(sub.join("doc.md"), "broken\n<<<<<<< HEAD\n").unwrap();
-        run_git(&["add", "subpkg/doc.md"]);
-        run_git(&["commit", "-q", "-m", "bad subdir commit"]);
-        fs::write(sub.join("nested/bad.json"), "{\"x\": }\n").unwrap();
-
-        let sub_issues = check_workspace_hygiene(&sub, Some(&sub_init), &[]);
-        assert!(
-            sub_issues.iter().any(|i| i.contains("Leftover git conflict marker") && i.contains("doc.md")),
-            "subdirectory hygiene check must catch committed conflict markers: {sub_issues:?}"
-        );
-        assert!(
-            sub_issues.iter().any(|i| i.contains("Syntax error") && i.contains("nested/bad.json")),
-            "subdirectory hygiene check must expand untracked nested dirs: {sub_issues:?}"
-        );
-        assert!(
-            !sub_issues.iter().any(|i| i.contains("other.json")),
-            "subdirectory hygiene check must ignore unrelated sibling packages: {sub_issues:?}"
         );
     }
 }
