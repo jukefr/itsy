@@ -472,6 +472,33 @@ async fn exec_read_original_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exec
     }
 }
 
+/// Returns true when `full_path` lives under an OS scratch directory (`/tmp`,
+/// `/var/tmp`, or `std::env::temp_dir()`) AND is outside the active workspace
+/// `cwd`. Scratch scripts created outside the project can be freely rewritten
+/// with `write_file`, while existing workspace files (including workspaces
+/// residing under `/tmp/...`) keep strict overwrite protection.
+fn is_scratch_temp_path(full_path: &Path, cwd: &Path) -> bool {
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if full_path.starts_with(&cwd_canon) || full_path.starts_with(cwd) {
+        return false;
+    }
+    let sys_tmp = std::env::temp_dir();
+    let sys_tmp_canon = fs::canonicalize(&sys_tmp).unwrap_or_else(|_| sys_tmp.clone());
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut roots: Vec<PathBuf> = vec![sys_tmp, sys_tmp_canon];
+    #[cfg(unix)]
+    {
+        for p in ["/tmp", "/var/tmp"] {
+            let pb = PathBuf::from(p);
+            if let Ok(canon) = fs::canonicalize(&pb) {
+                roots.push(canon);
+            }
+            roots.push(pb);
+        }
+    }
+    roots.iter().any(|root| full_path.starts_with(root) && full_path != root)
+}
+
 async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     let Some(path) = extract_path_arg(args) else {
         return missing_path_error("write_file", args);
@@ -482,16 +509,17 @@ async fn exec_write_file(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
     };
     // Refuse to clobber pre-existing repository files — those must use
     // read_and_patch so the model always works from current content.
-    // However, if the agent created this file from scratch during the current
-    // session (recorded original == ""), allow overwriting it cleanly so a
-    // full rewrite of a newly authored script doesn't waste an entire turn.
+    // However, allow overwriting files created from scratch during this session
+    // OR scratch files under system temp dirs outside `cwd` (e.g. `/tmp/test.py`)
+    // so rewriting a throwaway script doesn't waste a turn.
     let created_this_session = ctx
         .file_state
         .get_original(&safe.full_path)
         .as_deref()
         == Some("");
+    let allow_scratch_overwrite = is_scratch_temp_path(&safe.full_path, cwd);
     let existing_before = if safe.full_path.exists() {
-        if !created_this_session {
+        if !created_this_session && !allow_scratch_overwrite {
             return json!({
                 "error": format!(
                     "write_file rejected: '{path}' already exists. \
@@ -1720,6 +1748,19 @@ fn find_match_lines(content: &str, needle: &str, limit: usize) -> Vec<usize> {
     lines
 }
 
+fn format_multi_match_previews(content: &str, match_lines: &[usize], max_previews: usize) -> String {
+    let mut blocks = Vec::new();
+    for (idx, &line_no) in match_lines.iter().take(max_previews).enumerate() {
+        let win_start = line_no.saturating_sub(2).max(1);
+        let win_end = line_no + 1;
+        let snippet = format_numbered_window(content, win_start, win_end, 0, 4);
+        if !snippet.is_empty() {
+            blocks.push(format!("Match {} (line {line_no}):\n{snippet}", idx + 1));
+        }
+    }
+    blocks.join("\n")
+}
+
 /// Build an actionable mismatch diagnostic when `old_str` isn't found in `content`,
 /// showing the closest matching window, exact first diverging line + column, and
 /// a numbered context window so the model can self-correct without an extra read.
@@ -1980,9 +2021,15 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
             let more = if count > match_lines.len() { ", ..." } else { "" };
             format!(" (lines {}{more})", shown.join(", "))
         };
+        let previews = format_multi_match_previews(&content, &match_lines, 3);
+        let preview_block = if previews.is_empty() {
+            String::new()
+        } else {
+            format!("\n{previews}")
+        };
         return json!({
             "error": format!(
-                "old_str matches {count} locations in {path}{loc_hint}. Include 1-2 surrounding lines to make old_str unique."
+                "old_str matches {count} locations in {path}{loc_hint}. Include 1-2 surrounding lines to make old_str unique.{preview_block}"
             )
         });
     }
@@ -4022,5 +4069,56 @@ mod tests {
         assert!(!trimmed.contains("Downloading 10%"), "got {trimmed:?}");
         assert!(trimmed.contains("repeated 39 more times"), "got {trimmed:?}");
         assert!(trimmed.contains("ERROR: build failed at final step"), "got {trimmed:?}");
+    }
+
+    #[tokio::test]
+    async fn multi_match_error_includes_context_previews_and_scratch_tmp_allows_overwrite() {
+        let workspace = tempfile::tempdir().unwrap();
+        let f = workspace.path().join("machines.py");
+        std::fs::write(
+            &f,
+            "class TicketMachine:\n    def run(self):\n        if self.state == 'open':\n            return 1\n\nclass OrderMachine:\n    def run(self):\n        if self.state == 'open':\n            return 2\n",
+        )
+        .unwrap();
+        let multi = exec_read_and_patch(
+            &json!({"path": "machines.py", "old_str": "        if self.state == 'open':", "new_str": "        if self.state == 'ready':"}),
+            workspace.path(),
+        )
+        .await;
+        let err = multi["error"].as_str().unwrap();
+        assert!(err.contains("Match 1 (line 3):"), "got {err:?}");
+        assert!(err.contains("class TicketMachine:"), "preview must expose enclosing context: {err:?}");
+        assert!(err.contains("Match 2 (line 8):"), "got {err:?}");
+        assert!(err.contains("class OrderMachine:"), "preview must expose second enclosing context: {err:?}");
+
+        // Existing workspace file (even though workspace lives under /tmp) MUST still reject write_file.
+        mk_ctx!(workspace, cfg, flags, mem, rt, fs, sm);
+        let ctx = ExecCtx { config: &cfg, flags: &flags, memory: mem, mcp_bridge: None, mcp_client: None, fullscreen: None, read_tracker: &rt, file_state: &fs, snapshot_manager: &sm };
+        let ws_reject = exec_write_file(
+            &json!({"path": "machines.py", "content": "# clobber\n"}),
+            workspace.path(),
+            &ctx,
+        )
+        .await;
+        assert!(
+            ws_reject.get("error").and_then(|v| v.as_str()).is_some_and(|e| e.contains("already exists")),
+            "workspace file under temp dir must still reject overwrite: {ws_reject:?}"
+        );
+
+        // External scratch file in system temp dir outside cwd MAY be overwritten cleanly.
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let scratch_file = scratch_dir.path().join("probe.py");
+        std::fs::write(&scratch_file, "print(1)\n").unwrap();
+        let scratch_ok = exec_write_file(
+            &json!({"path": scratch_file.to_string_lossy(), "content": "print(2)\n"}),
+            workspace.path(),
+            &ctx,
+        )
+        .await;
+        assert!(
+            scratch_ok.get("error").is_none(),
+            "external scratch file in temp dir should allow overwrite: {scratch_ok:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&scratch_file).unwrap(), "print(2)\n");
     }
 }
