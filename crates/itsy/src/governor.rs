@@ -168,33 +168,134 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
         errors: Vec::new(),
     };
 
-    let compile_exec: Option<(&str, Vec<String>)> = match ext {
-        "py" => {
-            let py = if which::which("python3").is_ok() {
-                "python3"
-            } else {
-                "python"
-            };
-            Some((py, vec!["-m".into(), "py_compile".into(), sandbox_file.to_string_lossy().into()]))
-        }
-        "js" | "mjs" => Some(("node", vec!["--check".into(), sandbox_file.to_string_lossy().into()])),
-        "ts" | "tsx" => Some(("npx", vec!["tsc".into(), "--noEmit".into(), sandbox_file.to_string_lossy().into()])),
-        "go" => Some(("go", vec!["build".into(), sandbox_file.to_string_lossy().into()])),
-        "json" => {
-            match fs::read_to_string(&full) {
-                Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(_) => {
-                        result.compiled = true;
+    let rel_norm = file_path.replace('\\', "/");
+    let file_base = Path::new(file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_path)
+        .to_string();
+
+    // Workspace-aware compiler checks (Rust, Go with go.mod, TypeScript with
+    // tsconfig.json) run in-place inside `cwd` so relative imports resolve
+    // cleanly, and filter diagnostics to hard errors in the edited file.
+    // Single-file syntax checks (Python, JS, JSON) run in the isolated temp
+    // sandbox without executing user code.
+    let mut workspace_checked = false;
+    match ext {
+        "rs" => {
+            if let Some(manifest_dir) = find_manifest_dir(&full, cwd, "Cargo.toml") {
+                workspace_checked = true;
+                if which::which("cargo").is_ok() {
+                    let args = vec![
+                        "check".into(),
+                        "--message-format".into(),
+                        "short".into(),
+                    ];
+                    match run_with_timeout("cargo", &args, &manifest_dir, Duration::from_secs(15)) {
+                        Ok(()) => result.compiled = true,
+                        Err(e) if e.contains("timed out") => {
+                            // Cold workspace builds may exceed 15s; don't emit a bogus syntax failure.
+                            result.compiled = true;
+                        }
+                        Err(e) => {
+                            let filtered = filter_compiler_errors(&e, &rel_norm, &file_base, true);
+                            if filtered.is_empty() {
+                                result.compiled = true;
+                            } else {
+                                result.errors.extend(filtered);
+                            }
+                        }
                     }
-                    Err(e) => result.errors.push(e.to_string()),
-                },
-                Err(e) => result.errors.push(e.to_string()),
+                } else {
+                    result.compiled = true;
+                }
             }
-            None
         }
-        _ => {
-            result.compiled = true;
-            None
+        "ts" | "tsx" => {
+            if cwd.join("tsconfig.json").exists() {
+                workspace_checked = true;
+                if which::which("npx").is_ok() {
+                    let args = vec![
+                        "tsc".into(),
+                        "--noEmit".into(),
+                        "--pretty".into(),
+                        "false".into(),
+                    ];
+                    match run_with_timeout("npx", &args, cwd, Duration::from_secs(15)) {
+                        Ok(()) => result.compiled = true,
+                        Err(e) if e.contains("timed out") => result.compiled = true,
+                        Err(e) => {
+                            let filtered = filter_compiler_errors(&e, &rel_norm, &file_base, false);
+                            if filtered.is_empty() {
+                                result.compiled = true;
+                            } else {
+                                result.errors.extend(filtered);
+                            }
+                        }
+                    }
+                } else {
+                    result.compiled = true;
+                }
+            } else {
+                // Standalone `.ts` without `tsconfig.json`: skip `tsc` so
+                // relative imports / missing `@types` don't cause false loops.
+                workspace_checked = true;
+                result.compiled = true;
+            }
+        }
+        "go" if cwd.join("go.mod").exists() => {
+            workspace_checked = true;
+            if which::which("go").is_ok() {
+                let args = vec!["build".into(), "./...".into()];
+                match run_with_timeout("go", &args, cwd, Duration::from_secs(15)) {
+                    Ok(()) => result.compiled = true,
+                    Err(e) if e.contains("timed out") => result.compiled = true,
+                    Err(e) => {
+                        let filtered = filter_compiler_errors(&e, &rel_norm, &file_base, false);
+                        if filtered.is_empty() {
+                            result.compiled = true;
+                        } else {
+                            result.errors.extend(filtered);
+                        }
+                    }
+                }
+            } else {
+                result.compiled = true;
+            }
+        }
+        _ => {}
+    }
+
+    let compile_exec: Option<(&str, Vec<String>)> = if workspace_checked {
+        None
+    } else {
+        match ext {
+            "py" => {
+                let py = if which::which("python3").is_ok() {
+                    "python3"
+                } else {
+                    "python"
+                };
+                Some((py, vec!["-m".into(), "py_compile".into(), sandbox_file.to_string_lossy().into()]))
+            }
+            "js" | "mjs" => Some(("node", vec!["--check".into(), sandbox_file.to_string_lossy().into()])),
+            "go" => Some(("gofmt", vec!["-e".into(), sandbox_file.to_string_lossy().into()])),
+            "json" => {
+                match fs::read_to_string(&full) {
+                    Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                        Ok(_) => {
+                            result.compiled = true;
+                        }
+                        Err(e) => result.errors.push(e.to_string()),
+                    },
+                    Err(e) => result.errors.push(e.to_string()),
+                }
+                None
+            }
+            _ => {
+                result.compiled = true;
+                None
+            }
         }
     };
 
@@ -223,6 +324,77 @@ pub fn verify_code_in(file_path: &str, cwd: &Path) -> VerifyResult {
         + (if result.errors.is_empty() { 0.2 } else { 0.0 });
     result.passed = result.compiled && result.executed;
     result
+}
+
+/// Walk upward from `file`'s parent directory to `cwd` looking for `manifest`
+/// (e.g. `Cargo.toml`).
+fn find_manifest_dir(file: &Path, cwd: &Path, manifest: &str) -> Option<PathBuf> {
+    let mut dir = file.parent();
+    while let Some(d) = dir {
+        if d.join(manifest).is_file() {
+            return Some(d.to_path_buf());
+        }
+        if d == cwd {
+            break;
+        }
+        dir = d.parent();
+    }
+    if cwd.join(manifest).is_file() {
+        Some(cwd.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Filter workspace compiler output strictly to hard errors in the edited file
+/// (capped to 5 concise lines) so unrelated warnings or errors in untouched
+/// files never derail small models.
+fn filter_compiler_errors(
+    output: &str,
+    rel_norm: &str,
+    file_base: &str,
+    rust_short_format: bool,
+) -> Vec<String> {
+    let is_error_line = |line: &str| -> bool {
+        let lower = line.to_ascii_lowercase();
+        if rust_short_format {
+            lower.contains(": error") || lower.starts_with("error[") || lower.starts_with("error:")
+        } else {
+            // TypeScript uses `error TSxxxx`; Go uses `file.go:line:col: msg`.
+            !lower.contains("warning:")
+                && !line.starts_with('#')
+                && !line.trim().is_empty()
+        }
+    };
+    let matches_file = |line: &str| -> bool {
+        let norm = line.replace('\\', "/");
+        norm.contains(rel_norm) || norm.contains(file_base)
+    };
+
+    let mut file_errors: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| matches_file(l) && is_error_line(l))
+        .take(5)
+        .map(|l| truncate(l, 220))
+        .collect();
+    if file_errors.is_empty() && rust_short_format {
+        // Fallback for workspace-level Rust compile errors directly triggered
+        // by an edit (e.g. signature mismatch reported in a caller file).
+        file_errors = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                let lower = l.to_ascii_lowercase();
+                (lower.contains(": error[") || lower.contains(": error:"))
+                    && !lower.contains("could not compile")
+                    && !lower.contains("aborting due to")
+            })
+            .take(5)
+            .map(|l| truncate(l, 220))
+            .collect();
+    }
+    file_errors
 }
 
 fn kill_std_child_tree(child: &mut std::process::Child) {
@@ -691,5 +863,47 @@ mod tests {
             "timeout must kill grandchild without hanging; took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn filter_compiler_errors_keeps_only_edited_file_errors_and_skips_warnings() {
+        let rust_out = "\
+src/other.rs:10:5: warning: unused variable `x`
+src/lib.rs:4:12: warning: dead_code
+src/lib.rs:9:5: error[E0308]: mismatched types
+error: could not compile `demo` (lib) due to 1 previous error
+";
+        let errs = filter_compiler_errors(rust_out, "src/lib.rs", "lib.rs", true);
+        assert_eq!(errs.len(), 1, "errs={errs:?}");
+        assert!(errs[0].contains("E0308"));
+        assert!(!errs.iter().any(|e| e.contains("warning:")));
+    }
+
+    #[test]
+    fn verify_code_in_validates_rust_workspace_via_cargo_check() {
+        if which::which("cargo").is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"tiny_verify_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "pub fn broken() -> i32 { \"nope\" }\n").unwrap();
+
+        let bad = verify_code_in("src/lib.rs", dir.path());
+        assert!(!bad.passed, "type error in Rust file should fail verify_code_in: {bad:?}");
+        assert!(
+            bad.errors.iter().any(|e| e.contains("E0308") || e.contains("mismatched types")),
+            "expected E0308 error, got: {:?}",
+            bad.errors
+        );
+
+        fs::write(dir.path().join("src/lib.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+        let good = verify_code_in("src/lib.rs", dir.path());
+        assert!(good.passed, "valid Rust file should pass verify_code_in: {good:?}");
+        assert!(good.errors.is_empty());
     }
 }

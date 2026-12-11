@@ -127,9 +127,10 @@ pub struct FeaturesConfig {
     /// "use the per-task heuristic".
     #[serde(default)]
     pub thinking_budget: u32,
-    /// Detect vague short inputs and inject a system message asking the
-    /// model to clarify before acting.
-    #[serde(default = "default_true")]
+    /// Detect vague short inputs via an extra LLM call and ask the model to
+    /// clarify before acting. Off by default because secondary LLM calls evict
+    /// single-slot local KV caches (Ollama / llama.cpp).
+    #[serde(default)]
     pub clarifier: bool,
     /// Diagnose `bash` failures via an extra LLM call prepended to the tool
     /// result. Off by default because secondary LLM calls evict single-slot
@@ -160,7 +161,7 @@ impl Default for FeaturesConfig {
             bootstrap_max_chars: 4000,
             temp_adapt: true,
             thinking_budget: 0,
-            clarifier: true,
+            clarifier: false,
             error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,

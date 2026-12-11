@@ -31,6 +31,22 @@ impl VerificationTargets {
         self.commands.iter().map(|c| c.display.clone()).collect()
     }
 
+    /// Return recommended commands whose leading executable is installed on `$PATH`.
+    /// Prevents pre-completion verification nudges from instructing the agent to
+    /// run missing tools (for example `pytest` in a container without pytest).
+    pub fn available_commands(&self) -> Vec<String> {
+        self.commands
+            .iter()
+            .filter(|c| {
+                c.display
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|bin| which::which(bin).is_ok())
+            })
+            .map(|c| c.display.clone())
+            .collect()
+    }
+
     pub fn matches_command(&self, command: &str) -> bool {
         matches_any_command(self.commands.iter(), command)
     }
@@ -251,7 +267,9 @@ fn directory_contains_py_tests_inner(dir: &Path, depth: usize) -> bool {
         if !ft.is_file() {
             return false;
         }
-        name.ends_with("_test.py") || (name.starts_with("test") && name.ends_with(".py"))
+        // Match pytest's standard `test_*.py` and `*_test.py` naming rules
+        // rather than arbitrary files like `test.py` or `testing.py`.
+        name.ends_with("_test.py") || (name.starts_with("test_") && name.ends_with(".py"))
     })
 }
 
@@ -554,5 +572,31 @@ mod tests {
         fs::write(dir_just_ok.path().join("justfile"), "@test *args:\n  cargo test {{args}}\n").unwrap();
         let targets_just_ok = discover(dir_just_ok.path());
         assert!(targets_just_ok.recommended_commands().iter().any(|c| c == "just test"));
+    }
+
+    #[test]
+    fn py_test_scan_requires_standard_pytest_naming_and_available_commands_filters_missing() {
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.path().join("biblib")).unwrap();
+        fs::write(dir.path().join("biblib/test.py"), "import unittest\n").unwrap();
+        fs::write(dir.path().join("testing.py"), "x = 1\n").unwrap();
+        let targets = discover(dir.path());
+        assert!(
+            !targets.recommended_commands().iter().any(|c| c.contains("pytest")),
+            "arbitrary `test.py` / `testing.py` must not falsely trigger `pytest -q`: {:?}",
+            targets.recommended_commands()
+        );
+
+        let fake = VerificationTargets {
+            assets: vec![],
+            commands: vec![VerificationCommand {
+                display: "nonexistent_test_runner_xyz_999 test".into(),
+                prefixes: vec!["nonexistent_test_runner_xyz_999 test".into()],
+            }],
+        };
+        assert!(
+            fake.available_commands().is_empty(),
+            "missing test runner binary must be excluded from available_commands()"
+        );
     }
 }

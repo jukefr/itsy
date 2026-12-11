@@ -27,7 +27,7 @@ use itsy::governor::early_stop::EarlyStopDetector;
 use itsy::mcp_bridge::McpBridge;
 use itsy::memory::MemoryStore;
 use itsy::model_client::{
-    chat_completion, run_validation_in, stream_final_response, ChatContext,
+    chat_completion, stream_final_response, ChatContext,
 };
 use itsy::plugins::loader::PluginLoader;
 use itsy::plugins::skills::SkillManager;
@@ -151,6 +151,38 @@ fn parse_shell_exit_code(err: &str) -> Option<i32> {
 
 fn is_informational_shell_exit_one(tool_name: &str, err: &str) -> bool {
     (tool_name == "bash" || tool_name == "run") && parse_shell_exit_code(err) == Some(1)
+}
+
+/// Return true when a file edit represents code or executable config that
+/// warrants pre-completion test/build verification (as opposed to pure prose
+/// documentation or static media assets).
+fn is_code_or_config_edit(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    !matches!(
+        ext.as_deref(),
+        Some("md" | "txt" | "rst" | "adoc" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" | "csv" | "log")
+    )
+}
+
+/// Return true when `base_url` points to a local single-slot LLM server
+/// (Ollama, llama.cpp, LM Studio, vLLM on loopback/container host) where
+/// side-channel background requests (e.g. session auto-titling) would evict
+/// the active chat's KV prefix cache.
+fn is_local_llm_endpoint(base_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.containers.internal" | "host.docker.internal"
+    )
 }
 
 /// Emit an informational line: routes cleanly into the fullscreen TUI chat
@@ -379,8 +411,30 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
     // Persist the routing decision so the next turn's affirmation guard can
     // reuse it (e.g., "yes" after a "coding" turn stays in coding tools).
     session.mutable.lock().current_tool_category = Some(route.category.clone());
+    // In Direct mode (>16k context), start immediately on the compact `plan`
+    // toolset (or `respond`/`web`) so Call #1 and Call #2+ share the exact
+    // same byte-identical tool schemas (100% KV-cache hit without bloating
+    // every turn with 21 tools). In TwoStage mode, keep `None` on Call #1 so
+    // `select_category` still runs.
+    let direct_mode = {
+        let cfg_mode = session.shared.read().config.clone();
+        let routing_setting = itsy::settings::get().tool_routing.clone();
+        let routing_override = if !routing_setting.is_empty() {
+            Some(routing_setting)
+        } else {
+            std::env::var("ITSY_TOOL_ROUTING").ok()
+        };
+        itsy::runtime::two_stage_router::get_routing_mode(
+            cfg_mode.context.detected_window,
+            routing_override.as_deref(),
+        ) == itsy::runtime::two_stage_router::RoutingMode::Direct
+    };
     let stage2_category: Option<String> = if route.category == "respond" {
         Some("respond".into())
+    } else if route.category == "web" {
+        Some("web".into())
+    } else if direct_mode {
+        Some("plan".into())
     } else {
         None
     };
@@ -408,6 +462,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             let mut locked = session.mutable.lock();
             let before_len = locked.history.len();
             if itsy::session::compaction::maybe_compact(&mut locked.history) {
+                locked.turn_contexts.clear();
                 if let Some(fs) = locked.fullscreen.clone() {
                     let comp = itsy::session::compaction::estimate_compressed_tokens(&locked.history);
                     fs.set_compressed_tokens(comp);
@@ -424,6 +479,52 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             emit_line(session, &tui::compacted(n));
         }
     }
+
+    // Discover project-native verification targets once per turn so the
+    // pre-completion gate can verify workspace edits deterministically.
+    let verification_targets = if itsy::settings::get().test_disable {
+        None
+    } else {
+        Some(itsy::verification::discover(&session.ro.cwd))
+    };
+
+    // Cache the static `messages[0]` system prompt once per session and pin
+    // query-dependent `<itsy:context>` onto this turn's user message index so
+    // neither `messages[0]` nor earlier user messages ever drift mid-turn or
+    // across turns (preserving local KV prefix caches even when the agent
+    // creates `setup.py`, `Cargo.toml`, or `tests/` mid-turn).
+    let session_system_prompt: String = {
+        let (cfg_init, hist_init) = {
+            let cfg = session.shared.read().config.clone();
+            let hist = session.mutable.lock().history.clone();
+            (cfg, hist)
+        };
+        let init_split = {
+            let shared = session.shared.read();
+            let mem = shared.memory.lock();
+            itsy::model::prompts::build_split_system_prompt(
+                &cfg_init,
+                task_type,
+                &hist_init,
+                &mem,
+                &shared.skills,
+                &shared.plugins,
+                &session.ro.cwd,
+            )
+        };
+        let mut locked = session.mutable.lock();
+        if !init_split.dynamic_context.trim().is_empty() {
+            if let Some(idx) = locked.history.iter().rposition(|m| {
+                m.get("role").and_then(|r| r.as_str()) == Some("user")
+            }) {
+                locked.turn_contexts.insert(idx, init_split.dynamic_context);
+            }
+        }
+        locked
+            .cached_system_prompt
+            .get_or_insert(init_split.system)
+            .clone()
+    };
 
     let mut state = itsy::runtime::agent_loop::TurnState::new(
         user_msg.clone(), task_type, stage2_category, max_tool_calls_per_turn(),
@@ -512,6 +613,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     itsy::session::file_state::get_file_state_tracker().clear_read_cache();
                 }
                 if let Some(n) = compacted_dropped {
+                    session.mutable.lock().turn_contexts.clear();
                     state.last_prompt_tokens = 0;
                     emit_line(session, &tui::compacted(n));
                 }
@@ -545,21 +647,12 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             (cfg, hist, tools, full_known)
         };
 
-        // KV-cache split (upstream 0becea2): keep `system_prompt` invariant
-        // across turns and attach query-dependent memory/skills/knowledge to
-        // the outgoing user message without mutating stored history.
-        let split_prompt = {
-            let shared = session.shared.read();
-            let mem = shared.memory.lock();
-            itsy::model::prompts::build_split_system_prompt(
-                &cfg, task_type, &hist,
-                &mem, &shared.skills, &shared.plugins, &session.ro.cwd,
-            )
-        };
-        let req_hist = itsy::model::prompts::apply_dynamic_context(
-            &hist,
-            &split_prompt.dynamic_context,
-        );
+        // KV-cache split: reuse the session-cached static `messages[0]` system
+        // prompt and attach pinned per-turn `<itsy:context>` blocks at their
+        // original user-message indices without mutating stored history.
+        let pinned_contexts = session.mutable.lock().turn_contexts.clone();
+        let req_hist =
+            itsy::model::prompts::apply_pinned_dynamic_contexts(&hist, &pinned_contexts);
         let thinking_disabled_this_turn =
             state.force_disable_thinking || state.thinking_cooldown_turns > 0;
         let temp_override_this_turn = state
@@ -577,7 +670,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             conversation: &req_hist,
             tools,
             current_task_type: Some(task_type),
-            system_prompt: split_prompt.system,
+            system_prompt: session_system_prompt.clone(),
             force_disable_thinking: thinking_disabled_this_turn,
             temperature_override: temp_override_this_turn,
         };
@@ -765,15 +858,22 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             // Keyed off the FileStateTracker's "unchanged" signal in the result text.
             let mut batch_had_fresh_read = false;
             let mut batch_had_error = false;
-            // Widen the tool set on subsequent calls unless the model picked a
-            // category via select_category (in which case it'll set it below).
+            // Widen the tool set on subsequent calls ONLY when a narrowed
+            // non-`plan` category was active (e.g. two-stage routing). When
+            // already on `plan` (or `None`), keep `current_category` unchanged
+            // so the outgoing `tools` JSON array stays byte-identical across
+            // every call and preserves local KV prefix caches.
             let first_tool_name = tool_calls
                 .first()
                 .and_then(|tc| tc.pointer("/function/name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if first_tool_name != "select_category" {
+            if first_tool_name != "select_category"
+                && state.current_category.is_some()
+                && state.current_category.as_deref() != Some("plan")
+                && state.current_category.as_deref() != Some("web")
+            {
                 state.current_category = Some("plan".into());
                 session.mutable.lock().current_tool_category = Some("plan".into());
             }
@@ -993,6 +1093,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 }
                 if MUTATING_TOOLS.contains(&name.as_str()) && result.get("error").is_none() {
                     state.had_mutating_call = true;
+                    if args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(is_code_or_config_edit)
+                    {
+                        state.edited_since_last_verify = true;
+                    }
                     batch_had_mutating = true;
                     batch_wrote_workspace = true;
                     session.mutable.lock().total_mutating_calls += 1;
@@ -1018,6 +1125,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     // on revert/process-control commands (`git reset`, `git checkout`,
                     // `git apply`) that can form mutating bash cycles.
                     if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
+                        state.edited_since_last_verify = true;
                         batch_wrote_workspace = true;
                         let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                         locked.reset_other_bash_loop_keys(&current_key);
@@ -1201,9 +1309,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     };
                     let file_path = file_path.to_string();
 
-                    // Verification governor: run syntax check off the async
-                    // runtime without holding `session.mutable.lock()`, then
-                    // record the result and route to Accept / Retry / Decompose.
+                    // Verification governor: run unified workspace-aware syntax/
+                    // compiler check off the async runtime without holding
+                    // `session.mutable.lock()`, record validation in the trace,
+                    // and route to Accept / Retry / Decompose.
                     let fp_verify = file_path.clone();
                     let cwd_verify = session.ro.cwd.clone();
                     let verify_res = tokio::task::spawn_blocking(move || {
@@ -1217,8 +1326,17 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         executed: false,
                         errors: Vec::new(),
                     });
-                    let action = session.mutable.lock().verification
-                        .record_and_enforce(&file_path, &session.ro.cwd, verify_res);
+                    let action = {
+                        let mut locked = session.mutable.lock();
+                        locked.trace.record_validation(
+                            &file_path,
+                            verify_res.passed,
+                            &verify_res.errors,
+                        );
+                        locked
+                            .verification
+                            .record_and_enforce(&file_path, &session.ro.cwd, verify_res)
+                    };
                     match action {
                         HardFailAction::Accept { .. } => {
                             if state.improvement_attempts
@@ -1290,7 +1408,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                                 String::new()
                             };
                             let fix_prompt = format!(
-                                "[AUTO-VALIDATE] Errors in {file_path} (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{test_hint}\n\nFix these errors. Do NOT repeat the same approach that failed before.",
+                                "[AUTO-VALIDATE] The edit to {file_path} was saved, but syntax/compiler verification reported errors (attempt {attempt_n}/{MAX_IMPROVE_ITERATIONS}):\n{}{test_hint}\n\nFix these errors directly. Do NOT rewrite the whole file or repeat the same approach that failed before.",
                                 errors.join("\n"),
                             );
                             deferred_user_msgs.push(json!({
@@ -1348,22 +1466,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                                 &file_path,
                             );
                         }
-                    }
-
-                    // Also run the inline runValidation (lint/compile/etc.)
-                    // off the async worker thread with bounded timeout.
-                    let fp_val = file_path.clone();
-                    let cwd_val = session.ro.cwd.clone();
-                    if let Ok(Some(v)) = tokio::task::spawn_blocking(move || {
-                        run_validation_in(&fp_val, &cwd_val)
-                    })
-                    .await
-                    {
-                        session.mutable.lock().trace.record_validation(
-                            &file_path,
-                            v.passed,
-                            &v.errors,
-                        );
                     }
                 }
 
@@ -1432,6 +1534,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     && result.get("error").is_none()
                 {
                     state.improvement_attempts.insert("__bash".into(), 0);
+                    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    if verification_targets
+                        .as_ref()
+                        .is_some_and(|vt| vt.matches_command(cmd_str))
+                    {
+                        state.edited_since_last_verify = false;
+                    }
                 }
 
                 // Early-stop on bash failure loops (8 consecutive non-zero exits).
@@ -1702,6 +1811,44 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         };
         if let Some(GuardAction::Inject { ref message }) = text_streak_action {
             emit_line(session, &format!("  \x1b[33m\u{26a0} {message}\x1b[0m"));
+            continue;
+        }
+
+        // Deterministic pre-completion verification gate: when workspace code
+        // files were modified after the last passing project verification
+        // command and an executable verification runner is available on `$PATH`,
+        // nudge once to run it before closing.
+        let available_verify_cmds: Vec<String> = verification_targets
+            .as_ref()
+            .map(|vt| vt.available_commands())
+            .unwrap_or_default();
+        if state.current_category.as_deref() != Some("respond")
+            && content_opt.is_some()
+            && state.edited_since_last_verify
+            && state.pre_completion_verify_nudges == 0
+            && state.tool_calls_this_turn < state.max_tool_calls
+            && !available_verify_cmds.is_empty()
+        {
+            state.pre_completion_verify_nudges += 1;
+            let cmds = available_verify_cmds.join(" or ");
+            emit_line(
+                session,
+                &format!(
+                    "  \x1b[33m⚠ pre-completion verification: edits unverified — requesting `{cmds}`\x1b[0m"
+                ),
+            );
+            let mut locked = session.mutable.lock();
+            if let Some(ref content) = content_opt {
+                locked
+                    .history
+                    .push(json!({"role": "assistant", "content": content}));
+            }
+            locked.history.push(json!({
+                "role": "user",
+                "content": format!(
+                    "[SYSTEM] You modified workspace files without running the project verification command ({cmds}) after your latest edit. Run it now to verify everything passes before declaring the task complete."
+                ),
+            }));
             continue;
         }
 
@@ -2244,6 +2391,8 @@ fn build_session(
             readonly_turn_count: 0,
             total_mutating_calls: 0,
             snapshot_manager: Arc::new(itsy::session::snapshot::SnapshotManager::new(cwd.clone())),
+            turn_contexts: std::collections::HashMap::new(),
+            cached_system_prompt: None,
         }),
     }
 }
@@ -2262,6 +2411,8 @@ fn reset_session_trackers(session: &AgentSession) {
     locked.bash_loop_keys.clear();
     locked.readonly_turn_count = 0;
     locked.total_mutating_calls = 0;
+    locked.turn_contexts.clear();
+    locked.cached_system_prompt = None;
     locked.early_stop.new_turn();
 }
 
@@ -2361,6 +2512,8 @@ async fn run_slash_command(cmd: &str, session: &AgentSession) -> Result<CommandR
 
         if is_clear || is_session_switch {
             reset_session_trackers(session);
+        } else if model_changed {
+            session.mutable.lock().cached_system_prompt = None;
         }
         if let Some(fs) = fs_opt {
             if model_changed {
@@ -2530,7 +2683,9 @@ fn persist_session_after_turn(session: &Arc<AgentSession>, auto_title: bool) {
             .as_ref()
             .and_then(|r| r.title.clone());
 
-        let job = if auto_title && shared.sessions.needs_llm_title() {
+        let allow_llm_title =
+            auto_title && !is_local_llm_endpoint(&shared.config.model.base_url);
+        let job = if allow_llm_title && shared.sessions.needs_llm_title() {
             let first_user = history
                 .iter()
                 .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
@@ -3848,6 +4003,16 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_local_llm_endpoint_distinguishes_local_and_cloud_urls() {
+        assert!(is_local_llm_endpoint("http://localhost:11434/v1"));
+        assert!(is_local_llm_endpoint("http://127.0.0.1:8080/v1"));
+        assert!(is_local_llm_endpoint("http://[::1]:11434/v1"));
+        assert!(is_local_llm_endpoint("http://host.containers.internal:34567/v1"));
+        assert!(!is_local_llm_endpoint("https://api.openai.com/v1"));
+        assert!(!is_local_llm_endpoint("https://openrouter.ai/api/v1"));
+    }
 
     #[test]
     fn parse_shell_exit_code_handles_bash_and_run_formats() {

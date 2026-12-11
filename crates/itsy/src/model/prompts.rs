@@ -143,11 +143,41 @@ pub struct SplitPrompt {
     pub dynamic_context: String,
 }
 
-/// Build a KV-cache-friendly split prompt: static base instructions + plugin
-/// prompts + discovered project verification command stay in `system`
-/// (`messages[0]`) so local servers like Ollama / llama.cpp reuse their KV
-/// cache across turns instead of re-prefilling whenever memory/skills/knowledge
-/// change.
+/// Maximum characters read from `AGENTS.md` / `CLAUDE.md` into the static
+/// session system prompt so project instructions stay concise for 16k-32k
+/// local context windows.
+const MAX_PROJECT_INSTRUCTIONS_CHARS: usize = 3_000;
+
+/// Load project-level instructions from `AGENTS.md` (falling back to
+/// `CLAUDE.md`) in `cwd`, tightly capped for small local context windows.
+pub fn project_instructions_context(cwd: &Path) -> String {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = cwd.join(name);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let body = if trimmed.chars().count() > MAX_PROJECT_INSTRUCTIONS_CHARS {
+                let prefix: String = trimmed
+                    .chars()
+                    .take(MAX_PROJECT_INSTRUCTIONS_CHARS)
+                    .collect();
+                format!("{prefix}\n… (truncated)")
+            } else {
+                trimmed.to_string()
+            };
+            return format!("\n\nProject instructions ({name}):\n{body}");
+        }
+    }
+    String::new()
+}
+
+/// Build a KV-cache-friendly split prompt: static base instructions + workspace
+/// bootstrap + capped `AGENTS.md`/`CLAUDE.md` + plugin prompts + discovered
+/// project verification command stay in `system` (`messages[0]`) so local
+/// servers like Ollama / llama.cpp reuse their KV cache across turns even when
+/// `task_type` or query-dependent memory/skills/knowledge change.
 pub fn build_split_system_prompt(
     config: &Config,
     task_type: &str,
@@ -157,17 +187,25 @@ pub fn build_split_system_prompt(
     plugins: &PluginLoader,
     cwd: &Path,
 ) -> SplitPrompt {
-    let plugin_ctx = get_plugin_prompts(plugins, Some(task_type));
+    let plugin_ctx = get_plugin_prompts(plugins, None);
     let mut system = build_system_prompt(config, "", "", &plugin_ctx, Some(task_type));
-    if !matches!(task_type, "explanation" | "respond") {
-        let verify = project_verification_guidance(cwd);
-        if !verify.is_empty() {
-            system.push_str(&verify);
-        } else {
-            let tr = get_test_runner_context(cwd);
-            if !tr.is_empty() {
-                system.push_str(&tr);
-            }
+    if config.features.bootstrap {
+        let boot = crate::session::bootstrap::bootstrap_context(cwd);
+        if !boot.is_empty() {
+            system.push_str(&boot);
+        }
+    }
+    let proj_inst = project_instructions_context(cwd);
+    if !proj_inst.is_empty() {
+        system.push_str(&proj_inst);
+    }
+    let verify = project_verification_guidance(cwd);
+    if !verify.is_empty() {
+        system.push_str(&verify);
+    } else {
+        let tr = get_test_runner_context(cwd);
+        if !tr.is_empty() {
+            system.push_str(&tr);
         }
     }
 
@@ -240,6 +278,33 @@ pub fn apply_dynamic_context(messages: &[Value], dynamic_context: &str) -> Vec<V
             out[idx]["content"] = serde_json::json!(format!(
                 "<itsy:context>\n{dynamic_context}\n</itsy:context>\n\n{orig}"
             ));
+        }
+    }
+    out
+}
+
+/// Clone `messages` and attach each pinned per-turn `<itsy:context>` block at
+/// its original user-message index. Unlike moving a single context block onto
+/// only the latest user message, pinning keeps earlier user messages byte-for-byte
+/// identical across multi-turn conversations so local KV prefix caches stay warm.
+pub fn apply_pinned_dynamic_contexts(
+    messages: &[Value],
+    pinned: &std::collections::HashMap<usize, String>,
+) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    for (&idx, ctx) in pinned {
+        if ctx.trim().is_empty() || idx >= out.len() {
+            continue;
+        }
+        if out[idx].get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        if let Some(orig) = out[idx].get("content").and_then(|c| c.as_str()).map(String::from) {
+            if !orig.starts_with("<itsy:context>\n") {
+                out[idx]["content"] = serde_json::json!(format!(
+                    "<itsy:context>\n{ctx}\n</itsy:context>\n\n{orig}"
+                ));
+            }
         }
     }
     out
@@ -446,5 +511,59 @@ mod tests {
             !applied_after[3]["content"].as_str().unwrap().contains("<itsy:context>"),
             "[DECOMPOSE] steer must not steal <itsy:context> from the user message"
         );
+    }
+
+    #[test]
+    fn split_system_prompt_includes_bootstrap_and_agents_md_and_stays_invariant_across_task_types() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "# AGENTS.md\n- Fast check: `cargo check`\n",
+        )
+        .unwrap();
+
+        let mut cfg = crate::config::load_config(&crate::config::Flags::default());
+        cfg.features.bootstrap = true;
+        let mem = MemoryStore::new_json_only(dir.path());
+        let skills = SkillManager::with_project_dir(dir.path());
+        let plugins = PluginLoader::new();
+        let msgs = vec![json!({"role": "user", "content": "explain main"})];
+
+        let s_expl = build_split_system_prompt(&cfg, "explanation", &msgs, &mem, &skills, &plugins, dir.path());
+        let s_code = build_split_system_prompt(&cfg, "coding", &msgs, &mem, &skills, &plugins, dir.path());
+        assert_eq!(
+            s_expl.system, s_code.system,
+            "messages[0] system prompt must stay byte-identical across task_type changes"
+        );
+        assert!(s_code.system.contains("Project: Rust"), "bootstrap context must be wired: {}", s_code.system);
+        assert!(s_code.system.contains("Project instructions (AGENTS.md):"));
+        assert!(s_code.system.contains("cargo check"));
+    }
+
+    #[test]
+    fn apply_pinned_dynamic_contexts_keeps_turn1_prefix_invariant_on_turn2() {
+        let mut pinned = std::collections::HashMap::new();
+        pinned.insert(0usize, "turn-1-ctx".to_string());
+        let turn1_msgs = vec![json!({"role": "user", "content": "first question"})];
+        let req1 = apply_pinned_dynamic_contexts(&turn1_msgs, &pinned);
+
+        pinned.insert(2usize, "turn-2-ctx".to_string());
+        let turn2_msgs = vec![
+            json!({"role": "user", "content": "first question"}),
+            json!({"role": "assistant", "content": "first answer"}),
+            json!({"role": "user", "content": "second question"}),
+        ];
+        let req2 = apply_pinned_dynamic_contexts(&turn2_msgs, &pinned);
+
+        assert_eq!(
+            req1[0]["content"], req2[0]["content"],
+            "Turn 1 user message must remain byte-identical on Turn 2 to preserve KV prefix cache"
+        );
+        assert!(req2[2]["content"].as_str().unwrap().contains("turn-2-ctx"));
     }
 }

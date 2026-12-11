@@ -131,12 +131,18 @@ pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &Tool
         }
         let allowed = compiled_for_category(cat);
         if !allowed.is_empty() {
+            let extra_names: std::collections::HashSet<&str> = deps
+                .plugin_tools
+                .iter()
+                .chain(deps.mcp_tools.iter())
+                .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+                .collect();
             let filtered: Vec<Value> = all_tools
                 .iter()
                 .filter(|t| {
                     t.pointer("/function/name")
                         .and_then(|v| v.as_str())
-                        .map(|n| allowed.contains(&n))
+                        .map(|n| allowed.contains(&n) || extra_names.contains(n))
                         .unwrap_or(false)
                 })
                 .cloned()

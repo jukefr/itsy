@@ -198,7 +198,7 @@ impl Settings {
             bootstrap: true,
             bootstrap_max_chars: 4000,
             temp_adapt: true,
-            clarifier: true,
+            clarifier: false,
             error_diagnosis: false,
             validate_edits: false,
             context_retrieval: true,
@@ -772,7 +772,7 @@ mod tests {
         let mut s = from_full_config(&cfg);
         s.apply_set_override("model", "m-override").unwrap();
         s.apply_set_override("features.validate_edits", "true").unwrap();
-        s.apply_set_override("features.clarifier", "false").unwrap();
+        s.apply_set_override("features.clarifier", "true").unwrap();
         s.apply_set_override("tools.bash_timeout", "77").unwrap();
         s.apply_set_override("tools.web_browse", "true").unwrap();
         s.apply_set_override("git.auto_commit", "true").unwrap();
@@ -785,7 +785,7 @@ mod tests {
         s.apply_to_config(&mut cfg);
         assert_eq!(cfg.model.name, "m-override");
         assert!(cfg.features.validate_edits);
-        assert!(!cfg.features.clarifier);
+        assert!(cfg.features.clarifier);
         assert_eq!(cfg.tools.bash_timeout, 77);
         assert!(cfg.tools.web_browse);
         assert!(cfg.git.auto_commit);

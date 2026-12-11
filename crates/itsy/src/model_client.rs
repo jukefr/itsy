@@ -118,7 +118,15 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     // Provider-gated reasoning fields (Anthropic `thinking`, OpenAI
     // `reasoning_effort`, Qwen / llama.cpp `chat_template_kwargs`).
     let task = ctx.current_task_type.unwrap_or("coding");
-    let tokens = crate::model::thinking_budget::thinking_budget(task, 0);
+    let last_user_len = ctx
+        .conversation
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .map(|s| s.len())
+        .unwrap_or(0);
+    let tokens = crate::model::thinking_budget::thinking_budget(task, last_user_len);
 
     // max_tokens. Upstream uses a fixed 4096, but that's not enough
     // headroom for thinking models. With a thinking_budget of N, the
@@ -466,7 +474,15 @@ pub async fn chat_completion_streaming(
         0.1
     };
     let task = ctx.current_task_type.unwrap_or("coding");
-    let tokens = crate::model::thinking_budget::thinking_budget(task, 0);
+    let last_user_len = ctx
+        .conversation
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+        .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+        .map(|s| s.len())
+        .unwrap_or(0);
+    let tokens = crate::model::thinking_budget::thinking_budget(task, last_user_len);
     let explicit_cap = crate::settings::get().max_output_tokens;
     let is_reasoning = crate::model::thinking_budget::is_reasoning_model(ctx.model_name);
     let max_tokens = if explicit_cap > 0 {
@@ -2051,13 +2067,10 @@ pub fn build_system_prompt(
         os_hint = os_hint,
     );
 
-    let task_type = current_task_type.unwrap_or("");
-    if task_type != "explanation" {
-        prompt.push_str(
-            "\nUse graph_search/explain_symbol for \"how does X work\" questions. \
-             Use list_projects for workspace overview.",
-        );
-    }
+    // Keep the base system prompt KV-cache invariant across `task_type` so
+    // switching between explanation/coding turns never invalidates prefix cache.
+    let _ = current_task_type;
+    prompt.push_str("\nUse graph_search for \"how does X work\" questions.");
     prompt.push_str(memory_context);
     prompt.push_str(skill_context);
     prompt.push_str(plugin_context);

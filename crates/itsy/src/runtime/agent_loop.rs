@@ -64,6 +64,15 @@ pub struct AgentSessionMutable {
     pub readonly_turn_count: u32,
     pub total_mutating_calls: u32,
     pub snapshot_manager: Arc<SnapshotManager>,
+    /// Pinned `<itsy:context>` blocks keyed by user-message index in `history`
+    /// so earlier user turns remain byte-identical across multi-turn sessions
+    /// (preserving local KV prefix caches without polluting saved history).
+    pub turn_contexts: HashMap<usize, String>,
+    /// Session-scoped static `messages[0]` system prompt, computed once per
+    /// session (cleared on `/clear`, session switch, or model change) so
+    /// creating project files mid-turn (e.g. `setup.py`, `tests/`) never
+    /// mutates `messages[0]` and busts local KV prefix caches.
+    pub cached_system_prompt: Option<String>,
 }
 
 impl AgentSessionMutable {
@@ -261,6 +270,11 @@ pub struct TurnState {
     pub total_stuck_recoveries: u32,
     pub had_mutating_call: bool,
     pub empty_retry_injected: bool,
+    /// Set whenever a workspace file is created/edited or modified by bash;
+    /// cleared when an authoritative project verification command succeeds.
+    pub edited_since_last_verify: bool,
+    /// Number of pre-completion verification nudges injected this turn (max 1).
+    pub pre_completion_verify_nudges: u8,
 
     // ── tracking ────────────────────────────────────────────────
     pub edited_files: Vec<String>,
@@ -312,6 +326,8 @@ impl TurnState {
             total_stuck_recoveries: 0,
             had_mutating_call: false,
             empty_retry_injected: false,
+            edited_since_last_verify: false,
+            pre_completion_verify_nudges: 0,
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),
             per_turn_repeats: HashMap::new(),
@@ -1074,6 +1090,8 @@ mod tests {
             readonly_turn_count: 0,
             total_mutating_calls: 0,
             snapshot_manager: Arc::new(SnapshotManager::new(cwd.to_path_buf())),
+            turn_contexts: HashMap::new(),
+            cached_system_prompt: None,
         }
     }
 
