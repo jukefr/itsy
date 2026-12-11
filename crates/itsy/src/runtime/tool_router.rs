@@ -234,9 +234,9 @@ pub fn get_tools_for_category(category: &str) -> Vec<&'static str> {
             "bash", "run", "read_file", "read_original",
         ],
         "plan" => vec![
-            "read_file", "write_file", "append_file", "read_and_patch",
-            "bash", "search", "find_files",
+            "read_file", "read_original", "write_file", "append_file", "patch", "bash", "search", "find_files",
             "graph_search", "memory_load", "memory_remember",
+            "read_and_patch", "create_and_run", "find_and_read", "search_and_read",
         ],
         "web" => vec!["web_search", "web_fetch", "read_file", "read_original"],
         "respond" => vec![],

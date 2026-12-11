@@ -286,15 +286,12 @@ impl ItsyApi {
                         }
 
                         let tool_err = tool_result.get("error").and_then(|e| e.as_str()).map(String::from);
-                        let tool_body = tool_result
+                        let tool_text = tool_result
                             .get("result")
                             .and_then(|r| r.as_str())
-                            .filter(|s| !s.is_empty())
                             .map(String::from)
                             .or_else(|| tool_err.clone())
                             .unwrap_or_else(|| tool_result.to_string());
-                        let tool_text =
-                            crate::executor::format_tool_reply_with_error(&tool_body, tool_err.as_deref());
 
                         result.tool_calls.push(serde_json::json!({
                             "name": name,

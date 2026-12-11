@@ -950,111 +950,6 @@ fn reasoning_is_looping(reasoning: &str) -> bool {
         }
     }
 
-    // Pass D: non-verbatim paraphrase loops & RLVR self-doubt spirals
-    // ("Wait, ..." / "Actually, ..." / "Hmm, ..." spinning wheels without exact
-    // 120-byte repetition). Uses 3-word shingle overlap between the preceding
-    // ~1400 bytes and trailing ~1000 bytes plus backtracking-cue density.
-    reasoning_trigram_collapse(reasoning)
-}
-
-fn fnv1a_word_trigram(a: &[u8], b: &[u8], c: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut h = OFFSET;
-    for part in [a, b, c] {
-        for &byte in part {
-            h ^= byte.to_ascii_lowercase() as u64;
-            h = h.wrapping_mul(PRIME);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-fn ascii_words(s: &str) -> Vec<&[u8]> {
-    let bytes = s.as_bytes();
-    let mut words = Vec::with_capacity(bytes.len() / 5);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if i > start {
-            words.push(&bytes[start..i]);
-        }
-    }
-    words
-}
-
-fn reasoning_trigram_collapse(reasoning: &str) -> bool {
-    let n = reasoning.len();
-    if n < 2_400 {
-        return false;
-    }
-    let mut start = n - 2_400;
-    while start < n && !reasoning.is_char_boundary(start) {
-        start += 1;
-    }
-    let mut mid = n - 1_000;
-    while mid < n && !reasoning.is_char_boundary(mid) {
-        mid += 1;
-    }
-    if mid <= start || mid >= n {
-        return false;
-    }
-    let prev = &reasoning[start..mid];
-    let recent = &reasoning[mid..n];
-    if !has_lexical_variety(recent.as_bytes()) || !has_distinct_ascii_alpha(recent.as_bytes(), 10) {
-        return false;
-    }
-    let prev_words = ascii_words(prev);
-    let recent_words = ascii_words(recent);
-    if prev_words.len() < 3 || recent_words.len() < 52 {
-        return false;
-    }
-    let mut prev_tris = std::collections::HashSet::with_capacity(prev_words.len());
-    for w in prev_words.windows(3) {
-        prev_tris.insert(fnv1a_word_trigram(w[0], w[1], w[2]));
-    }
-    let recent_total = recent_words.len() - 2;
-    let hits = recent_words
-        .windows(3)
-        .filter(|w| prev_tris.contains(&fnv1a_word_trigram(w[0], w[1], w[2])))
-        .count();
-    let overlap = hits as f64 / recent_total as f64;
-    if overlap >= 0.78 {
-        return true;
-    }
-    if overlap >= 0.30 {
-        let low = recent.to_ascii_lowercase();
-        const BACKTRACK_CUES: &[&str] = &[
-            "wait,",
-            "wait.",
-            "wait \u{2014}",
-            "wait -",
-            "actually,",
-            "hmm,",
-            "hmm.",
-            "hold on",
-            "let me check again",
-            "let me double check",
-            "let me double-check",
-            "let me reconsider",
-            "on second thought",
-        ];
-        let cue_count: usize = BACKTRACK_CUES
-            .iter()
-            .map(|cue| low.matches(cue).count())
-            .sum();
-        if cue_count >= 7 {
-            return true;
-        }
-    }
     false
 }
 
@@ -1070,38 +965,10 @@ async fn read_sse_completion(
     detect_output_loop: bool,
     on_event: &mut impl FnMut(StreamEvent),
 ) -> Option<SseCompletion> {
-    const FIRST_CHUNK_STALL_SECS: u64 = 60;
-    const MID_STREAM_STALL_SECS: u64 = 45;
-    read_sse_completion_with_stall_limits(
-        res,
-        body,
-        fallback_model,
-        reasoning_char_cap,
-        detect_output_loop,
-        Duration::from_secs(FIRST_CHUNK_STALL_SECS),
-        Duration::from_secs(MID_STREAM_STALL_SECS),
-        on_event,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn read_sse_completion_with_stall_limits(
-    res: reqwest::Response,
-    body: &Value,
-    fallback_model: &str,
-    reasoning_char_cap: usize,
-    detect_output_loop: bool,
-    first_chunk_stall: Duration,
-    mid_stream_stall: Duration,
-    on_event: &mut impl FnMut(StreamEvent),
-) -> Option<SseCompletion> {
     let mut stream = res.bytes_stream();
     let mut buffer: Vec<u8> = Vec::new();
     let mut raw_fallback: Vec<u8> = Vec::new();
     let mut saw_sse_data = false;
-    let mut saw_progress = false;
-    let mut last_progress = std::time::Instant::now();
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls_acc: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
@@ -1110,33 +977,27 @@ async fn read_sse_completion_with_stall_limits(
     let mut finish_reason: Option<String> = None;
     let mut model_name: Option<String> = None;
 
-    // Progress-aware idle guard when `reasoning_char_cap > 0` (attempt 1 only;
+    // Per-chunk idle guard when `reasoning_char_cap > 0` (attempt 1 only;
     // attempt 2 passes `cap = 0` so genuinely slow CPU servers still complete
-    // under the full request timeout). Tracks real non-empty token/tool progress
-    // rather than raw TCP/SSE frame arrivals, catching servers like Ollama that
-    // emit empty `delta: {"content":""}` keepalive frames while silently
-    // buffering a degenerate/unclosed `<tool_call>` block for 60+ seconds.
+    // under the full request timeout). Catches servers like Ollama silently
+    // buffering a degenerate/unclosed `<tool_call>` block for 90+ seconds with
+    // zero SSE deltas until `finish_reason=length`, while giving legitimate
+    // large server-buffered `write_file` tool calls enough headroom to finish.
+    const FIRST_CHUNK_STALL_SECS: u64 = 60;
+    const MID_STREAM_STALL_SECS: u64 = 60;
+
     'sse: loop {
         let next_item = if reasoning_char_cap > 0 {
-            let budget = if saw_progress {
-                mid_stream_stall
+            let idle_secs = if saw_sse_data {
+                MID_STREAM_STALL_SECS
             } else {
-                first_chunk_stall
+                FIRST_CHUNK_STALL_SECS
             };
-            let remaining = budget.saturating_sub(last_progress.elapsed());
-            if remaining.is_zero() {
-                drop(stream);
-                return Some(SseCompletion::StalledStream {
-                    elapsed_secs: budget.as_secs().max(1),
-                });
-            }
-            match tokio::time::timeout(remaining, stream.next()).await {
+            match tokio::time::timeout(Duration::from_secs(idle_secs), stream.next()).await {
                 Ok(item) => item,
                 Err(_) => {
                     drop(stream);
-                    return Some(SseCompletion::StalledStream {
-                        elapsed_secs: budget.as_secs().max(1),
-                    });
+                    return Some(SseCompletion::StalledStream { elapsed_secs: idle_secs });
                 }
             }
         } else {
@@ -1189,18 +1050,15 @@ async fn read_sse_completion_with_stall_limits(
                 finish_reason = Some(fr.to_string());
             }
             if let Some(delta) = chunk.pointer("/choices/0/delta") {
-                let mut made_progress = false;
                 if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
                     let (vis, think) = think_state.feed(c);
                     if !vis.is_empty() {
                         content.push_str(&vis);
                         on_event(StreamEvent::Content(vis));
-                        made_progress = true;
                     }
                     if !think.is_empty() {
                         reasoning.push_str(&think);
                         on_event(StreamEvent::Thinking(think));
-                        made_progress = true;
                     }
                 }
                 if let Some(r) = delta
@@ -1211,7 +1069,6 @@ async fn read_sse_completion_with_stall_limits(
                     if !r.is_empty() {
                         reasoning.push_str(r);
                         on_event(StreamEvent::Thinking(r.to_string()));
-                        made_progress = true;
                     }
                 }
                 if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -1253,28 +1110,19 @@ async fn read_sse_completion_with_stall_limits(
                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                             if !id.is_empty() {
                                 entry.id = id.to_string();
-                                made_progress = true;
                             }
                         }
                         if let Some(fname) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
                             if !fname.is_empty() {
                                 entry.name.push_str(fname);
-                                made_progress = true;
                             }
                         }
                         if let Some(fargs) =
                             tc.pointer("/function/arguments").and_then(|v| v.as_str())
                         {
-                            if !fargs.is_empty() {
-                                entry.arguments.push_str(fargs);
-                                made_progress = true;
-                            }
+                            entry.arguments.push_str(fargs);
                         }
                     }
-                }
-                if made_progress {
-                    saw_progress = true;
-                    last_progress = std::time::Instant::now();
                 }
             }
 
@@ -3387,97 +3235,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reasoning_is_looping_pass_d_catches_non_verbatim_paraphrase_and_self_doubt_spirals() {
-        // 1. Paraphrase loop: varies wording slightly every turn so no 120-byte
-        // verbatim substring repeats 3x, yet word-trigram overlap exceeds 0.60.
-        let mut paraphrase = String::from(
-            "Initial setup: inspecting async task runner cancellation semantics across bounded concurrency workers. ",
-        );
-        for i in 0..16 {
-            paraphrase.push_str(&format!(
-                "Thought {i}: I need to wrap each worker coroutine inside a cleanup guard so pending tasks do not start when cancelled while active workers run cleanup. "
-            ));
-        }
-        assert!(paraphrase.len() >= 2400);
-        assert!(
-            reasoning_is_looping(&paraphrase),
-            "non-verbatim paraphrase loop must be caught by Pass D"
-        );
-
-        // 2. Self-doubt spinning-wheels spiral: moderate overlap + >=6 backtrack cues
-        // ("Wait,", "Actually,", "Hmm,", "Let me reconsider") in trailing 1000 bytes.
-        let mut self_doubt = String::new();
-        for i in 0..18 {
-            self_doubt.push_str(&format!(
-                "Step {i}: checking cache TTL expiration bucket layout with hash map and doubly linked list indices for eviction order {}. ",
-                i * 7
-            ));
-        }
-        self_doubt.push_str(
-            "Wait, maybe the cache TTL expiration bucket layout needs a tombstone map instead of linked list indices. \
-             Actually, let me reconsider whether the hash map and doubly linked list handle eviction order cleanly. \
-             Hmm, hold on — what if TTL expiration happens lazily during get? \
-             Wait, let me double check the bucket layout with a single hash map. \
-             Actually, on second thought the tombstone approach might complicate eviction order. \
-             Wait, let me check again whether doubly linked list indices work better for TTL expiration. \
-             Hmm, let me reconsider the whole tombstone map design from scratch again.",
-        );
-        assert!(self_doubt.len() >= 2400);
-        assert!(
-            reasoning_is_looping(&self_doubt),
-            "spinning-wheels self-doubt spiral must be caught by Pass D"
-        );
-
-        // 2b. Structured domain analysis (e.g. translating many fixed-width
-        // record fields with repeated terminology, ~0.60-0.65 trigram overlap
-        // and 0 backtrack cues) must NOT false-trigger Pass D.
-        let mut structured = String::new();
-        for i in 0..24 {
-            structured.push_str(&format!(
-                "Field {i:02} in the fixed width record layout: map offset {} bytes to python field_name_{i} with ascii decoding and range check {}. ",
-                i * 10,
-                i * 3 + 1
-            ));
-        }
-        assert!(structured.len() >= 2400);
-        assert!(
-            !reasoning_is_looping(&structured),
-            "structured multi-field analysis must not false-trigger Pass D"
-        );
-
-        // 3. Productive varied reasoning with UTF-8 punctuation must NOT false-trigger.
-        let mut productive = String::new();
-        let topics = [
-            "lexing string escapes",
-            "parsing binary precedence",
-            "resolving module imports",
-            "checking lifetime bounds",
-            "lowering match arms",
-            "optimizing tail calls",
-            "emitting bytecode tables",
-            "verifying stack depth",
-            "formatting diagnostic spans",
-            "serializing metadata headers",
-            "validating config schemas",
-            "handling symlink traversal",
-            "flushing buffered pipes",
-            "reaping child processes",
-            "redacting credential tokens",
-            "indexing call graph edges",
-        ];
-        for (i, topic) in topics.iter().enumerate() {
-            productive.push_str(&format!(
-                "Phase {i} — analyzing {topic} in component_{i}.rs: confirm boundary conditions, verify allocator invariants, and update unit test suite_{i} accordingly. "
-            ));
-        }
-        assert!(productive.len() >= 2400);
-        assert!(
-            !reasoning_is_looping(&productive),
-            "varied productive reasoning must not false-trigger Pass D"
-        );
-    }
-
     #[tokio::test]
     async fn chat_completion_carries_over_non_looping_partial_reasoning_on_budget_retry() {
         let server = MockServer::start().await;
@@ -3707,52 +3464,6 @@ mod tests {
         assert!(resp.get("_itsy_thinking_aborted").is_none());
         let reqs = server.received_requests().await.unwrap();
         assert_eq!(reqs.len(), 1, "must not retry thinking-disabled when already disabled");
-    }
-
-    #[tokio::test]
-    async fn sse_stall_guard_catches_empty_delta_keepalive_streams() {
-        use tokio::io::AsyncWriteExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
-            let _ = sock.write_all(header.as_bytes()).await;
-            // Send continuous empty-delta SSE frames (simulating Ollama silently
-            // buffering a degenerate <tool_call> with empty delta chunks).
-            for _ in 0..40 {
-                let chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"index\":0}]}\n\n";
-                let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
-                if sock.write_all(frame.as_bytes()).await.is_err() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        });
-
-        let client = reqwest::Client::new();
-        let res = client
-            .post(format!("http://{addr}/v1/chat/completions"))
-            .send()
-            .await
-            .unwrap();
-        let out = read_sse_completion_with_stall_limits(
-            res,
-            &json!({}),
-            "mimo-v2.6:latest",
-            6400,
-            true,
-            Duration::from_millis(120),
-            Duration::from_millis(120),
-            &mut |_| {},
-        )
-        .await;
-        assert!(
-            matches!(out, Some(SseCompletion::StalledStream { .. })),
-            "empty keepalive SSE frames must not defeat progress stall guard; got {out:?}"
-        );
     }
 }
 

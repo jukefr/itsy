@@ -47,158 +47,24 @@ fn summarize_tool_calls(msg: &Value) -> Option<String> {
     }
 }
 
-/// Map each `tool_call_id` emitted by assistant messages in `history` to a
-/// concise `tool(target)` label (e.g. `read_file(src/lib.rs)` or `bash(cargo test)`)
-/// so evicted observation stubs and compaction artifact trails preserve exact
-/// action-observation correspondence (JetBrains / Factory pattern).
-fn build_tool_call_label_map(messages: &[Value]) -> std::collections::HashMap<String, (String, String)> {
-    let mut map = std::collections::HashMap::new();
-    for msg in messages {
-        let Some(calls) = msg.get("tool_calls").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for tc in calls {
-            let Some(id) = tc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let name = tc
-                .pointer("/function/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool");
-            let target = tc
-                .pointer("/function/arguments")
-                .and_then(|v| v.as_str())
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .and_then(|v| {
-                    v.get("path")
-                        .or_else(|| v.get("file_path"))
-                        .or_else(|| v.get("command"))
-                        .or_else(|| v.get("cmd"))
-                        .or_else(|| v.get("pattern"))
-                        .and_then(|t| t.as_str())
-                        .map(|t| {
-                            let one_line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                            crate::security::truncate_utf8(&one_line, 48).to_string()
-                        })
-                })
-                .unwrap_or_default();
-            map.insert(id.to_string(), (name.to_string(), target));
-        }
-    }
-    map
-}
-
-/// Extract a deterministic, zero-LLM artifact trail (modified file paths +
-/// most recent failure snippet) from dropped messages and prior summary bullets.
-fn build_artifact_trail(dropped: &[Value], prior_bullets: &[String]) -> Vec<String> {
-    let call_map = build_tool_call_label_map(dropped);
-    let mut modified_files: Vec<String> = Vec::new();
-    for b in prior_bullets {
-        if let Some(rest) = b.strip_prefix("- Modified files: ") {
-            for p in rest.split(", ") {
-                let p = p.trim();
-                if !p.is_empty() && !modified_files.iter().any(|x| x == p) {
-                    modified_files.push(p.to_string());
-                }
-            }
-        }
-    }
-
-    let mut last_failure: Option<String> = None;
-    for msg in dropped {
-        if msg.get("role").and_then(|r| r.as_str()) != Some("tool") {
-            continue;
-        }
-        let id = msg.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
-        let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").trim();
-        let Some((name, target)) = call_map.get(id) else {
-            continue;
-        };
-        let is_edit_tool = matches!(
-            name.as_str(),
-            "write_file" | "read_and_patch" | "patch" | "append_file" | "create_and_run"
-        );
-        let looks_like_err = content.starts_with("Error:")
-            || content.contains("Exit code ")
-            || content.contains("[exit code: ")
-            || content.contains("[error: ")
-            || content.contains("rejected:")
-            || content.contains("not found in ")
-            || content.contains("FAILED")
-            || content.contains("Traceback (most recent call last)");
-        if is_edit_tool
-            && !target.is_empty()
-            && !looks_like_err
-            && !content.starts_with("[evicted:")
-            && !modified_files.iter().any(|x| x == target)
-        {
-            modified_files.push(target.clone());
-        }
-        if looks_like_err && !content.starts_with("[evicted:") {
-            let err_line = content
-                .lines()
-                .rev()
-                .find(|l| {
-                    let t = l.trim();
-                    !t.is_empty()
-                        && !t.starts_with("[note:")
-                        && !t.starts_with("[exit code:")
-                        && !t.starts_with("[cwd:")
-                })
-                .unwrap_or(content)
-                .trim();
-            let clean = crate::security::sanitize_tool_output(err_line);
-            let label = if target.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}({target})")
-            };
-            last_failure = Some(format!(
-                "- Recent failure: {label} -> {}",
-                crate::security::truncate_utf8(&clean, 100)
-            ));
-        }
-    }
-
-    let mut out = Vec::new();
-    if !modified_files.is_empty() {
-        let shown: Vec<&str> = modified_files.iter().take(12).map(String::as_str).collect();
-        let suffix = if modified_files.len() > 12 {
-            format!(" (+{} more)", modified_files.len() - 12)
-        } else {
-            String::new()
-        };
-        out.push(format!("- Modified files: {}{suffix}", shown.join(", ")));
-    }
-    if let Some(fail) = last_failure {
-        out.push(fail);
-    }
-    out
-}
-
 /// Build a compact digest of dropped conversation messages (optionally carrying
 /// forward highlights from an earlier compressed summary) so the model retains
-/// earlier goals, file actions, artifact trails, and decisions after compaction.
+/// earlier goals, file actions, and decisions after compaction.
 fn build_compact_summary_with_prior(
     dropped: &[Value],
     prior_bullets: &[String],
     header: &str,
 ) -> String {
     let mut lines = vec![format!("[Compressed context: {header}]")];
-    let artifact_trail = build_artifact_trail(dropped, prior_bullets);
     let mut kept_bullets = 0usize;
-    // Carry forward up to 4 most recent non-artifact bullets from any earlier
-    // compaction so multi-compaction turns retain key earlier actions and decisions.
-    let regular_prior: Vec<&String> = prior_bullets
-        .iter()
-        .filter(|b| !b.starts_with("- Modified files: ") && !b.starts_with("- Recent failure: "))
-        .collect();
-    let prior_skip = regular_prior.len().saturating_sub(4);
-    for b in regular_prior.iter().skip(prior_skip) {
+    // Carry forward up to 4 most recent bullets from any earlier compaction so
+    // multi-compaction turns retain key earlier actions and decisions.
+    let prior_skip = prior_bullets.len().saturating_sub(4);
+    for b in prior_bullets.iter().skip(prior_skip) {
         if kept_bullets >= 4 {
             break;
         }
-        lines.push((*b).clone());
+        lines.push(b.clone());
         kept_bullets += 1;
     }
     for msg in dropped {
@@ -230,7 +96,6 @@ fn build_compact_summary_with_prior(
             }
         }
     }
-    lines.extend(artifact_trail);
     lines.join("\n")
 }
 
@@ -589,10 +454,7 @@ pub fn mid_turn_evict_with_tokens(
     }
 
     // Second pass: evict older tool results (first half, or up to the
-    // 4-turn protected window so dense outputs get reclaimed before compacting),
-    // tagging each stub with the owning tool + target so the model retains
-    // action-observation alignment without re-reading blindly.
-    let call_labels = build_tool_call_label_map(history);
+    // 4-turn protected window so dense outputs get reclaimed before compacting).
     let evict_limit = (history.len() / 2).max(protected_from).min(history.len());
     let mut i = 0;
     while i < evict_limit {
@@ -608,17 +470,7 @@ pub fn mid_turn_evict_with_tokens(
             if !content.starts_with("[evicted:") {
                 let old_len = content.len();
                 let approx = (old_len / 4) as u64;
-                let call_id = history[i]
-                    .get("tool_call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let stub = match call_labels.get(call_id) {
-                    Some((name, target)) if !target.is_empty() => {
-                        format!("[evicted: {name}({target}), ~{approx} tokens]")
-                    }
-                    Some((name, _)) => format!("[evicted: {name}, ~{approx} tokens]"),
-                    None => format!("[evicted: {approx} tokens]"),
-                };
+                let stub = format!("[evicted: {approx} tokens]");
                 let saved = old_len.saturating_sub(stub.len());
                 history[i]["content"] = json!(stub);
                 evicted += 1;
@@ -986,42 +838,6 @@ mod tests {
         assert!(
             second_summary.contains("read_and_patch(src/step_"),
             "second compaction must summarize newly dropped tool actions: {second_summary}"
-        );
-        assert!(
-            second_summary.contains("- Modified files:") && second_summary.contains("/tmp/stage_0.rs"),
-            "artifact trail must preserve modified files across compactions: {second_summary}"
-        );
-    }
-
-    #[test]
-    fn mid_turn_evict_labels_stubs_with_tool_target_and_compaction_records_recent_failure() {
-        init_test_settings();
-        let big = "Z".repeat(20_000);
-        let mut h = vec![
-            user_msg("fix parser"),
-            json!({"role": "assistant", "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/parser.rs\"}"}}]}),
-            json!({"role": "tool", "tool_call_id": "r1", "content": big}),
-            json!({"role": "assistant", "tool_calls": [{"id": "b1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"cargo test\"}"}}]}),
-            json!({"role": "tool", "tool_call_id": "b1", "content": "test failed\nExit code 101: expected 42 got 0"}),
-        ];
-        for i in 0..6 {
-            h.push(json!({"role": "assistant", "tool_calls": [{"id": format!("t{i}"), "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"echo hi\"}"}}]}));
-            h.push(json!({"role": "tool", "tool_call_id": format!("t{i}"), "content": "hi"}));
-        }
-
-        let evicted = mid_turn_evict(&mut h);
-        assert!(evicted >= 1);
-        let stub = h[2]["content"].as_str().unwrap();
-        assert!(
-            stub.starts_with("[evicted: read_file(src/parser.rs),"),
-            "evicted stub must include action label: {stub}"
-        );
-
-        let _ = compact_mid_turn(&mut h, 4).expect("must compact");
-        let summary = h[0]["content"].as_str().unwrap();
-        assert!(
-            summary.contains("- Recent failure: bash(cargo test) -> Exit code 101"),
-            "compaction summary must preserve deterministic recent failure: {summary}"
         );
     }
 }

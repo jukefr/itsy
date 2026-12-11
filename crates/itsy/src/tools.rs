@@ -41,7 +41,7 @@ pub static TOOLS: Lazy<Vec<Value>> = Lazy::new(|| vec![
         "Get full explanation of a symbol: signature, location, callers, callees, and where it fits in the architecture. Use for \"what does X do\" questions.",
         json!({"type":"object","properties":{"symbol":{"type":"string","description":"Symbol name to explain"}},"required":["symbol"]})),
     func_tool("memory_load",
-        "Search stored project memory for past decisions, workflows, conventions, or gotchas.",
+        "Load relevant project memory for a task. Returns past decisions, workflows, conventions, and gotchas. Call this before starting complex work.",
         json!({"type":"object","properties":{"task":{"type":"string","description":"Task description to find relevant context for"}},"required":["task"]})),
     func_tool("read_file",
         "Read a file. Returns content with line numbers.",
@@ -137,20 +137,12 @@ pub fn get_all_tools(config: &Config, stage2_category: Option<&str>, deps: &Tool
                 .chain(deps.mcp_tools.iter())
                 .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
                 .collect();
-            let graph_disabled = config.code_graph.disable;
             let filtered: Vec<Value> = all_tools
                 .iter()
                 .filter(|t| {
                     t.pointer("/function/name")
                         .and_then(|v| v.as_str())
-                        .map(|n| {
-                            if graph_disabled
-                                && matches!(n, "graph_search" | "explain_symbol" | "list_projects")
-                            {
-                                return false;
-                            }
-                            allowed.contains(&n) || extra_names.contains(n)
-                        })
+                        .map(|n| allowed.contains(&n) || extra_names.contains(n))
                         .unwrap_or(false)
                 })
                 .cloned()
@@ -276,26 +268,5 @@ mod tests {
         let tools = get_all_tools(&cfg, Some("respond"), &ToolDeps::default());
         assert!(tools.is_empty(),
             "respond category must strip tools, got {} tools", tools.len());
-    }
-
-    #[test]
-    fn plan_category_is_lean_orthogonal_and_gates_disabled_code_graph() {
-        let mut cfg = test_config();
-        cfg.code_graph.disable = false;
-        let with_graph: Vec<String> = get_all_tools(&cfg, Some("plan"), &ToolDeps::default())
-            .iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-        assert_eq!(with_graph.len(), 10, "expected 10 orthogonal tools with graph: {with_graph:?}");
-        assert!(with_graph.iter().any(|n| n == "graph_search"));
-        assert!(!with_graph.iter().any(|n| n == "find_and_read" || n == "search_and_read"));
-
-        cfg.code_graph.disable = true;
-        let without_graph: Vec<String> = get_all_tools(&cfg, Some("plan"), &ToolDeps::default())
-            .iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-        assert_eq!(without_graph.len(), 9, "expected 9 orthogonal tools without graph: {without_graph:?}");
-        assert!(!without_graph.iter().any(|n| n == "graph_search"));
     }
 }

@@ -153,23 +153,6 @@ fn is_informational_shell_exit_one(tool_name: &str, err: &str) -> bool {
     (tool_name == "bash" || tool_name == "run") && parse_shell_exit_code(err) == Some(1)
 }
 
-/// True when a shell test intentionally exercises signal/interrupt handling
-/// (`SIGINT` = 130, `SIGTERM` = 143) so `DECOMPOSE bash` doesn't treat expected
-/// signal-exit test runs as broken shell commands.
-fn is_expected_signal_test_exit(command: &str, err: &str) -> bool {
-    if !matches!(parse_shell_exit_code(err), Some(130 | 143)) {
-        return false;
-    }
-    let low = command.to_ascii_lowercase();
-    low.contains("keyboardinterrupt")
-        || low.contains("sigint")
-        || low.contains("sigterm")
-        || low.contains("send_signal")
-        || low.contains("signal.")
-        || low.contains("kill -")
-        || low.contains("timeout -s")
-}
-
 /// Return true when a file edit represents code or executable config that
 /// warrants pre-completion test/build verification (as opposed to pure prose
 /// documentation or static media assets).
@@ -503,13 +486,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
         None
     } else {
         Some(itsy::verification::discover(&session.ro.cwd))
-    };
-    let initial_git_head: Option<String> = {
-        let cwd_git = session.ro.cwd.clone();
-        tokio::task::spawn_blocking(move || itsy::verification::current_git_head(&cwd_git))
-            .await
-            .ok()
-            .flatten()
     };
 
     // Cache the static `messages[0]` system prompt once per session and pin
@@ -920,24 +896,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                                         .get("path")
                                         .and_then(|v| v.as_str())
                                         .is_some_and(|p| locked.mutated_paths.contains(p));
-                                let recreating_deleted_file = n == "write_file"
-                                    && parsed
-                                        .get("path")
-                                        .and_then(|v| v.as_str())
-                                        .is_some_and(|p| {
-                                            let raw = Path::new(p);
-                                            let res = if raw.is_absolute() {
-                                                raw.to_path_buf()
-                                            } else {
-                                                session.ro.cwd.join(raw)
-                                            };
-                                            !res.exists()
-                                        });
-                                !recreating_deleted_file
-                                    && (state.blocked_cycle_keys.contains(&k)
-                                        || state.is_bash_stagnation_blocked(n, &parsed)
-                                        || (!fresh_mutated_read
-                                            && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2))
+                                state.blocked_cycle_keys.contains(&k)
+                                    || state.is_bash_stagnation_blocked(n, &parsed)
+                                    || (!fresh_mutated_read
+                                        && locked.tool_repeat_counts.get(&k).copied().unwrap_or(0) >= 2)
                             })
                             .unwrap_or(false)
                     });
@@ -1024,7 +986,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // Loop detection: block identical tool calls after 2 repeats.
                 let loop_action = {
                     let mut locked = session.mutable.lock();
-                    state.check_loop_detection_in(&name, &args, &id, &mut locked, &session.ro.cwd)
+                    state.check_loop_detection(&name, &args, &id, &mut locked)
                 };
                 if let Some(action) = loop_action {
                     if let GuardAction::Inject { ref message } = action {
@@ -1147,7 +1109,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         .is_none_or(is_code_or_config_edit)
                     {
                         state.edited_since_last_verify = true;
-                        state.ran_check_since_last_edit = false;
                     }
                     batch_had_mutating = true;
                     batch_wrote_workspace = true;
@@ -1157,15 +1118,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         // Signal that a subsequent read_file on this path is
                         // legitimate — reset its loop counter so the agent can
                         // re-read after patching.
-                        let edit_doom_sig = {
-                            let mut locked = session.mutable.lock();
-                            locked.mutated_paths.insert(p.to_string());
-                            locked.early_stop.record_file_edit(p)
-                        };
-                        if let Some(sig) = edit_doom_sig {
-                            emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", sig.message));
-                            deferred_user_msgs.push(json!({"role": "user", "content": sig.injection}));
-                        }
+                        session.mutable.lock().mutated_paths.insert(p.to_string());
                     }
                     // Reset all bash loop counters and cycle history after any
                     // successful file edit: legitimate edit -> verify -> edit ->
@@ -1178,28 +1131,16 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     locked.total_mutating_calls += 1;
                     // Clear repeat counters for *other* bash commands ONLY when
                     // this command genuinely wrote/created workspace files or
-                    // dependencies (e.g. `cat > setup.py`, `mv`, `sed -i`) AND
-                    // did not mask an upstream failure through a filter pipe
-                    // (e.g. `pip install broken 2>&1 | tail -3` exiting 0 with
-                    // `ERROR: subprocess-exited-with-error`).
-                    let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    let out_str = result.get("result").and_then(|v| v.as_str()).unwrap_or("");
-                    let masked_pipe_fail = itsy::runtime::agent_loop::TurnState::output_has_masked_pipe_failure(
-                        cmd_str,
-                        out_str,
-                    );
-                    if itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
-                        && !masked_pipe_fail
-                    {
+                    // dependencies (e.g. `cat > setup.py`, `mv`, `sed -i`), NOT
+                    // on revert/process-control commands (`git reset`, `git checkout`,
+                    // `git apply`) that can form mutating bash cycles.
+                    if itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
                         state.edited_since_last_verify = true;
-                        state.ran_check_since_last_edit = false;
                         batch_wrote_workspace = true;
                         let current_key = itsy::runtime::agent_loop::tool_repeat_key(&name, &args);
                         locked.reset_other_bash_loop_keys(&current_key);
                         state.recent_bash_steps.clear();
-                        state.recent_filter_pipe_bases.clear();
                         state.stuck_recoveries_since_edit = 0;
-                        state.consecutive_script_failures_no_edit = 0;
                     }
                 }
 
@@ -1271,29 +1212,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let is_read_guard = err_str.contains("call read_file");
-                    let is_noop_patch = err_str.contains("new_str is identical to old_str");
-                    if is_noop_patch {
-                        state.consecutive_noop_patches += 1;
-                        // Escalate temperature to break greedy copy-attractor
-                        // loops where small models echo old_str verbatim into
-                        // new_str; on a 2nd consecutive no-op, also inject a
-                        // crisp steering nudge.
-                        if state.consecutive_noop_patches >= 2 {
-                            state.set_recovery_temp(0.75, 2);
-                            deferred_user_msgs.push(json!({
-                                "role": "user",
-                                "content": format!(
-                                    "[SYSTEM] Your last {} read_and_patch calls on {patch_file} passed identical old_str and new_str. \
-                                     Stop copying old_str verbatim — put ONLY the 2-4 lines around the change in old_str and write the ACTUAL modified code in new_str.",
-                                    state.consecutive_noop_patches
-                                )
-                            }));
-                        } else {
-                            state.set_recovery_temp(0.60, 1);
-                        }
-                    } else if result.get("error").is_none() {
-                        state.consecutive_noop_patches = 0;
-                    }
                     let is_not_found = err_str.contains("not found") && name == "patch";
                     let patch_success = result.get("error").is_none() || is_read_guard;
                     // When old_str isn't found, defer steering until all tool
@@ -1335,24 +1253,26 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     }
                 }
 
-                // Add the tool result to history (capped), always surfacing
-                // non-zero shell exit codes / tool errors even when stdout is
-                // non-empty or `"(no output)"` so the model never mistakes a
-                // failing/timed-out command for success.
-                let tool_err_str = result.get("error").and_then(|v| v.as_str());
+                // Add the tool result to history (capped). Fall back to `error`
+                // whenever `result` is absent or empty so the model never sees
+                // a blank tool reply on shell/tool failure.
                 let tool_content = result
                     .get("result")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .or_else(|| tool_err_str.map(String::from))
+                    .or_else(|| {
+                        result
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    })
                     .unwrap_or_default();
                 let context_ratio = {
                     let window = itsy::settings::get().detected_window as f32;
                     if window > 0.0 { state.last_prompt_tokens as f32 / window } else { 0.0 }
                 };
-                let capped_body = itsy::executor::cap_tool_result(&tool_content, context_ratio);
-                let capped = itsy::executor::format_tool_reply_with_error(&capped_body, tool_err_str);
+                let capped = itsy::executor::cap_tool_result(&tool_content, context_ratio);
                 session.mutable.lock().history.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
@@ -1581,16 +1501,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // right above in the `role: "tool"` reply, so only steer after
                 // repeated hard failures and never inject file-rewrite advice
                 // for shell commands.
-                let bash_cmd_for_err = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                let expected_signal_exit = result
-                    .get("error")
-                    .and_then(|e| e.as_str())
-                    .is_some_and(|msg| is_expected_signal_test_exit(bash_cmd_for_err, msg));
                 let is_hard_bash_error = result.get("error").map(|e| {
                     let msg = e.as_str().unwrap_or("");
-                    !is_informational_shell_exit_one(&name, msg) && !expected_signal_exit
+                    !is_informational_shell_exit_one(&name, msg)
                 }).unwrap_or(false);
-                let mut decomposed_bash = false;
                 if (name == "bash" || name == "run" || name == "create_and_run")
                     && is_hard_bash_error
                 {
@@ -1639,22 +1553,17 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             "content": format!("[DECOMPOSE] The shell command has failed 3 times in a row. {instruction}"),
                         }));
                         state.improvement_attempts.insert("__bash".into(), 0);
-                        decomposed_bash = true;
                     }
                 } else if (name == "bash" || name == "run")
                     && result.get("error").is_none()
                 {
                     state.improvement_attempts.insert("__bash".into(), 0);
                     let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                    if !itsy::tools_impl::dedup::bash_writes_workspace_file(&args) {
-                        state.ran_check_since_last_edit = true;
-                    }
                     if verification_targets
                         .as_ref()
                         .is_some_and(|vt| vt.matches_command(cmd_str))
                     {
                         state.edited_since_last_verify = false;
-                        session.mutable.lock().early_stop.record_verify_pass();
                     }
                 }
 
@@ -1662,14 +1571,13 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 // Exit code 1 is informational for many programs (pdflatex, diff,
                 // test, grep) — only count exit codes > 1 as hard failures.
                 if name == "bash" || name == "run" {
-                    let raw_exit_code = match result.get("error").and_then(|e| e.as_str()) {
+                    let exit_code = match result.get("error").and_then(|e| e.as_str()) {
                         None => 0,
-                        Some(msg) => parse_shell_exit_code(msg).unwrap_or(2),
-                    };
-                    let exit_code = if raw_exit_code == 1 || expected_signal_exit {
-                        0
-                    } else {
-                        raw_exit_code
+                        Some(msg) => match parse_shell_exit_code(msg) {
+                            Some(1) => 0, // exit 1 = informational, not a hard failure
+                            Some(c) => c,
+                            None => 2,
+                        },
                     };
                     let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     let bash_signal = {
@@ -1680,66 +1588,20 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         deferred_user_msgs.push(json!({"role": "user", "content": signal.injection}));
                         break;
                     }
-                    let writes_ws = itsy::tools_impl::dedup::bash_writes_workspace_file(&args);
-                    let masked_pipe_fail = itsy::runtime::agent_loop::TurnState::output_has_masked_pipe_failure(
-                        command,
-                        &tool_content,
-                    );
-                    // Only skip loop tracking on SUCCEEDING workspace-writing
-                    // commands (e.g. `sed -i`, `cat > file`) whose output did
-                    // not reveal a pipe-masked upstream failure.
-                    let succeeded_ws_write = writes_ws && raw_exit_code == 0 && !masked_pipe_fail;
-                    if !succeeded_ws_write {
-                        let is_hard_script_fail = !expected_signal_exit
-                            && (raw_exit_code > 1
-                                || masked_pipe_fail
-                                || (raw_exit_code == 1
-                                    && itsy::runtime::agent_loop::TurnState::is_hard_script_exit_one(
-                                        command,
-                                        &tool_content,
-                                    )));
-                        if state.record_script_failure_no_edit(is_hard_script_fail)
-                            && !decomposed_bash
-                        {
-                            emit_line(
-                                session,
-                                "  \x1b[33m⚠ script-failure loop: 4 consecutive failing shell runs without workspace edits — injecting recovery directive\x1b[0m",
-                            );
-                            state.set_recovery_temp(0.6, 2);
-                            state.thinking_cooldown_turns = 0;
-                            deferred_user_msgs.push(json!({
-                                "role": "user",
-                                "content": "[SYSTEM] Your last 4 shell runs all failed with errors without modifying any workspace files. Stop tweaking the same failing probe — read the exact traceback/error above carefully, inspect or fix the underlying workspace source file, or change your verification command.",
-                            }));
-                        }
-                    }
-                    if name == "bash" && !succeeded_ws_write {
-                        if state.record_bash_outcome(command, &tool_content) {
-                            emit_line(
-                                session,
-                                "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
-                            );
-                            state.set_recovery_temp(0.65, 2);
-                            state.thinking_cooldown_turns = 0;
-                            deferred_user_msgs.push(json!({
-                                "role": "user",
-                                "content": "[SYSTEM] Your last 4 bash commands were near-identical variations that all produced the exact same output without changing any workspace files. STOP tweaking the same command — step back, re-read the source code, command --help, or error output carefully to check your assumptions (working directory, file paths, flags, or input format), and take a genuinely different step.",
-                            }));
-                        } else if let Some(base_cmd) = state.record_filter_pipe_base(command) {
-                            emit_line(
-                                session,
-                                "  \x1b[33m⚠ filter-pipe loop: re-ran same command 4× with different output filters — injecting recovery directive\x1b[0m",
-                            );
-                            state.set_recovery_temp(0.65, 2);
-                            state.thinking_cooldown_turns = 0;
-                            let short_base: String = base_cmd.chars().take(100).collect();
-                            deferred_user_msgs.push(json!({
-                                "role": "user",
-                                "content": format!(
-                                    "[SYSTEM] You re-ran the same underlying command (`{short_base}`) 4 times in a row while only changing the trailing output filter (`| grep`/`| head`/`| tail`) without editing any workspace files. STOP re-running and re-grepping the same command — inspect its full error once without narrow grep filters, try a genuinely different tool/package/approach, or edit the relevant source file directly."
-                                ),
-                            }));
-                        }
+                    if name == "bash"
+                        && !itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
+                        && state.record_bash_outcome(command, &tool_content)
+                    {
+                        emit_line(
+                            session,
+                            "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
+                        );
+                        state.set_recovery_temp(0.65, 2);
+                        state.thinking_cooldown_turns = 0;
+                        deferred_user_msgs.push(json!({
+                            "role": "user",
+                            "content": "[SYSTEM] Your last 4 bash commands were near-identical variations that all produced the exact same output without changing any workspace files. STOP tweaking the same command — step back, re-read the source code, command --help, or error output carefully to check your assumptions (working directory, file paths, flags, or input format), and take a genuinely different step.",
+                        }));
                     }
                 }
             }
@@ -1759,28 +1621,6 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     }
                 }
                 locked.history.extend(deferred_user_msgs);
-            }
-            // One-shot step-budget notice at 80% of `max_tool_calls` (zero
-            // overhead on turns under 80%, prevents abrupt limit hits mid-debug).
-            if !state.budget_warning_sent
-                && state.max_tool_calls >= 10
-                && state.tool_calls_this_turn.saturating_mul(5) >= state.max_tool_calls.saturating_mul(4)
-                && state.tool_calls_this_turn < state.max_tool_calls
-            {
-                state.budget_warning_sent = true;
-                let used = state.tool_calls_this_turn;
-                let max = state.max_tool_calls;
-                let rem = max.saturating_sub(used);
-                emit_line(
-                    session,
-                    &format!("  \x1b[33m⚠ budget notice: {used}/{max} tool calls used ({rem} remaining)\x1b[0m"),
-                );
-                session.mutable.lock().history.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "[SYSTEM] Tool-call budget notice: you have used {used}/{max} tool calls this turn ({rem} remaining). Prioritize applying your concrete workspace fix and running a final verification check before the limit is reached."
-                    ),
-                }));
             }
             // Reset the text-only streak counter whenever a tool-call batch fires.
             state.per_turn_repeats.insert("__text_only_streak".into(), 0);
@@ -1998,62 +1838,10 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             continue;
         }
 
-        // Deterministic pre-completion workspace hygiene gate: before accepting
-        // a final reply after mutating work, catch leftover git conflict
-        // markers, unfinished merges/rebases, or syntax errors in touched
-        // scripts/configs (including files written via bash).
-        if state.current_category.as_deref() != Some("respond")
-            && content_opt.is_some()
-            && state.had_mutating_call
-            && state.pre_completion_hygiene_nudges == 0
-            && state.tool_calls_this_turn < state.max_tool_calls
-        {
-            let edited_paths = session.shared.read().file_state.edited_paths();
-            let cwd_h = session.ro.cwd.clone();
-            let init_head = initial_git_head.clone();
-            let hygiene_issues = tokio::task::spawn_blocking(move || {
-                itsy::verification::check_workspace_hygiene(&cwd_h, init_head.as_deref(), &edited_paths)
-            })
-            .await
-            .unwrap_or_default();
-            if !hygiene_issues.is_empty() {
-                state.pre_completion_hygiene_nudges += 1;
-                emit_line(
-                    session,
-                    &format!(
-                        "  \x1b[33m⚠ pre-completion hygiene: {} issue(s) found — requesting fix before exit\x1b[0m",
-                        hygiene_issues.len()
-                    ),
-                );
-                let list = hygiene_issues
-                    .iter()
-                    .map(|s| format!("- {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let mut locked = session.mutable.lock();
-                if let Some(ref content) = content_opt {
-                    locked
-                        .history
-                        .push(json!({"role": "assistant", "content": content}));
-                }
-                locked.history.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "[SYSTEM] Pre-completion check found workspace issue(s) that must be fixed before finishing:\n{list}\nFix these issue(s) and verify cleanly before replying."
-                    ),
-                }));
-                continue;
-            }
-        }
-
         // Deterministic pre-completion verification gate: when workspace code
-        // files were modified after the last passing verification:
-        // 1. If a detected project verification runner is available on `$PATH`,
-        //    request it explicitly (`pytest`, `cargo test`, etc.).
-        // 2. Otherwise (standalone scripts, configs, repos without formal test
-        //    suites), if no successful shell check ran after the latest edit on
-        //    an action task, nudge once to verify changes against requirements
-        //    (`PreCompletionChecklistMiddleware` pattern).
+        // files were modified after the last passing project verification
+        // command and an executable verification runner is available on `$PATH`,
+        // nudge once to run it before closing.
         let available_verify_cmds: Vec<String> = verification_targets
             .as_ref()
             .map(|vt| vt.available_commands())
@@ -2063,46 +1851,29 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             && state.edited_since_last_verify
             && state.pre_completion_verify_nudges == 0
             && state.tool_calls_this_turn < state.max_tool_calls
+            && !available_verify_cmds.is_empty()
         {
-            let nudge_prompt = if !available_verify_cmds.is_empty() {
-                let cmds = available_verify_cmds.join(" or ");
-                emit_line(
-                    session,
-                    &format!(
-                        "  \x1b[33m⚠ pre-completion verification: edits unverified — requesting `{cmds}`\x1b[0m"
-                    ),
-                );
-                Some(format!(
-                    "[SYSTEM] You modified workspace files without running the project verification command ({cmds}) after your latest edit. Run it now to verify everything passes before declaring the task complete."
-                ))
-            } else if !state.ran_check_since_last_edit
-                && matches!(task_type, "coding" | "editing" | "backend" | "debugging" | "multi_step")
-            {
-                emit_line(
-                    session,
-                    "  \x1b[33m⚠ pre-completion checklist: workspace edits unverified — requesting verification check\x1b[0m",
-                );
-                Some(
-                    "[SYSTEM] You modified workspace files without running any verification check after your latest edit. Before concluding, run a quick verification command (execute the modified script/binary, inspect the generated output, or check edge cases against the user's requirements) to confirm everything works."
-                        .to_string(),
-                )
-            } else {
-                None
-            };
-            if let Some(prompt) = nudge_prompt {
-                state.pre_completion_verify_nudges += 1;
-                let mut locked = session.mutable.lock();
-                if let Some(ref content) = content_opt {
-                    locked
-                        .history
-                        .push(json!({"role": "assistant", "content": content}));
-                }
-                locked.history.push(json!({
-                    "role": "user",
-                    "content": prompt,
-                }));
-                continue;
+            state.pre_completion_verify_nudges += 1;
+            let cmds = available_verify_cmds.join(" or ");
+            emit_line(
+                session,
+                &format!(
+                    "  \x1b[33m⚠ pre-completion verification: edits unverified — requesting `{cmds}`\x1b[0m"
+                ),
+            );
+            let mut locked = session.mutable.lock();
+            if let Some(ref content) = content_opt {
+                locked
+                    .history
+                    .push(json!({"role": "assistant", "content": content}));
             }
+            locked.history.push(json!({
+                "role": "user",
+                "content": format!(
+                    "[SYSTEM] You modified workspace files without running the project verification command ({cmds}) after your latest edit. Run it now to verify everything passes before declaring the task complete."
+                ),
+            }));
+            continue;
         }
 
         // Stream/print the final response.
@@ -4689,13 +4460,5 @@ endpoint = "http://localhost:8080/v1"
         ];
         assert!(!pop_empty_retry_pair(&mut real_hist));
         assert_eq!(real_hist.len(), 3);
-    }
-
-    #[test]
-    fn expected_signal_test_exit_distinguishes_signal_tests_from_hard_errors() {
-        assert!(is_expected_signal_test_exit("python3 -c 'raise KeyboardInterrupt'", "Exit code 130"));
-        assert!(is_expected_signal_test_exit("kill -TERM $PID", "Exit code 143"));
-        assert!(!is_expected_signal_test_exit("pytest -q", "Exit code 130"));
-        assert!(!is_expected_signal_test_exit("python3 -c 'raise KeyboardInterrupt'", "Exit code 127"));
     }
 }

@@ -59,10 +59,6 @@ pub struct ShellResult {
     pub timed_out: bool,
     pub error: Option<String>,
     pub redacted_count: usize,
-    /// Persistent shell working directory after the command finished (when
-    /// reported by the sentinel wrapper). Used to surface `[cwd: ...]` when
-    /// the shell has navigated away from the session workspace root.
-    pub shell_cwd: Option<String>,
 }
 
 struct PendingCmd {
@@ -436,7 +432,7 @@ impl ShellSession {
             Ok(guard) => {
                 let escaped = guard.0.to_string_lossy().replace('\'', "'\\''");
                 let w = format!(
-                    ". '{escaped}' </dev/null\nbuiltin printf '\\n{sentinel}_CWD=%s\\n{sentinel}_%d_\\n' \"$PWD\" $?\n"
+                    ". '{escaped}' </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n"
                 );
                 (Some(guard), w)
             }
@@ -444,9 +440,9 @@ impl ShellSession {
         };
         #[cfg(not(unix))]
         let wrapped = if cfg!(windows) {
-            format!("{command}\r\n@echo {sentinel}_CWD=%CD%\r\n@echo {sentinel}_%errorlevel%_\r\n")
+            format!("{command}\r\n@echo {sentinel}_%errorlevel%_\r\n")
         } else {
-            format!("{command}\nprintf '\\n{sentinel}_CWD=%s\\n{sentinel}_%d_\\n' \"$PWD\" $?\n")
+            format!("{command}\nprintf '\\n{sentinel}_%d_\\n' $?\n")
         };
 
         let (tx, rx) = oneshot::channel();
@@ -505,7 +501,6 @@ impl ShellSession {
                     timed_out: true,
                     error: Some("timeout — shell reset".into()),
                     redacted_count,
-                    shell_cwd: None,
                 }
             }
         }
@@ -576,9 +571,7 @@ impl ShellSession {
                 }
             };
 
-            let mut stdout_raw = inner.buffer[..start].trim_end_matches(['\n', '\r']).to_string();
-            let cwd_marker = format!("{head_sentinel}_CWD=");
-            let shell_cwd = strip_cwd_sentinel_line(&mut stdout_raw, &cwd_marker);
+            let stdout_raw = inner.buffer[..start].trim_end_matches(['\n', '\r']).to_string();
             let drop_to = start + needle.len() + end_underscore + 1;
             let buf_len = inner.buffer.len();
             inner.buffer = inner.buffer.split_off(drop_to.min(buf_len));
@@ -599,7 +592,6 @@ impl ShellSession {
                 timed_out: false,
                 error: None,
                 redacted_count,
-                shell_cwd,
             });
         }
     }
@@ -999,9 +991,7 @@ fn write_unix_cmd_script_in(raw_dir: &Path, command: &str) -> std::io::Result<Te
 #[cfg(unix)]
 fn wrap_unix_fallback(command: &str, sentinel: &str) -> String {
     if command.trim().is_empty() {
-        return format!(
-            ": </dev/null\nbuiltin printf '\\n{sentinel}_CWD=%s\\n{sentinel}_%d_\\n' \"$PWD\" $?\n"
-        );
+        return format!(": </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n");
     }
     // An odd run of trailing backslashes escapes the newline before `}`,
     // leaving the brace group unclosed so bash swallows the sentinel line.
@@ -1012,37 +1002,7 @@ fn wrap_unix_fallback(command: &str, sentinel: &str) -> String {
         .take_while(|&c| c == '\\')
         .count();
     let pad = if trailing_bs % 2 == 1 { "\n" } else { "" };
-    format!(
-        "{{\n{command}\n{pad}}} </dev/null\nbuiltin printf '\\n{sentinel}_CWD=%s\\n{sentinel}_%d_\\n' \"$PWD\" $?\n"
-    )
-}
-
-/// Extract and remove ONLY the single `{sentinel}_CWD=<path>` line from
-/// `stdout_raw`, preserving any interleaved stderr/stdout lines that arrived
-/// after `_CWD=` and before `{sentinel}_<rc>_`.
-fn strip_cwd_sentinel_line(stdout_raw: &mut String, cwd_marker: &str) -> Option<String> {
-    let idx = stdout_raw.rfind(cwd_marker)?;
-    let at_line_start = idx == 0 || stdout_raw.as_bytes()[idx - 1] == b'\n';
-    if !at_line_start {
-        return None;
-    }
-    let val_start = idx + cwd_marker.len();
-    let (line_end, remove_end) = match stdout_raw[val_start..].find('\n') {
-        Some(rel) => (val_start + rel, val_start + rel + 1),
-        None => (stdout_raw.len(), stdout_raw.len()),
-    };
-    let cwd_val = stdout_raw[val_start..line_end]
-        .trim_end_matches('\r')
-        .trim()
-        .to_string();
-    let remove_start = if remove_end == stdout_raw.len() && idx > 0 && stdout_raw.as_bytes()[idx - 1] == b'\n' {
-        idx - 1
-    } else {
-        idx
-    };
-    stdout_raw.replace_range(remove_start..remove_end, "");
-    *stdout_raw = stdout_raw.trim_end_matches(['\n', '\r']).to_string();
-    if cwd_val.is_empty() { None } else { Some(cwd_val) }
+    format!("{{\n{command}\n{pad}}} </dev/null\nbuiltin printf '\\n{sentinel}_%d_\\n' $?\n")
 }
 
 /// Cap huge output buffers to `max_bytes` (preserving head + tail on UTF-8
@@ -1549,57 +1509,5 @@ mod tests {
         assert!(r_bs.stdout.contains("BACKSLASH_OK"), "got {:?}", r_bs.stdout);
 
         shell.stop();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn persistent_shell_reports_cwd_without_leaking_marker_into_stdout() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("inner dir");
-        std::fs::create_dir_all(&sub).unwrap();
-        let shell = Arc::new(ShellSession::new(ShellOptions {
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            contain_cwd: false,
-            max_output_bytes: 64 * 1024,
-        }));
-        let r1 = shell.run("printf 'no_newline'").await;
-        assert_eq!(r1.exit_code, 0);
-        assert_eq!(r1.stdout, "no_newline");
-        assert!(
-            r1.shell_cwd.as_deref().is_some_and(|p| Path::new(p) == dir.path()
-                || std::fs::canonicalize(p).ok() == std::fs::canonicalize(dir.path()).ok()),
-            "expected root shell_cwd, got {:?}",
-            r1.shell_cwd
-        );
-
-        let r2 = shell.run("cd 'inner dir' && echo moved").await;
-        assert_eq!(r2.exit_code, 0);
-        assert_eq!(r2.stdout, "moved");
-        assert!(
-            !r2.stdout.contains("_CWD="),
-            "CWD sentinel marker must never leak into stdout: {:?}",
-            r2.stdout
-        );
-        assert!(
-            r2.shell_cwd.as_deref().is_some_and(|p| p.ends_with("inner dir")),
-            "expected updated shell_cwd after cd, got {:?}",
-            r2.shell_cwd
-        );
-
-        shell.stop();
-    }
-
-    #[test]
-    fn strip_cwd_sentinel_line_preserves_interleaved_trailing_output() {
-        let mut raw = "hello\n__SENT_CWD=/app/sub\nlate stderr line".to_string();
-        let cwd = strip_cwd_sentinel_line(&mut raw, "__SENT_CWD=");
-        assert_eq!(cwd.as_deref(), Some("/app/sub"));
-        assert_eq!(raw, "hello\nlate stderr line");
-
-        let mut clean = "line1\n__SENT_CWD=/app/dir\r".to_string();
-        let cwd2 = strip_cwd_sentinel_line(&mut clean, "__SENT_CWD=");
-        assert_eq!(cwd2.as_deref(), Some("/app/dir"));
-        assert_eq!(clean, "line1");
     }
 }

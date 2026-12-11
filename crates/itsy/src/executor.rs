@@ -59,240 +59,11 @@ pub fn first_n_lines(s: &str, n: usize) -> &str {
     s
 }
 
-/// Collapse terminal `\r` progress-bar overwrites (keeping normal `\r\n` CRLF
-/// intact) and deduplicate runs of >= 4 identical consecutive trimmed lines so
-/// repetitive build/download/check output doesn't crowd out real errors.
-fn compress_terminal_noise(s: &str) -> String {
-    if !s.contains('\r') && !s.contains('\n') {
-        return s.to_string();
-    }
-    let mut lines: Vec<String> = Vec::new();
-    for raw in s.split('\n') {
-        let had_crlf = raw.ends_with('\r');
-        let body = raw.strip_suffix('\r').unwrap_or(raw);
-        let cleaned = if body.contains('\r') {
-            body.rsplit('\r')
-                .find(|seg| !seg.trim().is_empty())
-                .unwrap_or("")
-        } else {
-            body
-        };
-        if had_crlf {
-            lines.push(format!("{cleaned}\r"));
-        } else {
-            lines.push(cleaned.to_string());
-        }
-    }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    while i < lines.len() {
-        let key = lines[i].trim();
-        let mut j = i + 1;
-        if !key.is_empty() {
-            while j < lines.len() && lines[j].trim() == key {
-                j += 1;
-            }
-        }
-        let run = j - i;
-        if run >= 4 {
-            out.push(lines[i].clone());
-            out.push(format!("... (previous line repeated {} more times)", run - 1));
-        } else {
-            for item in &lines[i..j] {
-                out.push(item.clone());
-            }
-        }
-        i = j;
-    }
-    out.join("\n")
-}
-
-/// Format the final `role: "tool"` text sent to the model by ensuring a
-/// non-empty `error` (such as `"Exit code 1"`, `"Exit code 124"`, or
-/// `"Timed out (killed after 30s)"`) is never silently swallowed when `result`
-/// also contains stdout or `"(no output)"`.
-pub fn format_tool_reply_with_error(capped_result: &str, error: Option<&str>) -> String {
-    let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) else {
-        return capped_result.to_string();
-    };
-    if capped_result.is_empty() {
-        return err.to_string();
-    }
-    if capped_result.contains(err) || capped_result.starts_with("Refused:") {
-        return capped_result.to_string();
-    }
-    if let Some(code_str) = err
-        .strip_prefix("Exit code ")
-        .or_else(|| err.strip_prefix("Exit "))
-    {
-        if let Ok(code) = code_str.trim().parse::<i32>() {
-            return format!("{capped_result}\n[exit code: {code}]");
-        }
-    }
-    format!("{capped_result}\n[error: {err}]")
-}
-
-/// Extract a compact structural symbol outline (line number + signature) from
-/// the omitted middle slice `omit_start..omit_end` of a large (>400-line) file
-/// so the model can jump directly to relevant `start_line..end_line` ranges
-/// without blind sequential reads or extra `grep` turns.
-fn extract_file_outline(
-    path: &str,
-    lines: &[&str],
-    omit_start: usize,
-    omit_end: usize,
-    max_entries: usize,
-) -> String {
-    if omit_start >= omit_end || omit_end > lines.len() || max_entries == 0 {
-        return String::new();
-    }
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    let is_doc = matches!(ext.as_deref(), Some("md" | "markdown" | "txt" | "rst"));
-    let is_ini = matches!(ext.as_deref(), Some("toml" | "ini" | "cfg" | "conf"));
-
-    static CODE_SYM_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(
-            r"^(?:\s{0,4}(?:async\s+)?def\s+\w+|\s{0,4}class\s+\w+|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|impl|mod)\s+\w+|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type)\s+\w+|\s{0,2}func\s+(?:\([^)]*\)\s*)?\w+|type\s+\w+\s+(?:struct|interface)\b|module\s+[A-Z]\w*)",
-        )
-        .expect("valid regex literal")
-    });
-    static DOC_HEAD_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^#{1,3}\s+\S").expect("valid regex literal")
-    });
-    static INI_SEC_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"^\[[A-Za-z0-9_.\-]+\]\s*$").expect("valid regex literal")
-    });
-
-    let mut matches: Vec<(usize, String)> = Vec::new();
-    for (offset, raw) in lines[omit_start..omit_end].iter().enumerate() {
-        let trimmed_end = raw.trim_end();
-        if trimmed_end.is_empty() || trimmed_end.len() > 240 {
-            continue;
-        }
-        let matched = if is_doc {
-            DOC_HEAD_RE.is_match(trimmed_end)
-        } else if is_ini {
-            INI_SEC_RE.is_match(trimmed_end)
-        } else {
-            CODE_SYM_RE.is_match(trimmed_end)
-        };
-        if matched {
-            let line_no = omit_start + offset + 1;
-            let clean = sanitize_tool_output(trimmed_end);
-            let compact: String = if clean.chars().count() > 76 {
-                let mut s: String = clean.chars().take(73).collect();
-                s.push_str("...");
-                s
-            } else {
-                clean
-            };
-            matches.push((line_no, compact));
-        }
-    }
-    if matches.is_empty() {
-        return String::new();
-    }
-
-    // Uniformly sample across the omitted range when there are more symbols
-    // than `max_entries` so late-file symbols stay visible too.
-    let total_syms = matches.len();
-    let selected: Vec<&(usize, String)> = if total_syms <= max_entries {
-        matches.iter().collect()
-    } else {
-        (0..max_entries)
-            .map(|i| {
-                let idx = (i * (total_syms - 1)) / (max_entries - 1).max(1);
-                &matches[idx]
-            })
-            .collect()
-    };
-
-    let mut out = String::new();
-    for (line_no, text) in selected {
-        out.push_str(&format!("\n  L{line_no:>4}: {text}"));
-    }
-    if total_syms > max_entries {
-        out.push_str(&format!("\n  ... ({} total symbols in omitted range)", total_syms));
-    }
-    out
-}
-
-/// Inspect the omitted middle section of a truncated tool/shell output and
-/// build a deterministic structural signpost summarizing omitted line count
-/// plus up to `max_samples` unique high-signal diagnostic/error lines that
-/// would otherwise be silently dropped between head and tail.
-fn format_omitted_error_signpost(
-    middle: &str,
-    max_samples: usize,
-    max_line_chars: usize,
-) -> (usize, usize, String) {
-    let omitted_lines = middle.bytes().filter(|&b| b == b'\n').count();
-    const DIAG_MARKERS: &[&str] = &[
-        "error:",
-        "error[E",
-        "ERROR:",
-        "ERROR ",
-        "FAILED",
-        "FAIL:",
-        "Traceback (most recent call last)",
-        "AssertionError",
-        "SyntaxError:",
-        "TypeError:",
-        "NameError:",
-        "ImportError:",
-        "ModuleNotFoundError:",
-        "fatal:",
-        "undefined reference",
-        "Segmentation fault",
-        "panicked at",
-        "cannot find",
-        "No such file or directory",
-    ];
-    let mut total_diag = 0usize;
-    let mut samples: Vec<String> = Vec::new();
-    for line in middle.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if DIAG_MARKERS.iter().any(|m| trimmed.contains(m)) {
-            total_diag += 1;
-            if samples.len() < max_samples {
-                let clean = sanitize_tool_output(trimmed);
-                let compact: String = if clean.chars().count() > max_line_chars {
-                    let mut s: String = clean.chars().take(max_line_chars.saturating_sub(3)).collect();
-                    s.push_str("...");
-                    s
-                } else {
-                    clean
-                };
-                if !samples.iter().any(|existing| existing == &compact) {
-                    samples.push(compact);
-                }
-            }
-        }
-    }
-    let preview = if samples.is_empty() {
-        String::new()
-    } else {
-        let mut s = String::new();
-        for item in &samples {
-            s.push_str(&format!("\n  ! {item}"));
-        }
-        s
-    };
-    (omitted_lines, total_diag, preview)
-}
-
-/// Cap a tool result to a context-aware character limit using line-aligned
-/// head + tail truncation (favoring the tail where tracebacks, compiler errors,
-/// and test summaries appear) so critical failure signals are never lost.
+/// Cap a tool result to a context-aware character limit.
 ///
 /// `context_ratio` is `last_prompt_tokens / detected_window` (0.0 = empty,
-/// 1.0 = full).
+/// 1.0 = full). When truncating, return the first 30 lines plus an explicit
+/// grep/offset directive.
 pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
     let char_cap: usize = if context_ratio < 0.40 {
         16_000
@@ -306,39 +77,21 @@ pub fn cap_tool_result(content: &str, context_ratio: f32) -> String {
         return content.to_string();
     }
 
-    let head_budget = (char_cap * 32) / 100;
-    let tail_budget = (char_cap * 54) / 100;
-    let raw_head = crate::security::truncate_utf8(content, head_budget);
-    let head = match raw_head.rfind('\n') {
-        Some(pos) if pos >= head_budget / 2 => &raw_head[..pos],
-        _ => raw_head,
-    };
-    let raw_tail = crate::security::tail_utf8(content, tail_budget);
-    let tail = match raw_tail.find('\n') {
-        Some(pos) if raw_tail.len().saturating_sub(pos + 1) >= tail_budget / 2 => {
-            &raw_tail[pos + 1..]
+    let head = first_n_lines(content, 30);
+    let head = if head.len() > char_cap {
+        let mut end = char_cap;
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
         }
-        _ => raw_tail,
-    };
-    let tail_start = content.len().saturating_sub(tail.len());
-    let middle = if tail_start > head.len() {
-        &content[head.len()..tail_start]
+        &content[..end]
     } else {
-        ""
-    };
-    let omitted_bytes = middle.len();
-    let (omitted_lines, diag_count, diag_preview) =
-        format_omitted_error_signpost(middle, 3, 76);
-    let diag_note = if diag_count > 0 {
-        format!("; {diag_count} error/failure line(s) in omitted section:{diag_preview}")
-    } else {
-        String::new()
+        head
     };
     format!(
         "{head}\n\n\
-         [Output truncated — omitted {omitted_lines} lines / ~{omitted_bytes} of {} chars (showing head + tail){diag_note}. \
-         Use bash+grep or read_file with start_line/end_line to inspect the middle.]\n\n\
-         {tail}",
+         [Output truncated — {} chars total. \
+         Use bash+grep or read_file with start_line/end_line to target a specific range. \
+         Do not re-read the full result.]",
         content.len()
     )
 }
@@ -609,18 +362,10 @@ async fn exec_read_file_with_ctx(args: &Value, cwd: &Path, ctx: Option<&ExecCtx<
                 .map(|(i, clean)| format!("{:>4}│ {clean}", tail_start + i + 1))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let outline = extract_file_outline(path, &lines, head_end, tail_start, 35);
-            let divider = if outline.is_empty() {
-                format!("... ({omitted} lines omitted) ...")
-            } else {
-                format!(
-                    "... ({omitted} lines omitted — symbols in omitted range; pass start_line/end_line to inspect):{outline}\n... (end of outline) ..."
-                )
-            };
             let note = format_file_redaction_note(&preview_redacted_lines);
             return json!({
                 "result": format!(
-                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n{divider}\n{tail_part}{note}",
+                    "{path} ({total} lines — showing lines 1-{head_end} and {}-{total}; {omitted} middle lines omitted, pass start_line/end_line to inspect):\n{head_part}\n... ({omitted} lines omitted) ...\n{tail_part}{note}",
                     tail_start + 1
                 )
             });
@@ -1252,7 +997,6 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
         let trimmed = trim_output(&result.stdout, max_output);
         let red_note = format_output_redaction_note(result.redacted_count);
         let placeholder_note = format_redaction_placeholder_hint(&command);
-        let cwd_note = format_shell_cwd_drift_note(result.shell_cwd.as_deref(), cwd);
         if result.timed_out {
             return json!({
                 "result": format!("{}{red_note}{placeholder_note}", format_bash_timeout_output(&trimmed)),
@@ -1261,23 +1005,14 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             });
         }
         if let Some(err) = result.error {
-            let body = if trimmed.is_empty() {
-                format!("(shell error: {err} — shell restarted; check quoting/syntax or avoid bare `exit`){placeholder_note}")
-            } else {
-                format!("{trimmed}{red_note}{placeholder_note}\n[shell error: {err} — shell restarted]")
-            };
-            return json!({"result": body, "error": err, "command": command});
+            return json!({"result": format!("{trimmed}{red_note}{placeholder_note}"), "error": err, "command": command});
         }
         if result.exit_code != 0 {
             // grep/rg exit 1 with no output = no matches found, not an error.
             if result.exit_code == 1 && trimmed.is_empty() && is_grep_command(&command) {
-                return json!({"result": format!("(no matches found){placeholder_note}{cwd_note}"), "command": command});
+                return json!({"result": format!("(no matches found){placeholder_note}"), "command": command});
             }
-            let body = if trimmed.is_empty() {
-                format!("(no output){placeholder_note}{cwd_note}")
-            } else {
-                format!("{trimmed}{red_note}{placeholder_note}{cwd_note}")
-            };
+            let body = format!("{trimmed}{red_note}{placeholder_note}");
             let error_diagnosis = crate::settings::get().error_diagnosis;
             let with_hint = maybe_prepend_error_diagnosis(
                 error_diagnosis,
@@ -1289,7 +1024,7 @@ async fn exec_bash(args: &Value, cwd: &Path, ctx: &ExecCtx<'_>) -> Value {
             return json!({"result": with_hint, "error": format!("Exit code {}", result.exit_code), "command": command});
         }
         return json!({
-            "result": if trimmed.is_empty() { format!("(no output){placeholder_note}{cwd_note}") } else { format!("{trimmed}{red_note}{placeholder_note}{cwd_note}") },
+            "result": if trimmed.is_empty() { format!("(no output){placeholder_note}") } else { format!("{trimmed}{red_note}{placeholder_note}") },
             "command": command
         });
     }
@@ -1352,23 +1087,6 @@ fn format_redaction_placeholder_hint(input: &str) -> &'static str {
         "\n[itsy note: your input references itsy's display placeholder [REDACTED:...], which is not stored on disk. Match/replace the underlying secret by key name, prefix regex, or line number instead.]"
     } else {
         ""
-    }
-}
-
-/// Append `\n[cwd: <dir>]` ONLY when the persistent shell's current working
-/// directory has drifted away from the session workspace root `session_cwd`.
-/// Zero extra tokens when the shell remains in the workspace root.
-fn format_shell_cwd_drift_note(shell_cwd: Option<&str>, session_cwd: &Path) -> String {
-    let Some(raw) = shell_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-        return String::new();
-    };
-    let shell_path = Path::new(raw);
-    let shell_canon = fs::canonicalize(shell_path).unwrap_or_else(|_| shell_path.to_path_buf());
-    let sess_canon = fs::canonicalize(session_cwd).unwrap_or_else(|_| session_cwd.to_path_buf());
-    if shell_canon == sess_canon {
-        String::new()
-    } else {
-        format!("\n[cwd: {}]", sanitize_tool_output(raw))
     }
 }
 
@@ -1463,44 +1181,14 @@ fn rtk_rewrite(command: &str) -> String {
 }
 
 fn trim_output(s: &str, max: usize) -> String {
-    let compressed = compress_terminal_noise(s);
-    if compressed.len() <= max {
-        return compressed;
+    if s.len() <= max {
+        return s.to_string();
     }
-    // Favor the tail (~60%) over the head (~35%) on line boundaries so failing
-    // test summaries, compiler errors, and Python/Rust tracebacks at the end of
-    // long command output survive intact.
-    let tail_len = (max * 3 / 5).clamp(300, 2400);
+    let tail_len = (max / 3).clamp(300, 1200);
     let head_len = max.saturating_sub(tail_len + 200);
-    let raw_head = crate::security::truncate_utf8(&compressed, head_len);
-    let head = match raw_head.rfind('\n') {
-        Some(pos) if head_len > 0 && pos >= head_len / 2 => &raw_head[..pos],
-        _ => raw_head,
-    };
-    let raw_tail = crate::security::tail_utf8(&compressed, tail_len);
-    let tail = match raw_tail.find('\n') {
-        Some(pos) if raw_tail.len().saturating_sub(pos + 1) >= tail_len / 2 => {
-            &raw_tail[pos + 1..]
-        }
-        _ => raw_tail,
-    };
-    let tail_start = compressed.len().saturating_sub(tail.len());
-    let middle = if tail_start > head.len() {
-        &compressed[head.len()..tail_start]
-    } else {
-        ""
-    };
-    let (omitted_lines, diag_count, diag_preview) =
-        format_omitted_error_signpost(middle, 4, 90);
-    if diag_count > 0 {
-        format!(
-            "{head}\n...({omitted_lines} lines truncated; {diag_count} error/failure line(s) in omitted section:{diag_preview}\n)...\n{tail}"
-        )
-    } else if omitted_lines > 0 {
-        format!("{head}\n...({omitted_lines} lines truncated)...\n{tail}")
-    } else {
-        format!("{head}\n...(truncated)...\n{tail}")
-    }
+    let head = crate::security::truncate_utf8(s, head_len);
+    let tail = crate::security::tail_utf8(s, tail_len);
+    format!("{head}\n...(truncated)...\n{tail}")
 }
 
 fn search_single_file(
@@ -4610,33 +4298,6 @@ mod tests {
         assert!(nerr.contains("Current content at line 1"), "got {nerr:?}");
     }
 
-    #[test]
-    fn cap_tool_result_preserves_failure_tail_and_trim_output_compresses_noise() {
-        let mut big = String::new();
-        for i in 0..300 {
-            big.push_str(&format!("[CHECK {i:03}] PASS ok payload line padding text here\n"));
-        }
-        big.push_str("=== FAILURES ===\nFAIL inline_comments: assertion error at tail\n");
-        let capped = cap_tool_result(&big, 0.70); // cap = 4000
-        assert!(capped.len() <= 4300, "got len {}", capped.len());
-        assert!(
-            capped.contains("FAIL inline_comments: assertion error at tail"),
-            "cap_tool_result must preserve failure tail: {capped}"
-        );
-        assert!(capped.contains("[CHECK 000]"), "must also keep head: {capped}");
-
-        // Progress bar `\r` overwrites + repeated identical lines must collapse cleanly.
-        let noisy = format!(
-            "Downloading 10%\rDownloading 50%\rDownloading 100%\n{}ERROR: build failed at final step\n",
-            "warning: unused variable x\n".repeat(40)
-        );
-        let trimmed = trim_output(&noisy, 4000);
-        assert!(trimmed.contains("Downloading 100%"), "got {trimmed:?}");
-        assert!(!trimmed.contains("Downloading 10%"), "got {trimmed:?}");
-        assert!(trimmed.contains("repeated 39 more times"), "got {trimmed:?}");
-        assert!(trimmed.contains("ERROR: build failed at final step"), "got {trimmed:?}");
-    }
-
     #[tokio::test]
     async fn multi_match_error_includes_context_previews_and_scratch_tmp_allows_overwrite() {
         let workspace = tempfile::tempdir().unwrap();
@@ -4688,84 +4349,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&scratch_file).unwrap(), "print(2)\n");
     }
 
-    #[tokio::test]
-    async fn large_file_read_includes_symbol_outline_and_tool_reply_preserves_exit_code() {
-        // 1. Large (>400-line) source file exposes symbol outline in omitted middle range.
-        let dir = tempfile::tempdir().unwrap();
-        let big = dir.path().join("big_mod.py");
-        let mut src = String::new();
-        for i in 1..=260 {
-            src.push_str(&format!("# filler line {i}\n"));
-        }
-        src.push_str("class TargetEngine:\n    def compute_hash(self, key):\n        return key\n");
-        for i in 1..=180 {
-            src.push_str(&format!("# tail filler {i}\n"));
-        }
-        std::fs::write(&big, &src).unwrap();
-        let res = exec_read_file(&json!({"path": "big_mod.py"}), dir.path()).await;
-        let text = res["result"].as_str().unwrap();
-        assert!(text.contains("symbols in omitted range"), "got {text}");
-        assert!(text.contains("L 261: class TargetEngine:"), "got {text}");
-        assert!(text.contains("L 262:     def compute_hash(self, key):"), "got {text}");
-
-        // 2. format_tool_reply_with_error surfaces hidden exit codes & errors cleanly.
-        assert_eq!(
-            format_tool_reply_with_error("(no output)", Some("Exit code 1")),
-            "(no output)\n[exit code: 1]"
-        );
-        assert_eq!(
-            format_tool_reply_with_error("Task started.", Some("Exit code 124")),
-            "Task started.\n[exit code: 124]"
-        );
-        assert_eq!(
-            format_tool_reply_with_error("all ok", None),
-            "all ok"
-        );
-        assert_eq!(
-            format_tool_reply_with_error("Refused: blocking server", Some("Blocking command detected")),
-            "Refused: blocking server"
-        );
-        assert_eq!(
-            format_tool_reply_with_error("", Some("File not found: x.py")),
-            "File not found: x.py"
-        );
-
-        // 3. Persistent shell CWD drift note is silent at workspace root and explicit after `cd`.
-        let sub = dir.path().join("nested_sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(
-            format_shell_cwd_drift_note(Some(dir.path().to_str().unwrap()), dir.path()),
-            ""
-        );
-        let drift = format_shell_cwd_drift_note(Some(sub.to_str().unwrap()), dir.path());
-        assert!(drift.contains("[cwd:") && drift.contains("nested_sub"), "got {drift:?}");
-    }
-
     #[test]
-    fn truncated_outputs_rescue_buried_middle_errors_and_native_search_works_without_rg() {
-        // 1. An error buried right in the middle of a huge compiler/test log must
-        // survive truncation inside the structural signpost of both `trim_output`
-        // and `cap_tool_result`.
-        let mut log = String::new();
-        for i in 0..80 {
-            log.push_str(&format!("[BUILD {i:03}] compiling module_{i}.c with standard flags\n"));
-        }
-        log.push_str("src/parser.c:42:5: error: expected ';' before 'return'\n");
-        for i in 80..220 {
-            log.push_str(&format!("[BUILD {i:03}] note: cascading check pass on file_{i}.c\n"));
-        }
-        let trimmed = trim_output(&log, 2000);
-        assert!(
-            trimmed.contains("error: expected ';' before 'return'"),
-            "trim_output must rescue error buried in omitted middle: {trimmed}"
-        );
-        let capped = cap_tool_result(&log, 0.70);
-        assert!(
-            capped.contains("error: expected ';' before 'return'"),
-            "cap_tool_result must rescue error buried in omitted middle: {capped}"
-        );
-
-        // 2. Native `ignore`+`regex` fallbacks work with zero external `rg` binary.
+    fn native_search_and_find_files_work_without_rg() {
+        // Native `ignore`+`regex` fallbacks work with zero external `rg` binary.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
         std::fs::write(dir.path().join("pkg/calc.py"), "def compute():\n    return 42\n").unwrap();
@@ -4981,10 +4567,5 @@ def run():
         let line4_count = hit.lines().filter(|l| l.contains(":4:") || l.contains("-4-")).count();
         assert_eq!(line3_count, 1, "overlapping -C 1 context must not duplicate line 3:\n{hit}");
         assert_eq!(line4_count, 1, "overlapping -C 1 context must not duplicate line 4:\n{hit}");
-
-        // High-ratio cap_tool_result stays cleanly bounded even with error signposts.
-        let long_s = (0..120).map(|i| format!("line {i} error: boom\n")).collect::<String>();
-        let capped_high = cap_tool_result(&long_s.repeat(4), 0.80);
-        assert!(capped_high.len() <= 4_100, "high-ratio cap should stay near 4000 bytes, got {}", capped_high.len());
     }
 }
