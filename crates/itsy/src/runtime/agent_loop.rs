@@ -275,6 +275,8 @@ pub struct TurnState {
     pub edited_since_last_verify: bool,
     /// Number of pre-completion verification nudges injected this turn (max 1).
     pub pre_completion_verify_nudges: u8,
+    /// Number of pre-completion workspace hygiene nudges injected this turn (max 1).
+    pub pre_completion_hygiene_nudges: u8,
 
     // ── tracking ────────────────────────────────────────────────
     pub edited_files: Vec<String>,
@@ -328,6 +330,7 @@ impl TurnState {
             empty_retry_injected: false,
             edited_since_last_verify: false,
             pre_completion_verify_nudges: 0,
+            pre_completion_hygiene_nudges: 0,
             edited_files: Vec::new(),
             improvement_attempts: HashMap::new(),
             per_turn_repeats: HashMap::new(),
