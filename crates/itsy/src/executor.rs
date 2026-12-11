@@ -1445,12 +1445,221 @@ fn mismatch_window(s: &str, diff_char_idx: usize, max_chars: usize) -> String {
     out
 }
 
+/// Format a compact 1-indexed numbered window of `content` around
+/// `[start_line_1..=end_line_1]` with `context_lines` of surrounding lines
+/// (capped at `max_lines`), passing all lines through `sanitize_lines_checked`
+/// so secret patterns are always redacted cleanly.
+fn format_numbered_window(
+    content: &str,
+    start_line_1: usize,
+    end_line_1: usize,
+    context_lines: usize,
+    max_lines: usize,
+) -> String {
+    let lines: Vec<&str> = content.split('\n').collect();
+    if lines.is_empty() || max_lines == 0 {
+        return String::new();
+    }
+    let total = lines.len();
+    let s1 = start_line_1.max(1).min(total);
+    let e1 = end_line_1.max(s1).min(total);
+    let lo = s1.saturating_sub(1).saturating_sub(context_lines);
+    let hi = (e1 + context_lines).min(total);
+    let show_hi = hi.min(lo + max_lines);
+    let (clean_slice, redacted_lines) = sanitize_lines_checked(&lines, lo..show_hi);
+    let mut out: String = clean_slice
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>4}│ {l}", lo + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if hi > show_hi {
+        out.push_str(&format!("\n... (+{} more edited lines)", hi - show_hi));
+    }
+    let note = format_file_redaction_note(&redacted_lines);
+    if !note.is_empty() {
+        out.push_str(&note);
+    }
+    out
+}
+
+/// Constant indentation delta between a file block and `old_str` when every
+/// non-empty line differs only by a uniform leading prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IndentShift {
+    /// File lines carry `extra` leading whitespace before `old_str`'s indent.
+    Add(String),
+    /// `old_str` lines carry `extra` leading whitespace before the file's indent.
+    Remove(String),
+}
+
+impl IndentShift {
+    fn apply_to_block(&self, block: &str) -> String {
+        block
+            .split('\n')
+            .map(|line| {
+                let (body, cr) = match line.strip_suffix('\r') {
+                    Some(b) => (b, "\r"),
+                    None => (line, ""),
+                };
+                if body.trim().is_empty() {
+                    return line.to_string();
+                }
+                match self {
+                    IndentShift::Add(extra) => format!("{extra}{body}{cr}"),
+                    IndentShift::Remove(extra) => {
+                        let stripped = body.strip_prefix(extra.as_str()).unwrap_or(body);
+                        format!("{stripped}{cr}")
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Find a single unique contiguous line-aligned slice of `content` matching
+/// `needle` modulo a uniform leading-indentation shift (preserving relative
+/// indentation between every line in the block, refusing mixed tab/space shifts
+/// and refusing ambiguous matches).
+fn find_unique_indent_shifted_match<'a>(
+    content: &'a str,
+    needle: &str,
+) -> Option<(&'a str, IndentShift)> {
+    fn trim_hws(s: &str) -> &str {
+        s.trim_end_matches([' ', '\t', '\r'])
+    }
+    fn leading_ws(s: &str) -> &str {
+        let idx = s
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        &s[..idx]
+    }
+
+    let has_trailing_nl = needle.ends_with('\n');
+    let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
+    let needle_lines: Vec<&str> = needle_body.split('\n').collect();
+    let first_non_empty = needle_lines.iter().position(|l| !l.trim().is_empty())?;
+    let non_empty_count = needle_lines.iter().filter(|l| !l.trim().is_empty()).count();
+    // Require either multi-line context or a substantial single line (>= 12 chars)
+    // so tiny tokens like `return` never fuzzy-match across nesting levels.
+    if needle_lines.len() < 2
+        && (non_empty_count == 0 || needle_lines[first_non_empty].trim().len() < 12)
+    {
+        return None;
+    }
+
+    let mut file_lines: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw in content.split('\n') {
+        let start = offset;
+        let end = start + raw.len();
+        file_lines.push((start, end, raw));
+        offset = end + 1;
+    }
+    let win_len = needle_lines.len();
+    if file_lines.len() < win_len {
+        return None;
+    }
+
+    let mut found: Option<(usize, usize, IndentShift)> = None;
+    for start in 0..=file_lines.len() - win_len {
+        let anchor_file = trim_hws(file_lines[start + first_non_empty].2);
+        let anchor_needle = trim_hws(needle_lines[first_non_empty]);
+        let fl_ws = leading_ws(anchor_file);
+        let nl_ws = leading_ws(anchor_needle);
+        if anchor_file[fl_ws.len()..] != anchor_needle[nl_ws.len()..] {
+            continue;
+        }
+        let shift = if fl_ws == nl_ws {
+            continue; // No indentation shift (already handled by exact / trailing-ws pass).
+        } else if let Some(extra) = fl_ws.strip_prefix(nl_ws) {
+            IndentShift::Add(extra.to_string())
+        } else if let Some(extra) = nl_ws.strip_prefix(fl_ws) {
+            IndentShift::Remove(extra.to_string())
+        } else {
+            continue; // Mixed tabs/spaces — never guess.
+        };
+
+        let all_match = (0..win_len).all(|j| {
+            let fl = trim_hws(file_lines[start + j].2);
+            let nl = trim_hws(needle_lines[j]);
+            if nl.trim().is_empty() {
+                return fl.trim().is_empty();
+            }
+            if fl.trim().is_empty() {
+                return false;
+            }
+            let f_ws = leading_ws(fl);
+            let n_ws = leading_ws(nl);
+            if fl[f_ws.len()..] != nl[n_ws.len()..] {
+                return false;
+            }
+            match &shift {
+                IndentShift::Add(extra) => {
+                    f_ws.strip_prefix(extra.as_str()) == Some(n_ws)
+                }
+                IndentShift::Remove(extra) => {
+                    n_ws.strip_prefix(extra.as_str()) == Some(f_ws)
+                }
+            }
+        });
+        if !all_match {
+            continue;
+        }
+
+        let byte_start = file_lines[start].0;
+        let last_line = file_lines[start + win_len - 1];
+        let mut byte_end = last_line.1;
+        if has_trailing_nl {
+            if content.as_bytes().get(byte_end) != Some(&b'\n') {
+                continue;
+            }
+            byte_end += 1;
+        } else if !needle.ends_with('\r') && last_line.2.ends_with('\r') {
+            byte_end -= 1;
+        }
+        if found.is_some() {
+            return None; // Ambiguous — refuse fuzzy indentation replacement.
+        }
+        found = Some((byte_start, byte_end, shift));
+    }
+
+    found.map(|(s, e, shift)| (&content[s..e], shift))
+}
+
+/// Find the 1-indexed starting line numbers of up to `limit` occurrences of
+/// `needle` in `content`.
+fn find_match_lines(content: &str, needle: &str, limit: usize) -> Vec<usize> {
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut from = 0usize;
+    let mut line_no = 1usize;
+    while lines.len() < limit {
+        let Some(rel) = content[from..].find(needle) else {
+            break;
+        };
+        let match_start = from + rel;
+        line_no += content[from..match_start].bytes().filter(|&b| b == b'\n').count();
+        lines.push(line_no);
+        let next_from = match_start + needle.len();
+        line_no += content[match_start..next_from].bytes().filter(|&b| b == b'\n').count();
+        from = next_from;
+    }
+    lines
+}
+
 /// Build an actionable mismatch diagnostic when `old_str` isn't found in `content`,
-/// showing the closest matching window and exact first diverging line + column.
+/// showing the closest matching window, exact first diverging line + column, and
+/// a numbered context window so the model can self-correct without an extra read.
 fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwrite: bool) -> String {
     let file_lines: Vec<&str> = content.split('\n').collect();
     let old_lines: Vec<&str> = old_str.split('\n').collect();
     let mut msg = format!("old_str not found in {path}.");
+    let mut showed_window = false;
 
     if !old_lines.is_empty() && !file_lines.is_empty() && file_lines.len() <= 2000 {
         let win_len = old_lines.len().min(file_lines.len());
@@ -1477,7 +1686,14 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                 best_start = start;
             }
         }
-        if best_score > 0 {
+        // Require a real match signal (`>= 3`, or `>= 1` on single-line needles
+        // with substantial overlap) so stray substring hits like `"re"` inside
+        // `"return"` don't point at an unrelated line.
+        let min_score = if win_len == 1 { 1 } else { 3 };
+        let strong_single = win_len > 1
+            || best_score >= 3
+            || (best_score >= 1 && old_lines[0].trim().len() >= 6);
+        if best_score >= min_score && strong_single {
             if let Some(j) = (0..win_len).find(|&j| file_lines[best_start + j] != old_lines[j]) {
                 let line_no = best_start + j + 1;
                 let fl = file_lines[best_start + j];
@@ -1497,6 +1713,24 @@ fn diagnose_patch_mismatch(path: &str, content: &str, old_str: &str, can_overwri
                     o_show
                 ));
             }
+            let snippet = format_numbered_window(
+                content,
+                best_start + 1,
+                best_start + win_len,
+                2,
+                14,
+            );
+            if !snippet.is_empty() {
+                msg.push_str(&format!("\nCurrent lines around closest match:\n{snippet}"));
+                showed_window = true;
+            }
+        }
+    }
+
+    if !showed_window && !file_lines.is_empty() && file_lines.len() <= 40 {
+        let snippet = format_numbered_window(content, 1, file_lines.len(), 0, 40);
+        if !snippet.is_empty() {
+            msg.push_str(&format!("\nCurrent {path} ({} lines):\n{snippet}", file_lines.len()));
         }
     }
 
@@ -1625,6 +1859,34 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         }
     }
 
+    // Indentation-resilient fallback (OpenHands FileEditor pattern): if every
+    // non-empty line differs only by a uniform leading indentation shift and
+    // matches a single unique block in the file, adapt `new_str` by the exact
+    // same indentation delta rather than failing and forcing a re-read loop.
+    let mut used_indent_shift = false;
+    if count == 0 {
+        let shifted = find_unique_indent_shifted_match(&content, &eff_old)
+            .map(|(m, sh)| (m, sh, false))
+            .or_else(|| {
+                stripped_old
+                    .as_deref()
+                    .and_then(|so| find_unique_indent_shifted_match(&content, so))
+                    .map(|(m, sh)| (m, sh, true))
+            });
+        if let Some((matched_slice, shift, used_gutter)) = shifted {
+            eff_old = matched_slice.to_string();
+            if used_gutter {
+                eff_new = strip_new_gutter(raw_new);
+            }
+            eff_new = shift.apply_to_block(&eff_new);
+            if content.contains("\r\n") {
+                eff_new = normalize_crlf(&eff_new);
+            }
+            used_indent_shift = true;
+            count = 1;
+        }
+    }
+
     if count == 0 {
         // Forget the read-dedup entry so an immediate follow-up `read_file`
         // returns fresh numbered lines instead of "unchanged since last read".
@@ -1642,11 +1904,36 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
         return json!({"error": diagnose_patch_mismatch(path, &content, &diag_old, can_overwrite)});
     }
     if count > 1 {
-        return json!({"error": format!("old_str matches {count} locations. Be more specific.")});
+        let match_lines = find_match_lines(&content, &eff_old, 6);
+        let loc_hint = if match_lines.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<String> = match_lines.iter().map(|n| n.to_string()).collect();
+            let more = if count > match_lines.len() { ", ..." } else { "" };
+            format!(" (lines {}{more})", shown.join(", "))
+        };
+        return json!({
+            "error": format!(
+                "old_str matches {count} locations in {path}{loc_hint}. Include 1-2 surrounding lines to make old_str unique."
+            )
+        });
     }
     if eff_old == eff_new {
+        let line_num = content
+            .find(&eff_old)
+            .map(|idx| content[..idx].bytes().filter(|&b| b == b'\n').count() + 1)
+            .unwrap_or(1);
+        let end_line = line_num + eff_old.bytes().filter(|&b| b == b'\n').count();
+        let snippet = format_numbered_window(&content, line_num, end_line, 2, 12);
+        let ctx_note = if snippet.is_empty() {
+            String::new()
+        } else {
+            format!("\nCurrent content at line {line_num}:\n{snippet}")
+        };
         return json!({
-            "error": "read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str."
+            "error": format!(
+                "read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str.{ctx_note}"
+            )
         });
     }
     if let Some(c) = ctx {
@@ -1670,7 +1957,19 @@ async fn exec_read_and_patch_with_ctx(args: &Value, cwd: &Path, ctx: Option<&Exe
     if let Some(fs_tui) = ctx.and_then(|c| c.fullscreen.as_ref()) {
         fs_tui.add_diff(path, &eff_old, &eff_new, line_num as u32);
     }
-    json!({"result": format!("Read and patched {path} at line {line_num}"), "action": "Edited", "path": path, "line": line_num})
+    let end_line = line_num + eff_new.bytes().filter(|&b| b == b'\n').count();
+    let snippet = format_numbered_window(&new_content, line_num, end_line, 3, 24);
+    let shift_note = if used_indent_shift {
+        " (matched ignoring indentation shift)"
+    } else {
+        ""
+    };
+    let result_msg = if snippet.is_empty() {
+        format!("Read and patched {path} at line {line_num}{shift_note}")
+    } else {
+        format!("Read and patched {path} at line {line_num}{shift_note}:\n{snippet}")
+    };
+    json!({"result": result_msg, "action": "Edited", "path": path, "line": line_num})
 }
 
 #[cfg(test)]
@@ -3513,5 +3812,120 @@ mod tests {
         let partial = format_bash_timeout_output("Compiling foo...");
         assert!(partial.starts_with("Compiling foo..."), "got {partial:?}");
         assert!(partial.contains("were killed"), "got {partial:?}");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_returns_numbered_post_edit_snippet_with_secret_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("app.py");
+        std::fs::write(
+            &f,
+            "line1\nAWS_KEY = \"AKIA1234567890123456\"\ndef run():\n    return 1\nline5\n",
+        )
+        .unwrap();
+        let res = exec_read_and_patch(
+            &json!({"path": "app.py", "old_str": "    return 1", "new_str": "    return 42"}),
+            dir.path(),
+        )
+        .await;
+        assert!(res.get("error").is_none(), "got {res:?}");
+        let out = res["result"].as_str().unwrap();
+        assert!(out.contains("Read and patched app.py at line 4"), "got {out:?}");
+        assert!(out.contains("   4│     return 42"), "must show edited line in post-edit window: {out:?}");
+        assert!(out.contains("   3│ def run():"), "must show surrounding context: {out:?}");
+        assert!(!out.contains("AKIA1234567890123456"), "must redact secrets in post-edit window: {out:?}");
+        assert!(out.contains("[REDACTED:aws_key]"), "got {out:?}");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_handles_unique_indentation_shift_and_refuses_ambiguous_or_mixed_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("nested.py");
+        std::fs::write(
+            &f,
+            "class A:\n    def f(self, x):\n        if x > 0:\n            return x + 1\n        return 0\n",
+        )
+        .unwrap();
+        // Model under-indents by 4 spaces (4/8 instead of 8/12) — unique block must shift cleanly.
+        let res = exec_read_and_patch(
+            &json!({
+                "path": "nested.py",
+                "old_str": "    if x > 0:\n        return x + 1",
+                "new_str": "    if x > 0:\n        return x * 2"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res.get("error").is_none(), "expected unique indent-shift match: {res:?}");
+        assert!(
+            res["result"].as_str().unwrap().contains("matched ignoring indentation shift"),
+            "got {res:?}"
+        );
+        let after = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            after.contains("        if x > 0:\n            return x * 2\n"),
+            "new_str must preserve file's 8/12 indentation: {after:?}"
+        );
+
+        // Ambiguous shifted block must be rejected.
+        let amb = dir.path().join("amb.py");
+        std::fs::write(&amb, "    if ok:\n        run()\n        if ok:\n            run()\n").unwrap();
+        let res_amb = exec_read_and_patch(
+            &json!({
+                "path": "amb.py",
+                "old_str": "if ok:\n    run()",
+                "new_str": "if ok:\n    stop()"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res_amb.get("error").is_some(), "ambiguous indent shift must be rejected: {res_amb:?}");
+
+        // Mixed tabs vs spaces must NOT fuzzy-match.
+        let mk = dir.path().join("Makefile");
+        std::fs::write(&mk, "all:\n\techo hello\n\techo world\n").unwrap();
+        let res_tab = exec_read_and_patch(
+            &json!({
+                "path": "Makefile",
+                "old_str": "    echo hello\n    echo world",
+                "new_str": "    echo hi\n    echo world"
+            }),
+            dir.path(),
+        )
+        .await;
+        assert!(res_tab.get("error").is_some(), "mixed tab/space shift must be rejected: {res_tab:?}");
+    }
+
+    #[tokio::test]
+    async fn read_and_patch_reports_match_lines_and_mismatch_context_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("dup.py");
+        std::fs::write(&f, "def a():\n    x = 1\n\ndef b():\n    x = 1\n").unwrap();
+        let multi = exec_read_and_patch(
+            &json!({"path": "dup.py", "old_str": "    x = 1", "new_str": "    x = 2"}),
+            dir.path(),
+        )
+        .await;
+        let err = multi["error"].as_str().unwrap();
+        assert!(err.contains("lines 2, 5"), "multi-match error must report line numbers: {err:?}");
+
+        // Mismatch must include current numbered lines so model doesn't need an extra read_file.
+        let miss = exec_read_and_patch(
+            &json!({"path": "dup.py", "old_str": "def b():\n    x = 999", "new_str": "def b():\n    x = 2"}),
+            dir.path(),
+        )
+        .await;
+        let merr = miss["error"].as_str().unwrap();
+        assert!(merr.contains("   4│ def b():"), "mismatch must show surrounding numbered lines: {merr:?}");
+        assert!(merr.contains("   5│     x = 1"), "got {merr:?}");
+
+        // Identical no-op must show current line content.
+        let noop = exec_read_and_patch(
+            &json!({"path": "dup.py", "old_str": "def a():\n    x = 1", "new_str": "def a():\n    x = 1"}),
+            dir.path(),
+        )
+        .await;
+        let nerr = noop["error"].as_str().unwrap();
+        assert!(nerr.contains("Current content at line 1"), "got {nerr:?}");
     }
 }
