@@ -52,18 +52,16 @@ impl VerificationTargets {
     }
 
     pub fn prompt_block(&self) -> Option<String> {
-        if self.assets.is_empty() && self.commands.is_empty() {
+        let available = self.available_commands();
+        if self.assets.is_empty() && available.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(2);
         if !self.assets.is_empty() {
             parts.push(format!("verification assets: {}", self.assets.join(", ")));
         }
-        if !self.commands.is_empty() {
-            parts.push(format!(
-                "preferred commands: {}",
-                self.recommended_commands().join(" | ")
-            ));
+        if !available.is_empty() {
+            parts.push(format!("preferred commands: {}", available.join(" | ")));
         }
         Some(format!(
             "Project-native verification detected — {}. Prefer these over ad-hoc spot checks before declaring the task complete.",
@@ -180,8 +178,32 @@ fn collect_root(root: &Path, out: &mut Collector) {
                 normalize_command("python -m pytest"),
                 normalize_command("python3 -m pytest"),
                 normalize_command("uv run pytest"),
+                normalize_command("python -m unittest"),
+                normalize_command("python3 -m unittest"),
             ],
         );
+        // If `pytest` is not installed on `$PATH`, also expose Python's stdlib
+        // unittest runner so `available_commands()` and the pre-completion gate
+        // still work cleanly in minimal Python environments.
+        if which::which("pytest").is_err() {
+            let py = if which::which("python3").is_ok() {
+                "python3"
+            } else {
+                "python"
+            };
+            let display = if tests_dir.is_dir() {
+                format!("{py} -m unittest discover -s tests")
+            } else {
+                format!("{py} -m unittest discover")
+            };
+            out.add_command(
+                display,
+                vec![
+                    normalize_command("python3 -m unittest"),
+                    normalize_command("python -m unittest"),
+                ],
+            );
+        }
     }
 
     for rel in ["tests/test_outputs.py", "test_outputs.py"] {
@@ -356,12 +378,31 @@ fn display_path(path: &Path) -> String {
 fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-fn matches_any_command<'a>(
-    mut commands: impl Iterator<Item = &'a VerificationCommand>,
-    command: &str,
+fn matches_single_segment(
+    commands: &[&VerificationCommand],
+    segment: &str,
 ) -> bool {
-    let norm = normalize_command(command);
-    commands.any(|candidate| {
+    let mut norm = normalize_command(segment);
+    // Strip leading shell environment assignments (`RUST_BACKTRACE=1 cargo test`).
+    loop {
+        let Some(first) = norm.split_whitespace().next() else {
+            return false;
+        };
+        let is_env_assign = first
+            .split_once('=')
+            .is_some_and(|(k, _)| {
+                !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !k.as_bytes()[0].is_ascii_digit()
+            });
+        if is_env_assign {
+            norm = norm[first.len()..].trim_start().to_string();
+        } else {
+            break;
+        }
+    }
+    commands.iter().any(|candidate| {
         candidate.prefixes.iter().any(|prefix| {
             norm == *prefix
                 || norm
@@ -370,6 +411,27 @@ fn matches_any_command<'a>(
                     .unwrap_or(false)
         })
     })
+}
+
+fn matches_any_command<'a>(
+    commands: impl Iterator<Item = &'a VerificationCommand>,
+    command: &str,
+) -> bool {
+    let cmds: Vec<&'a VerificationCommand> = commands.collect();
+    if matches_single_segment(&cmds, command) {
+        return true;
+    }
+    // Also match compound shell commands such as `cd /app && pytest -q` or
+    // `cd work; python3 -m unittest discover -s tests 2>&1 | tail -20`.
+    for part in command.split([';', '\n']) {
+        for clause in part.split("&&") {
+            let head = clause.split('|').next().unwrap_or(clause).trim();
+            if !head.is_empty() && matches_single_segment(&cmds, head) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -598,5 +660,23 @@ mod tests {
             fake.available_commands().is_empty(),
             "missing test runner binary must be excluded from available_commands()"
         );
+        assert!(
+            fake.prompt_block().is_none(),
+            "unavailable commands must not be advertised in prompt_block()"
+        );
+    }
+
+    #[test]
+    fn matches_command_handles_cd_chains_pipes_env_vars_and_unittest() {
+        let dir = tmp_dir();
+        fs::write(dir.path().join("Cargo.toml"), "[package]\nname='x'\nversion='0.1.0'\n").unwrap();
+        fs::create_dir_all(dir.path().join("tests")).unwrap();
+        fs::write(dir.path().join("tests/test_math.py"), "import unittest\n").unwrap();
+        let targets = discover(dir.path());
+        assert!(targets.matches_command("cd /tmp/work && cargo test --quiet 2>&1 | tail -20"));
+        assert!(targets.matches_command("RUST_BACKTRACE=1 cargo test"));
+        assert!(targets.matches_command("cd /app && python3 -m unittest discover -s tests -v"));
+        assert!(targets.matches_command("python -m pytest -q"));
+        assert!(!targets.matches_command("cd /app && cargo testify"));
     }
 }

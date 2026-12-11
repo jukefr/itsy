@@ -87,18 +87,44 @@ impl BootstrapDetector {
         result
     }
 
-    /// Format for system prompt injection. Returns `""` if nothing found.
+    /// Format for system prompt injection. Returns `""` when disabled or when
+    /// the directory has neither a detected project manifest nor visible files.
     pub fn format_for_prompt(&self) -> String {
-        let Some(r) = self.detect() else { return String::new() };
-        let s = if r.summary.chars().count() > self.opts.max_chars {
-            let mut out: String =
-                r.summary.chars().take(self.opts.max_chars.saturating_sub(1)).collect();
-            out.push('…');
-            out
-        } else {
-            r.summary
-        };
-        format!("\n\nProject: {s}")
+        if self.opts.disable {
+            return String::new();
+        }
+        let proj = self.detect().map(|r| r.summary);
+        let layout = scan_workspace_layout(&self.opts.workdir);
+        if proj.is_none() && layout.is_none() {
+            return String::new();
+        }
+        let mut out = String::new();
+        if let Some(summary) = proj {
+            let s = if summary.chars().count() > self.opts.max_chars {
+                let mut t: String =
+                    summary.chars().take(self.opts.max_chars.saturating_sub(1)).collect();
+                t.push('…');
+                t
+            } else {
+                summary
+            };
+            out.push_str(&format!("\n\nProject: {s}"));
+        }
+        if let Some(files) = layout {
+            let prefix = if out.is_empty() { "\n\n" } else { "\n" };
+            let remaining = self.opts.max_chars.saturating_sub(out.chars().count());
+            if remaining > 24 {
+                let capped = if files.chars().count() > remaining {
+                    let mut t: String = files.chars().take(remaining.saturating_sub(1)).collect();
+                    t.push('…');
+                    t
+                } else {
+                    files
+                };
+                out.push_str(&format!("{prefix}Workspace: {capped}"));
+            }
+        }
+        out
     }
 
     pub fn invalidate(&self) {
@@ -157,11 +183,107 @@ fn scan(cwd: &Path) -> Option<BootstrapResult> {
         parts.test = Some(format!("{gradlew} test"));
     } else if exists(cwd, "Gemfile") {
         scan_ruby(cwd, &mut parts);
+    } else if exists(cwd, "CMakeLists.txt") {
+        parts.runtime = Some("C/C++".into());
+        parts.pm = Some("cmake".into());
+        parts.build = Some("cmake --build build".into());
+    } else if exists(cwd, "Makefile") || exists(cwd, "makefile") || exists(cwd, "GNUmakefile") {
+        parts.runtime = Some("C/C++".into());
+        parts.pm = Some("make".into());
+        parts.build = Some("make".into());
     }
 
     parts.runtime.as_ref()?;
     let summary = compose(&parts);
     Some(BootstrapResult { summary, parts })
+}
+
+const SKIP_LAYOUT_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+];
+
+/// Produce a compact static 1-line workspace file overview for `cwd` (similar
+/// to LangChain's LocalContextMiddleware) so the model does not waste Turn 1
+/// running `find` / `ls` just to see what files exist in the working directory.
+/// Returns `None` for empty directories.
+fn scan_workspace_layout(cwd: &Path) -> Option<String> {
+    let Ok(rd) = fs::read_dir(cwd) else {
+        return None;
+    };
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    for entry in rd.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || SKIP_LAYOUT_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        entries.push((is_dir, name));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    // Sort directories last or alphabetically by name for deterministic KV-cache prefix.
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    let total = entries.len();
+    let expand_shallow = total <= 6;
+    const MAX_TOP: usize = 16;
+    const MAX_LAYOUT_CHARS: usize = 260;
+
+    let mut shown: Vec<String> = Vec::new();
+    for (is_dir, name) in entries.into_iter().take(MAX_TOP) {
+        if is_dir && expand_shallow {
+            let mut kids: Vec<String> = fs::read_dir(cwd.join(&name))
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let kn = e.file_name().to_string_lossy().into_owned();
+                    if kn.starts_with('.') || SKIP_LAYOUT_DIRS.contains(&kn.as_str()) {
+                        return None;
+                    }
+                    let kdir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                    Some(if kdir { format!("{kn}/") } else { kn })
+                })
+                .collect();
+            kids.sort();
+            if kids.is_empty() {
+                shown.push(format!("{name}/"));
+            } else {
+                let extra = kids.len().saturating_sub(4);
+                let head: Vec<String> = kids.into_iter().take(4).collect();
+                if extra > 0 {
+                    shown.push(format!("{name}/ ({}, +{extra})", head.join(", ")));
+                } else {
+                    shown.push(format!("{name}/ ({})", head.join(", ")));
+                }
+            }
+        } else if is_dir {
+            shown.push(format!("{name}/"));
+        } else {
+            shown.push(name);
+        }
+    }
+    if total > MAX_TOP {
+        shown.push(format!("+{} more", total - MAX_TOP));
+    }
+    let joined = shown.join(", ");
+    if joined.chars().count() > MAX_LAYOUT_CHARS {
+        let prefix: String = joined.chars().take(MAX_LAYOUT_CHARS - 1).collect();
+        Some(format!("{prefix}…"))
+    } else {
+        Some(joined)
+    }
 }
 
 fn scan_node(cwd: &Path, parts: &mut BootstrapParts) {
@@ -635,5 +757,33 @@ mod tests {
         .unwrap();
         let res2 = scan(dir2.path()).unwrap();
         assert_eq!(res2.parts.entry.as_deref(), Some("src/lib.rs"));
+    }
+
+    #[test]
+    fn bootstrap_context_surfaces_workspace_files_even_without_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}\n").unwrap();
+        std::fs::write(dir.path().join("loader.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/pricing.py"), "pass\n").unwrap();
+        // Hidden/ignored dirs must never pollute the layout.
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("__pycache__")).unwrap();
+
+        let ctx = bootstrap_context(dir.path());
+        assert!(ctx.contains("Workspace:"), "expected Workspace layout; got {ctx:?}");
+        assert!(ctx.contains("config.json"), "got {ctx:?}");
+        assert!(ctx.contains("loader.py"), "got {ctx:?}");
+        assert!(ctx.contains("pkg/ (pricing.py)"), "expected shallow dir expansion; got {ctx:?}");
+        assert!(!ctx.contains(".git") && !ctx.contains("__pycache__"), "got {ctx:?}");
+    }
+
+    #[test]
+    fn bootstrap_context_detects_makefile_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "test:\n\techo ok\n").unwrap();
+        let ctx = bootstrap_context(dir.path());
+        assert!(ctx.contains("Project: C/C++ (make)"), "got {ctx:?}");
+        assert!(ctx.contains("Workspace: Makefile"), "got {ctx:?}");
     }
 }
