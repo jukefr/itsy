@@ -1,0 +1,359 @@
+  Connected: http://host.containers.internal:40303/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.17[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:40303/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -la /app/ && wc -l /app/data.txt && head -5 /app/data.txt[0m [90m11ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "import mteb; print(mteb.__version__)" 2>&1 | head -5[0m [90m5055ms[0m
+  [90m[tokens] completion=138 thinking~15 (62chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb, os
+print(os.path.dirname(mteb.__file__))
+" 2>&1; pip show mteb 2>/dev/null | head -3[0m [90m3885ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+names = [n for n in dir(mteb) if 'bge' in n.lower()]
+print(names)
+" 2>&1 | head -20[0m [90m3540ms[0m
+  [90m[tokens] completion=174 thinking~23 (95chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb, inspect
+print([a for a in dir(mteb) if 'model' in a.lower()])
+" 2>&1 | head -20[0m [90m3579ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+print(mteb.__file__)
+import re
+src = open('/usr/local/lib/python3.10/site-packages/mteb/__init__.py').read()
+print(src[:3000])
+" 2>&1 | head -60[0m [90m3541ms[0m
+  [90m[tokens] completion=148 thinking~14 (57chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+m = mteb.get_model('BGE_SMALL_ZH_V1_5')
+print(m)
+" 2>&1 | tail -20[0m [90m3914ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+for mm in mteb.get_model_metas():
+    if 'bge' in mm.name.lower():
+        print(mm.name)
+" 2>&1 | head -30[0m [90m3540ms[0m
+  [90m[tokens] completion=156 thinking~23 (93chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls ~/.cache/huggingface/hub 2>/dev/null; ls /root/.cache/huggingface 2>/dev/null; echo "---"; ls /root/.cache/huggingface/hub/models--BAAI--bge-small-zh-v1.5 2>/dev/null[0m [90m3ms[0m
+  [31m✗[0m Exit code 2
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mtimeout 10 python -c "import urllib.request; print(urllib.request.urlopen('https://huggingface.co', timeout=8).status)" 2>&1 | tail -3[0m [90m62ms[0m
+  [90m[tokens] completion=73 thinking~13 (53chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -R /root/.cache/huggingface/hub 2>/dev/null | head -40; echo "---"; cat /root/.cache/huggingface/hub/version.txt 2>/dev/null[0m [90m3ms[0m
+  [90m[tokens] completion=263 thinking~180 (720chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+mm = mteb.get_model_meta('BGE_SMALL_ZH_V1_5')
+print(mm.name, mm.revision)
+print(mm.model_type)
+" 2>&1 | tail -10[0m [90m3738ms[0m
+  [90m[tokens] completion=113 thinking~23 (93chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+mm = mteb.get_model_meta('BGE_SMALL_ZH_V1_5')
+print(mm.name)
+print(mm.revision)
+print(mm.model_type)
+print(mm.model_name)
+print(mm.model_revision)
+print(mm.model_name_or_path)
+" 2>&1 | tail -10[0m [90m3765ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+mm = mteb.get_model_meta('BGE_SMALL_ZH_V1_5')
+print(mm.__dict__)
+" 2>&1 | tail -20[0m [90m3710ms[0m
+  [90m[tokens] completion=259 thinking~91 (366chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -maxdepth 6 -iname "*bge*" -not -path "*/site-packages/*" 2>/dev/null | head -20; echo "---"; find /root/.cache -maxdepth 4 -type d 2>/dev/null | head -20[0m [90m113ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+mm = mteb.get_model_meta('BAAI/bge-small-zh-v1.5')
+print(mm.__dict__)
+" 2>&1 | tail -25[0m [90m3568ms[0m
+  [90m[tokens] completion=155 thinking~20 (83chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 900 python -c "
+import mteb
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+print('loaded', type(model), model)
+" 2>&1 | tail -15[0m [90m7033ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) @ np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m4278ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='BAAI/bge-small-zh-v1.5', batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) @ np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m4268ms[0m
+  [90m[tokens] completion=75 thinking~42 (168chars)[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /usr/local/lib/python3.10/site-packages/mteb/models/sentence_transformer_wrapper… [90m2ms[0m
+  [90m[tokens] completion=85 thinking~14 (57chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = [t for t in mteb.get_tasks() if 'bge' in t.lower()]
+print(tasks[:10])
+" 2>&1 | tail -5[0m [90m3704ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = [t for t in mteb.get_tasks() if 'bge' in str(t).lower()]
+print(tasks[:10])
+" 2>&1 | tail -5[0m [90m3985ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+print(len(tasks))
+print([t for t in tasks if 'Retrieval' in str(t)][:10])
+" 2>&1 | tail -5[0m [90m3838ms[0m
+  [90m[tokens] completion=159 thinking~81 (327chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mgrep -rn "BGE_SMALL_ZH_V1_5" /usr/local/lib/python3.10/site-packages/mteb/models/ | head -5[0m [90m8ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mgrep -rln "bge-small-zh" /usr/local/lib/python3.10/site-packages/mteb/ | head -5[0m [90m45ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mgrep -n "BGE_SMALL_ZH_V1_5\|bge-small-zh-v1.5" /usr/local/lib/python3.10/site-packages/mteb/models/bge_models.py | head -10[0m [90m2ms[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /usr/local/lib/python3.10/site-packages/mteb/models/bge_models.py (808 lines) [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mgrep -n "model_prompts_zh" -A 10 /usr/local/lib/python3.10/site-packages/mteb/models/bge_models.py | head -20[0m [90m2ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type='query', batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) @ np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m4381ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) @ np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m6027ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) * np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m6858ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+print('shape', emb.shape, emb.dtype)
+import numpy as np
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) * np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m5600ms[0m
+
+  [33m⚠ stuck — same response 3× in a row, injecting recovery directive (1/3)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+import numpy as np
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1) * np.linalg.norm(emb, axis=0))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m5862ms[0m
+  [90m[tokens] completion=311 thinking~53 (215chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+import numpy as np
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) * np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m5768ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+import mteb
+from mteb.encoder_interface import PromptType
+import numpy as np
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+cos = (emb @ emb.T) / (np.linalg.norm(emb, axis=1, keepdims=True) * np.linalg.norm(emb, axis=0, keepdims=True))
+np.save('/tmp/cos.npy', cos)
+for i in range(len(texts)):
+    idx = np.argsort(cos[i])[-6:][::-1]
+    print(i, texts[i][:60], '->', [(int(idx[k]), round(float(cos[i,idx[k]]),4)) for k in range(6)])
+" 2>&1 | tail -40[0m [90m5830ms[0m
+  [90m[tokens] completion=293 thinking~18 (74chars)[0m
+  [36m⚙[0m [36mwrite_file[0m 
+  [32m✓[0m Created [1m/app/compute.py[0m (26 lines) [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python compute.py 2>&1 | tail -40[0m [90m5771ms[0m
+  [90m[tokens] completion=220 thinking~37 (149chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+import mteb
+from mteb.encoder_interface import PromptType
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('/app/data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+print(type(emb))
+print(emb.shape, emb.dtype)
+print((emb @ emb.T).shape)
+print(np.linalg.norm(emb, axis=1, keepdims=True).shape)
+print(np.linalg.norm(emb, axis=0, keepdims=True).shape)
+"[0m [90m5788ms[0m
+  [90m[tokens] completion=629 thinking~318 (1273chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+print(np.__version__)
+import mteb
+from mteb.encoder_interface import PromptType
+model = mteb.get_model('BAAI/bge-small-zh-v1.5')
+texts = [l.rstrip('\n') for l in open('/app/data.txt') if l.strip()]
+emb = model.encode(texts, task_name='STSBenchmark', prompt_type=PromptType.query, batch_size=8, show_progress_bar=False)
+a = np.linalg.norm(emb, axis=1, keepdims=True)
+b = np.linalg.norm(emb, axis=0, keepdims=True)
+print(a.shape, b.shape)
+print((emb @ emb.T).shape)
+"[0m [90m5671ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+print(np.linalg.norm(np.random.rand(3,4), axis=1, keepdims=True).shape)
+print(np.linalg.norm(np.random.rand(3,4), axis=0, keepdims=True).shape)
+"[0m [90m129ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+emb = np.random.rand(3,4).astype(np.float32)
+a = np.linalg.norm(emb, axis=1, keepdims=True)
+b = np.linalg.norm(emb, axis=0, keepdims=True)
+print(a.shape, b.shape)
+print((emb @ emb.T).shape)
+print((emb @ emb.T) / (a * b).shape)
+"[0m [90m187ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+emb = np.random.rand(3,4).astype(np.float32)
+a = np.linalg.norm(emb, axis=1, keepdims=True)
+b = np.linalg.norm(emb, axis=0, keepdims=True)
+print(a.shape, b.shape)
+print((emb @ emb.T) / (a[:,None] * b[None,:]).shape)
+"[0m [90m108ms[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/compute.py:15 [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python compute.py 2>&1 | tail -40[0m [90m5698ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 600 python -c "
+import numpy as np
+emb = np.random.rand(3,4).astype(np.float32)
+a = np.linalg.norm(emb, axis=1, keepdims=True)
+b = np.linalg.norm(emb, axis=0, keepdims=True)
+print(a.shape, b.shape)
+print((a[:,None] * b[None,:]).shape)
+"[0m [90m138ms[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/compute.py:15 [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python compute.py 2>&1 | tail -40[0m [90m5764ms[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/compute.py:15 [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python compute.py 2>&1 | tail -40[0m [90m5740ms[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/compute.py:15 [90m0ms[0m
+  [36m⚙[0m [36mbash[0m 
+[itsy-bench] trial timed out after 240s

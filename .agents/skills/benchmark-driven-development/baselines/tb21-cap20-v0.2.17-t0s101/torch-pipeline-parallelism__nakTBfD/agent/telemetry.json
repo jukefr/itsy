@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "trial_id": "torch-pipeline-parallelism__nakTBfD",
+  "task": "torch-pipeline-parallelism",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 2,
+    "errors": 0,
+    "total": 4,
+    "ratio": 0.5
+  },
+  "partial_score": 0.5,
+  "timing_s": {
+    "env_setup": 1.234,
+    "agent": 240.186,
+    "verifier": 86.855
+  },
+  "llm": {
+    "calls": 24,
+    "retry_calls": 5,
+    "prompt_tokens": 103980,
+    "cached_tokens": 92750,
+    "uncached_prompt_tokens": 11230,
+    "completion_tokens": 9770,
+    "peak_prompt_tokens": 12646,
+    "call1_prompt_tokens": 2223,
+    "kv_cache_hit_rate": 0.892,
+    "kv_cache_steady_hit_rate": 0.9018,
+    "kv_cache_drops": 0,
+    "prefill_ms": 4303.0,
+    "decode_ms": 99233.0,
+    "tool_and_overhead_ms": 136650.0
+  },
+  "tools": {
+    "calls": 25,
+    "mix": {
+      "bash": 20,
+      "write_file": 2,
+      "read_and_patch": 2,
+      "read_file": 1
+    },
+    "errors": 1,
+    "non_zero_exits": 1,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 7,
+    "by_type": {
+      "thinking_budget_overflow": 3,
+      "thinking_degen_loop": 3,
+      "thinking_cooldown": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

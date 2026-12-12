@@ -1,0 +1,47 @@
+{
+  "label": "tb21-cap20-v0.2.17-t0s101",
+  "summary": {
+    "n_trials": 20,
+    "n_passed": 3,
+    "pass_rate": 0.15,
+    "mean_partial_score": 0.4143,
+    "n_errored": 0,
+    "n_timed_out": 13,
+    "total_agent_s": 3994.7,
+    "avg_agent_s": 199.74,
+    "n_with_llm_telemetry": 20,
+    "total_llm_calls": 787,
+    "total_retry_calls": 41,
+    "total_prompt_tokens": 8606362,
+    "total_cached_tokens": 8178118,
+    "total_uncached_prompt_tokens": 428244,
+    "total_completion_tokens": 205639,
+    "kv_cache_hit_rate": 0.9502,
+    "kv_cache_steady_hit_rate": 0.9458,
+    "total_kv_drops": 7,
+    "total_prefill_ms": 183194.0,
+    "total_decode_ms": 2368507.0,
+    "total_tool_overhead_ms": 1443004.0,
+    "total_tool_calls": 830,
+    "total_tool_errors": 30,
+    "total_non_zero_exits": 124,
+    "total_command_thrash": 30,
+    "tool_mix": {
+      "bash": 652,
+      "read_and_patch": 94,
+      "read_file": 58,
+      "write_file": 26
+    },
+    "total_warnings": 82,
+    "warnings_by_type": {
+      "thinking_degen_loop": 30,
+      "stuck_recovery": 15,
+      "trial_timeout": 13,
+      "workspace_progress_nudge": 10,
+      "thinking_budget_overflow": 10,
+      "thinking_cooldown": 6,
+      "cycle_blocked": 3,
+      "bash_stagnation": 1
+    }
+  }
+}

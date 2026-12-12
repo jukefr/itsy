@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "trial_id": "openssl-selfsigned-cert__HogootE",
+  "task": "openssl-selfsigned-cert",
+  "dataset": "tb21-systems-security",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 5,
+    "failed": 1,
+    "errors": 0,
+    "total": 6,
+    "ratio": 0.8333
+  },
+  "partial_score": 0.8333,
+  "timing_s": {
+    "env_setup": 0.891,
+    "agent": 152.805,
+    "verifier": 7.247
+  },
+  "llm": {
+    "calls": 48,
+    "retry_calls": 1,
+    "prompt_tokens": 489489,
+    "cached_tokens": 472553,
+    "uncached_prompt_tokens": 16936,
+    "completion_tokens": 11076,
+    "peak_prompt_tokens": 17249,
+    "call1_prompt_tokens": 2129,
+    "kv_cache_hit_rate": 0.9654,
+    "kv_cache_steady_hit_rate": 0.9676,
+    "kv_cache_drops": 0,
+    "prefill_ms": 8693.0,
+    "decode_ms": 129228.0,
+    "tool_and_overhead_ms": 14884.0
+  },
+  "tools": {
+    "calls": 44,
+    "mix": {
+      "bash": 27,
+      "write_file": 2,
+      "read_and_patch": 14,
+      "read_file": 1
+    },
+    "errors": 3,
+    "non_zero_exits": 19,
+    "command_thrash": 4
+  },
+  "warnings": {
+    "total": 5,
+    "by_type": {
+      "thinking_degen_loop": 1,
+      "cycle_blocked": 1,
+      "stuck_recovery": 2,
+      "workspace_progress_nudge": 1
+    }
+  },
+  "timed_out": false
+}

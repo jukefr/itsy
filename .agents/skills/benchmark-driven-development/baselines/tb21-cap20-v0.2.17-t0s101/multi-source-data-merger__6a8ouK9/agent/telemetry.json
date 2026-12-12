@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "trial_id": "multi-source-data-merger__6a8ouK9",
+  "task": "multi-source-data-merger",
+  "dataset": "tb21-file-recovery",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 1,
+    "failed": 2,
+    "errors": 0,
+    "total": 3,
+    "ratio": 0.3333
+  },
+  "partial_score": 0.3333,
+  "timing_s": {
+    "env_setup": 1.324,
+    "agent": 240.185,
+    "verifier": 9.394
+  },
+  "llm": {
+    "calls": 49,
+    "retry_calls": 0,
+    "prompt_tokens": 617933,
+    "cached_tokens": 579019,
+    "uncached_prompt_tokens": 38914,
+    "completion_tokens": 17651,
+    "peak_prompt_tokens": 20555,
+    "call1_prompt_tokens": 2288,
+    "kv_cache_hit_rate": 0.937,
+    "kv_cache_steady_hit_rate": 0.9389,
+    "kv_cache_drops": 1,
+    "prefill_ms": 15418.0,
+    "decode_ms": 214820.0,
+    "tool_and_overhead_ms": 9947.0
+  },
+  "tools": {
+    "calls": 49,
+    "mix": {
+      "bash": 16,
+      "read_file": 11,
+      "write_file": 5,
+      "read_and_patch": 17
+    },
+    "errors": 8,
+    "non_zero_exits": 10,
+    "command_thrash": 2
+  },
+  "warnings": {
+    "total": 1,
+    "by_type": {
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

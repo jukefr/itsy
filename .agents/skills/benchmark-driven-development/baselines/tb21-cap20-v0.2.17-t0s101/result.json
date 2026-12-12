@@ -1,0 +1,114 @@
+{
+    "schema_version": 1,
+    "id": "814efe64-037c-443a-b65d-95366df3194a",
+    "started_at": "2026-12-12T03:20:19.486272",
+    "updated_at": "2026-12-12T04:37:17.827010",
+    "finished_at": "2026-12-12T04:37:17.827010",
+    "n_total_trials": 20,
+    "stats": {
+        "n_completed_trials": 20,
+        "n_errored_trials": 0,
+        "n_running_trials": 0,
+        "n_pending_trials": 0,
+        "n_cancelled_trials": 0,
+        "n_retries": 0,
+        "evals": {
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-code-debug": {
+                "n_trials": 6,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "pypi-server__hYBup39",
+                            "torch-pipeline-parallelism__nakTBfD",
+                            "cancel-async-tasks__4xus64m",
+                            "prove-plus-comm__bwDtaxZ",
+                            "build-pmars__cWrfmQ2",
+                            "headless-terminal__qnRz4SN"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-systems-security": {
+                "n_trials": 6,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.3333333333333333
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "openssl-selfsigned-cert__HogootE",
+                            "sanitize-git-repo__UpuvYF3",
+                            "largest-eigenval__zn6KovA",
+                            "constraints-scheduling__5n85NPm"
+                        ],
+                        "1.0": [
+                            "sqlite-with-gcov__bjxgCUC",
+                            "fix-code-vulnerability__GnDxExL"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-file-recovery": {
+                "n_trials": 4,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "log-summary-date-ranges__okfQjsx",
+                            "extract-elf__TTMeorp",
+                            "financial-document-processor__m8yVRkm",
+                            "multi-source-data-merger__6a8ouK9"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-data-science": {
+                "n_trials": 4,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.25
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "mteb-retrieve__4d75FTP",
+                            "pytorch-model-cli__N9KivTc",
+                            "portfolio-optimization__CEb9rnJ"
+                        ],
+                        "1.0": [
+                            "modernize-scientific-stack__gCo55Xb"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}

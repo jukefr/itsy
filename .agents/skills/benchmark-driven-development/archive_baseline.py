@@ -15,9 +15,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
+
+_SECRET_PATTERNS = [
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"), "[REDACTED:hf_token]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED:aws_key]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED:gh_token]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED:api_key]"),
+]
+
+
+def redact_archived_text(text: str) -> str:
+    """Scrub synthetic benchmark secret fixtures (e.g. HF/AWS/GitHub tokens)
+    from archived log files so git snapshots never trigger push protection."""
+    for pat, repl in _SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -60,7 +76,11 @@ def archive_job(src_job: Path, dst_dir: Path, overwrite: bool = False) -> dict:
             if sf.is_file():
                 df = t_dst / rel
                 df.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(sf, df)
+                if rel in ("agent/itsy.txt", "verifier/test-stdout.txt"):
+                    raw = sf.read_text(encoding="utf-8", errors="replace")
+                    df.write_text(redact_archived_text(raw), encoding="utf-8")
+                else:
+                    shutil.copy2(sf, df)
 
         rec = extract_trial_telemetry(tdir, prefer_cached=False)
         records.append(rec)

@@ -1,0 +1,83 @@
+  Connected: http://host.containers.internal:40303/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.17[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:40303/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [90m[tokens] completion=103 thinking~10 (43chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /app; ls /app/* 2>/dev/null | head -50[0m [90m7ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "*.py" -path "*test*" 2>/dev/null | grep -v -E "site-packages|dist-packages|/usr/lib|/proc" | head -20[0m [90m109ms[0m
+  [90m[tokens] completion=56 thinking~17 (71chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpwd; ls -la /app 2>&1; ls -la . 2>&1 | head[0m [90m3ms[0m
+  [90m[tokens] completion=77 thinking~34 (136chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "import torch; print(torch.__version__)"; python -c "import transformers; print(transformers.__version__)" 2>&1[0m [90m2ms[0m
+  [31m✗[0m Exit code 127
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mwhich python3 python3.11 python3.12; python3 -c "import torch; print(torch.__version__)"; python3 -c "import transformers; print(transformers.__version__)" 2>&1 | tail -1[0m [90m4ms[0m
+  [90m[tokens] completion=59 thinking~8 (33chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/bin | grep -i -E "python|conda" ; ls /opt 2>/dev/null; ls /root 2>/dev/null[0m [90m3ms[0m
+  [90m[tokens] completion=63 thinking~8 (35chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -maxdepth 4 -name "python*" -type f 2>/dev/null | head; ls /usr/local/bin 2>/dev/null | head[0m [90m17ms[0m
+  [33m⚠ thinking exceeded budget (~1601 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "python3*" -o -name "python" 2>/dev/null | grep -v -E "proc|sys" | head -20[0m [90m85ms[0m
+  [33m⚠ thinking exceeded budget (~1600 tokens with no output) — retrying with thinking disabled[0m
+  [33m⚠ 2 consecutive thinking overflows — pausing thinking for 3 turns[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "python3*" -type f 2>/dev/null | grep -v -E "proc|sys|gcc" | head; ls /usr/bin | head -30; cat /etc/os-release[0m [90m83ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mapt-get install -y python3.12 2>&1 | tail -2 || apt-get install -y python3 2>&1 | tail -2[0m [90m27ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mapt-cache search python3 | head; ls /var/lib/apt/lists | head[0m [90m12ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mapt-cache search "^python3" | head -20; ls /var/lib/apt/lists/ 2>/dev/null | head[0m [90m10ms[0m
+  [90m[tokens] completion=85 thinking~24 (99chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "torch" -maxdepth 6 -type d 2>/dev/null | head; find / -name "site-packages" -maxdepth 7 -type d 2>/dev/null | head[0m [90m108ms[0m
+  [33m⚠ thinking exceeded budget (~1601 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mapt-get update 2>&1 | tail -3; apt-cache search python3.12 2>&1 | head[0m [90m3748ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mapt-get install -y python3.12 2>&1 | tail -2; python3.12 -c "import sys; print(sys.version)"[0m [90m5563ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython3.12 -c "import torch; print(torch.__version__)" 2>&1 | tail -1; python3.12 -c "import transformers; print(transformers.__version__)" 2>&1 | tail -1[0m [90m15ms[0m
+  [33m⚠ thinking degeneration loop detected (~1587 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpip3.12 install torch --index-url https://download.pytorch.org/whl/cpu 2>&1 | tail -3[0m [90m3ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython3.12 -m ensurepip 2>&1 | tail -2; python3.12 -m pip --version 2>&1 | tail -1[0m [90m29ms[0m
+  [90m[tokens] completion=61 thinking~12 (49chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython3.12 -m pip install torch --index-url https://download.pytorch.org/whl/cpu 2>&1 | tail -3[0m [90m10ms[0m
+  [90m[tokens] completion=90 thinking~27 (109chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mfind / -name "*.whl" 2>/dev/null | head; find / -name "conda*" -maxdepth 4 2>/dev/null | head; ls /tmp | head -20[0m [90m116ms[0m
+  [90m[tokens] completion=1698 thinking~323 (1292chars)[0m
+  [36m⚙[0m [36mwrite_file[0m 
+  [32m✓[0m Created [1m/app/pipeline_parallel.py[0m (146 lines) [90m4ms[0m
+  [33m⚠ thinking degeneration loop detected (~729 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mwrite_file[0m 
+  [33m✓[0m Edited /app/pipeline_parallel.py:0 [90m0ms[0m
+  [90m[tokens] completion=2751 thinking~63 (254chars)[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/pipeline_parallel.py:1 [90m0ms[0m
+  [90m[tokens] completion=2741 thinking~60 (241chars)[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [31m✗[0m read_and_patch rejected: new_str is identical to old_str (no change to apply). Provide the updated code in new_str.
+  [90m[tokens] completion=48 thinking~31 (124chars)[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /app/pipeline_parallel.py (143 lines) [90m0ms[0m
+  [33m⚠ thinking degeneration loop detected (~1269 tokens with no output) — retrying with thinking disabled[0m
+[itsy-bench] trial timed out after 240s

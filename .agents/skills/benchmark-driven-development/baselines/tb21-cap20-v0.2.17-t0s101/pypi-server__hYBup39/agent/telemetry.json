@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "trial_id": "pypi-server__hYBup39",
+  "task": "pypi-server",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 0,
+    "failed": 1,
+    "errors": 0,
+    "total": 1,
+    "ratio": 0.0
+  },
+  "partial_score": 0.0,
+  "timing_s": {
+    "env_setup": 0.845,
+    "agent": 240.175,
+    "verifier": 13.066
+  },
+  "llm": {
+    "calls": 87,
+    "retry_calls": 0,
+    "prompt_tokens": 1121102,
+    "cached_tokens": 1081192,
+    "uncached_prompt_tokens": 39910,
+    "completion_tokens": 11538,
+    "peak_prompt_tokens": 20032,
+    "call1_prompt_tokens": 2009,
+    "kv_cache_hit_rate": 0.9644,
+    "kv_cache_steady_hit_rate": 0.9661,
+    "kv_cache_drops": 1,
+    "prefill_ms": 18403.0,
+    "decode_ms": 141165.0,
+    "tool_and_overhead_ms": 80607.0
+  },
+  "tools": {
+    "calls": 86,
+    "mix": {
+      "bash": 73,
+      "write_file": 3,
+      "read_file": 4,
+      "read_and_patch": 6
+    },
+    "errors": 2,
+    "non_zero_exits": 23,
+    "command_thrash": 4
+  },
+  "warnings": {
+    "total": 5,
+    "by_type": {
+      "cycle_blocked": 1,
+      "stuck_recovery": 2,
+      "workspace_progress_nudge": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

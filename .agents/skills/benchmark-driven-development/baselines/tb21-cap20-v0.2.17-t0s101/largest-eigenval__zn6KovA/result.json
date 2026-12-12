@@ -1,0 +1,145 @@
+{
+    "schema_version": 1,
+    "id": "89bd34c8-ec03-4868-9cd2-e46e7256a761",
+    "task_name": "terminal-bench/largest-eigenval",
+    "trial_name": "largest-eigenval__zn6KovA",
+    "trial_uri": "file:///home/user/Projects/tools/itsy/jobs/tb21-cap20-v0.2.17-t0s101/largest-eigenval__zn6KovA",
+    "task_id": {
+        "org": "terminal-bench",
+        "name": "largest-eigenval",
+        "ref": "sha256:1b6f17c344d23e97435ba3fa93400d141f6bb7763ed2014fab418830983791b3"
+    },
+    "source": "NovitaAI/tb21-systems-security",
+    "task_checksum": "40a3fe4b82d167abbf65fe4a3d86be67c1f06ed141b5cf7662b6b2391dc06313",
+    "config": {
+        "schema_version": 1,
+        "task": {
+            "path": null,
+            "git_url": null,
+            "git_commit_id": null,
+            "name": "terminal-bench/largest-eigenval",
+            "ref": "sha256:1b6f17c344d23e97435ba3fa93400d141f6bb7763ed2014fab418830983791b3",
+            "overwrite": false,
+            "download_dir": null,
+            "source": "NovitaAI/tb21-systems-security"
+        },
+        "trial_name": "largest-eigenval__zn6KovA",
+        "trials_dir": "/home/user/Projects/tools/itsy/jobs/tb21-cap20-v0.2.17-t0s101",
+        "install_only": false,
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "itsy_agent:ItsyAgent",
+            "import_path": null,
+            "model_name": "mimo-v2.6:latest",
+            "base_url": null,
+            "model_api_key_name": null,
+            "model_api_format": null,
+            "skip_model_parsing": false,
+            "n_concurrent": null,
+            "concurrency_group": null,
+            "skills": [],
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "resume_trajectory": false,
+            "load_trajectory": null,
+            "extra_allowed_hosts": [],
+            "kwargs": {},
+            "mcp_servers": []
+        },
+        "user_agent": null,
+        "environment": {
+            "type": "podman",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "stream": false,
+            "record": false,
+            "cpu_enforcement_policy": "auto",
+            "memory_enforcement_policy": "auto",
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "override_tpu": null,
+            "mounts": null,
+            "extra_docker_compose": [],
+            "kwargs": {},
+            "extra_allowed_hosts": []
+        },
+        "verifier": {
+            "override_timeout_sec": null,
+            "max_timeout_sec": null,
+            "disable": false
+        },
+        "override_error_policy": {},
+        "artifacts": [],
+        "extra_instruction_paths": [],
+        "extra_instructions": [],
+        "job_id": "814efe64-037c-443a-b65d-95366df3194a",
+        "source_trial": null
+    },
+    "agent_info": {
+        "name": "itsy",
+        "version": "0.2.17",
+        "model_info": {
+            "name": "mimo-v2.6:latest",
+            "provider": null
+        }
+    },
+    "agent_result": {
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null,
+        "model_usage": null,
+        "rollout_details": null,
+        "metadata": {
+            "itsy_telemetry": {
+                "llm_calls": 36,
+                "prompt_tokens": 401552,
+                "cached_tokens": 385649,
+                "uncached_prompt_tokens": 15903,
+                "completion_tokens": 11287,
+                "kv_cache_hit_rate": 0.9604,
+                "kv_cache_steady_hit_rate": 0.9627,
+                "kv_cache_drops": 0,
+                "prefill_ms": 6466.0,
+                "decode_ms": 118728.0,
+                "tool_calls": 46,
+                "warnings": 9
+            }
+        }
+    },
+    "verifier_result": {
+        "rewards": {
+            "reward": 0.0
+        }
+    },
+    "verifier_environment_mode": "shared",
+    "exception_info": null,
+    "started_at": "2026-12-12T02:51:14.963755Z",
+    "finished_at": "2026-12-12T02:55:30.004501Z",
+    "environment_setup": {
+        "started_at": "2026-12-12T02:51:14.965737Z",
+        "finished_at": "2026-12-12T02:51:15.878981Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-12-12T02:51:15.879000Z",
+        "finished_at": "2026-12-12T02:51:16.381704Z"
+    },
+    "agent_execution": {
+        "started_at": "2026-12-12T02:51:16.381759Z",
+        "finished_at": "2026-12-12T02:55:16.498991Z"
+    },
+    "verifier": {
+        "started_at": "2026-12-12T02:55:16.915901Z",
+        "finished_at": "2026-12-12T02:55:19.430804Z"
+    },
+    "step_results": null,
+    "reward_valid": true
+}

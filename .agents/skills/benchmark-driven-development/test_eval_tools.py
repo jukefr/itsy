@@ -332,6 +332,26 @@ class SuiteManifestTests(unittest.TestCase):
         self.assertEqual(len(set(all_tasks)), 20)
         self.assertEqual(len(fast_tasks), 12)
 
+    def test_archive_baseline_redacts_secret_fixtures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "job"
+            _make_trial(
+                src,
+                "sanitize-git-repo",
+                "1",
+                reward=0.0,
+                chat_calls=[_chat_entry(0, 1000, 0, 50)],
+                itsy_txt="found token hf_ABCDEFGH1234567890abcdefgh12345678 and AKIA1234567890ABCDEF",
+            )
+            dst = root / "archived"
+            archive_job(src, dst)
+            archived_txt = (dst / "sanitize-git-repo__1" / "agent" / "itsy.txt").read_text()
+            self.assertNotIn("hf_ABCDEFGH", archived_txt)
+            self.assertNotIn("AKIA1234567890ABCDEF", archived_txt)
+            self.assertIn("[REDACTED:hf_token]", archived_txt)
+            self.assertIn("[REDACTED:aws_key]", archived_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

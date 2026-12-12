@@ -1,0 +1,451 @@
+  Connected: http://host.containers.internal:40303/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.17[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:40303/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [90m[tokens] completion=49 thinking~10 (43chars)[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /app/eigen.py (20 lines) [90m2ms[0m
+  [36m⚙[0m [36mread_file[0m 
+  [32m✓[0m /app/eval.py (67 lines) [90m0ms[0m
+  [90m[tokens] completion=1111 thinking~895 (3583chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "import numpy, scipy; print(numpy.__version__, scipy.__version__); print(numpy.__file__, scipy.__file__)" && ls /app && which gcc cc g++ && python -c "import sys; print(sys.version)"[0m [90m184ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np
+A=np.random.normal(size=(10,10))
+import time
+def bench(f,n=2000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: np.linalg.eig(A))
+bench(lambda A: np.linalg._umath_linalg.eig(A, right=True))
+"[0m [90m221ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=201 thinking~48 (194chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, inspect
+print(np.__version__)
+print(inspect.signature(np.linalg.eig))
+print(np.linalg.eig.__doc__[:2000])
+" 2>&1 | head -40[0m [90m140ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpip download scipy --no-deps -d /tmp/x 2>&1 | tail -2; ls /usr/lib/x86_64-linux-gnu | grep -i lapack | head; python -c "import numpy; print(numpy.__config__.info)" 2>&1 | head -5[0m [90m1191ms[0m
+  [90m[tokens] completion=141 thinking~20 (81chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /tmp/x 2>/dev/null; pip install scipy 2>&1 | tail -2; python -c "import scipy; print(scipy.__version__)"[0m [90m2737ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print(np.__config__.show())" 2>&1 | head; ls /usr/lib/x86_64-linux-gnu/ | grep -iE "lapack|openblas" | head[0m [90m236ms[0m
+  [90m[tokens] completion=182 thinking~17 (68chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eig
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: np.linalg.eig(A))
+bench(lambda A: eig(A))
+bench(lambda A: eig(A, right=True))
+bench(lambda A: eig(A, left=False, right=True))
+"[0m [90m632ms[0m
+  [33m⚠ thinking degeneration loop detected (~375 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eig
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eig(A, right=True))
+bench(lambda A: eig(A, left=False, right=True))
+# check dtype of result
+A2=np.random.normal(size=(5,5))
+print(eig(A2, right=True))
+print(eig(A2, right=True)[0].dtype)
+"[0m [90m500ms[0m
+  [90m[tokens] completion=556 thinking~377 (1509chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython - <<'EOF'
+import numpy.linalg as nl, inspect
+src = inspect.getsource(nl.eig)
+print(src[:3000])
+EOF[0m [90m109ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print([x for x in dir(np.linalg._umath_linalg) if 'eig' in x])
+import numpy._core.umath_linalg as ul
+print([x for x in dir(ul) if 'eig' in x])
+"[0m [90m197ms[0m
+  [31m✗[0m Exit code 1
+  [33m⚠ thinking exceeded budget (~1600 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython - <<'EOF'
+import numpy._core.umath_linalg as ul
+src = ul.eig.__doc__
+print(src[:2500])
+EOF[0m [90m129ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy._core.umath_linalg as ul
+import inspect
+print(inspect.signature(ul.eig))
+print([l for l in inspect.getsource(ul.eig).split(chr(10)) if 'geev' in l or 'select' in l][:20])
+"[0m [90m188ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print(np.linalg._umath_linalg.eig.__doc__[:1500])
+"[0m [90m194ms[0m
+  [90m[tokens] completion=340 thinking~104 (418chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+g = np.linalg._umath_linalg.geev
+print(g.__doc__[:1200])
+print(g.__wrapped__ if hasattr(g,'__wrapped__') else '')
+"[0m [90m125ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eig
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: np.linalg.eig(A))
+bench(lambda A: eig(A, right=True))
+bench(lambda A: np.linalg._umath_linalg.geev(A, right=True))
+"[0m [90m499ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=1113 thinking~812 (3248chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals, schur, eig
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: np.linalg.eig(A))
+bench(lambda A: eig(A, right=True))
+bench(lambda A: eigvals(A))
+bench(lambda A: schur(A))
+bench(lambda A: schur(A, output='schur'))
+bench(lambda A: schur(A, output=('schur','eigenvectors')))
+"[0m [90m619ms[0m
+  [31m✗[0m Exit code 1
+  [33m⚠ thinking exceeded budget (~1600 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eig
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eig(A, right=True))
+# check eigenvalue dtype for real A
+print(eig(A, right=True)[0].dtype)
+A2=np.random.normal(size=(5,5))
+ev, evs = eig(A2, right=True)
+print(ev.dtype, evs.dtype)
+"[0m [90m429ms[0m
+  [33m⚠ thinking degeneration loop detected (~492 tokens with no output) — retrying with thinking disabled[0m
+  [33m⚠ 2 consecutive thinking overflows — pausing thinking for 3 turns[0m
+  [36m⚙[0m [36mread_and_patch[0m 
+  [33m✓[0m Edited /app/eigen.py:16 [90m0ms[0m
+  [90m[tokens] completion=693 thinking~588 (2355chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print([x for x in dir(np.linalg._umath_linalg) if 'ge' in x.lower()])
+import numpy.linalg._umath_linalg as l
+print([x for x in dir(l) if 'ge' in x.lower()])
+"[0m [90m106ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print(np.linalg._umath_linalg.eig.__doc__[:2000])
+"[0m [90m198ms[0m
+  [33m⚠ thinking degeneration loop detected (~376 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print(np.__config__.show()['libraries'])
+import numpy as np
+print(np.__config__.show()['library_dirs'])
+"[0m [90m146ms[0m
+  [31m✗[0m Exit code 1
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import numpy as np
+print([x for x in dir(np) if 'geev' in x.lower()])
+import numpy.linalg as nl
+print([x for x in dir(nl) if 'ge' in x.lower()])
+"[0m [90m189ms[0m
+  [90m[tokens] completion=155 thinking~73 (295chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/local/lib/python3.13/site-packages/numpy/_core/ | head -30; grep -rn "geev" /usr/local/lib/python3.13/site-packages/numpy/_core/ 2>/dev/null | head[0m [90m78ms[0m
+  [90m[tokens] completion=1742 thinking~1228 (4913chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eig, eigvals, schur, svd, lu, solve
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eig(A, right=True))
+bench(lambda A: eigvals(A))
+bench(lambda A: schur(A, output='schur'))
+bench(lambda A: svd(A - eigvals(A)[0], full_matrices=False))
+bench(lambda A: lu(A - eigvals(A)[0]))
+bench(lambda A: solve(A - eigvals(A)[0], np.ones(10)))
+bench(lambda A: lu(A - eigvals(A)[0])[0])
+"[0m [90m486ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=1538 thinking~1326 (5305chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eigvals, eig
+print(inspect.getsource(eigvals)[:1500])
+"[0m [90m323ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import _decomp_eigen as de
+print([x for x in dir(de) if 'eig' in x.lower()])
+print(inspect.getsource(de.eigvals)[:800])
+" 2>&1 | head -40[0m [90m300ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eigvals(A))
+bench(lambda A: eigvals(A, overwrite_a=True))
+bench(lambda A: eigvals(A, check_finite=False))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False))
+"[0m [90m484ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+# check homogeneous output
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+print(type(ev), getattr(ev,shape, None), getattr(ev,'shape',None))
+"[0m [90m380ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=126 thinking~29 (117chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+print(type(ev), ev.shape)
+print(ev[:2,:3])
+"[0m [90m291ms[0m
+  [33m⚠ thinking degeneration loop detected (~376 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True, right=True))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True, left=True))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True, left=True, right=True))
+"[0m [90m346ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=258 thinking~177 (708chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import inspect
+from scipy.linalg import eigvals
+print(inspect.signature(eigvals))
+print(inspect.getsource(eigvals)[:200])
+"[0m [90m316ms[0m
+  [33m⚠ thinking degeneration loop detected (~672 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+# compare with np.linalg.eig for correctness
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+import numpy as np
+vals = np.array([ev[0,:]+1j*ev[1,:]])
+ev2 = np.linalg.eig(A)[0]
+print(np.allclose(vals, ev2))
+"[0m [90m350ms[0m
+  [90m[tokens] completion=164 thinking~29 (118chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+vals = np.array([ev[0,:]+1j*ev[1,:]])
+ev2 = np.linalg.eig(A)[0]
+print(np.allclose(np.sort(vals, axis=0), np.sort(ev2, axis=0)))
+print(vals)
+print(ev2)
+"[0m [90m366ms[0m
+  [33m⚠ thinking degeneration loop detected (~490 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+vals = np.array([ev[0,:]+1j*ev[1,:]])
+ev2 = np.linalg.eig(A)[0]
+print(np.allclose(np.sort(vals, axis=0), np.sort(ev2, axis=0)))
+print(np.max(np.abs(vals-ev2)))
+"[0m [90m373ms[0m
+  [90m[tokens] completion=220 thinking~70 (280chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+ev = eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True)
+vals = np.array([ev[0,:]/ev[1,:]])
+ev2 = np.linalg.eig(A)[0]
+print(np.allclose(np.sort(vals, axis=0), np.sort(ev2, axis=0)))
+print(np.max(np.abs(vals-ev2)))
+"[0m [90m274ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import numpy as np, time
+from scipy.linalg import eigvals
+A=np.random.normal(size=(10,10))
+def bench(f,n=3000):
+    ts=[]
+    for i in range(n):
+        t0=time.perf_counter(); f(A); ts.append(time.perf_counter()-t0)
+    ts=np.array(ts); print(f, ts.mean()*1000, ts.std()/ts.mean())
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+bench(lambda A: eigvals(A, overwrite_a=True, check_finite=False, homogeneous_eigvals=True))
+"[0m [90m452ms[0m
+  [90m[tokens] completion=198 thinking~144 (578chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import _decomp_general.eigvals as e
+print(inspect.getsource(e)[:3000])
+" 2>&1 | head -60[0m [90m16ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import _decomp_general as d
+print([x for x in dir(d) if 'eig' in x.lower()])
+print(inspect.getsource(d.eigvals)[:3000])
+" 2>&1 | head -80[0m [90m309ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import scipy.linalg as sl
+print([x for x in dir(sl) if 'eig' in x.lower()])
+import scipy.linalg._decomp_general as d
+print([x for x in dir(d) if 'eig' in x.lower()])
+" 2>&1 | head[0m [90m387ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eigvals
+print(inspect.getsource(eigvals)[:4000])
+" 2>&1 | head -80[0m [90m293ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eigvals
+src = inspect.getsource(eigvals)
+print(src[src.find('Examples'):][:2000])
+"[0m [90m325ms[0m
+  [90m[tokens] completion=101 thinking~30 (120chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eig
+print(inspect.signature(eig))
+src = inspect.getsource(eig)
+print(src[:200])
+print(src[src.find('Examples'):][:1500])
+"[0m [90m328ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eig
+src = inspect.getsource(eig)
+i = src.find('Inputs with')
+print(src[i-200:i+2500])
+"[0m [90m498ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import inspect
+from scipy.linalg import eig
+src = inspect.getsource(eig)
+i = src.find('accommodate empty arrays')
+print(src[i:i+3000])
+"[0m [90m384ms[0m
+[itsy-bench] trial timed out after 240s

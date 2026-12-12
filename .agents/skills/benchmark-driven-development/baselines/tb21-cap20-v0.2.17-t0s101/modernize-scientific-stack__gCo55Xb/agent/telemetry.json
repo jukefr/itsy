@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "modernize-scientific-stack__gCo55Xb",
+  "task": "modernize-scientific-stack",
+  "dataset": "tb21-data-science",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 0,
+    "errors": 0,
+    "total": 2,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 1.052,
+    "agent": 65.647,
+    "verifier": 8.971
+  },
+  "llm": {
+    "calls": 19,
+    "retry_calls": 0,
+    "prompt_tokens": 121330,
+    "cached_tokens": 112556,
+    "uncached_prompt_tokens": 8774,
+    "completion_tokens": 4533,
+    "peak_prompt_tokens": 9687,
+    "call1_prompt_tokens": 2105,
+    "kv_cache_hit_rate": 0.9277,
+    "kv_cache_steady_hit_rate": 0.9358,
+    "kv_cache_drops": 0,
+    "prefill_ms": 4535.0,
+    "decode_ms": 55113.0,
+    "tool_and_overhead_ms": 5999.0
+  },
+  "tools": {
+    "calls": 20,
+    "mix": {
+      "read_file": 3,
+      "bash": 11,
+      "write_file": 2,
+      "read_and_patch": 4
+    },
+    "errors": 0,
+    "non_zero_exits": 2,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

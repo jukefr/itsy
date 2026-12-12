@@ -42,17 +42,17 @@ An apples-to-apples audit of 210s Release Suite runs showed every release branch
 
 ## Tier-2C Multi-Dataset Capability Eval Suite (`v0.2.16` / `v0.2.17` baseline)
 
-Because Tier-1 (`10/10`) and the 4-task Tier-2R guardrail (`4/4` on solvable tasks) are saturated at 100%, `v0.2.17` adds an unsaturated **20-task Capability Eval Suite** ([`capability-20.json`](../.agents/skills/terminal-bench-2-1/suites/capability-20.json)) spanning all four Harbor Terminal-Bench 2.1 datasets (`temp=0, seed=42`, `240s` cap, strictly sequential `--n-concurrent 1`) plus a stratified 12-task `--fast` subset and paired statistical evaluation (`pass@k`, `pass^k`, exact two-sided McNemar test, task-clustered bootstrap 95% CIs, KV-cache hit rate, and prefill/decode timings via opt-in anonymised local telemetry).
+Because Tier-1 (`10/10`) and the 4-task Tier-2R guardrail (`4/4` on solvable tasks) are saturated at 100%, `v0.2.17` adds an unsaturated **20-task Capability Eval Suite** ([`capability-20.json`](../.agents/skills/terminal-bench-2-1/suites/capability-20.json)) spanning all four Harbor Terminal-Bench 2.1 datasets (`temp=0`, seeds `42` and `101`, `240s` cap, strictly sequential `--n-concurrent 1`) plus a stratified 12-task `--fast` subset and paired statistical evaluation (`pass@k`, `pass^k`, exact two-sided McNemar test, task-clustered bootstrap 95% CIs, KV-cache hit rate, and prefill/decode timings via opt-in anonymised local telemetry).
 
-Snapshot: [`.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/`](../.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/).
+Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/`](../.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/) and [`.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.17-t0s101/`](../.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.17-t0s101/).
 
-| Dataset | Tasks | Passed (`t=0, s=42`) | Pass rate | Notes |
-| --- | --- | --- | --- | --- |
-| `NovitaAI/tb21-code-debug` | 6 | 1/6 | 16.7% | `pypi-server` pass; `cancel-async-tasks` 5/6, `build-pmars` 3/4, `prove-plus-comm` 2/4, `torch-pipeline-parallelism` 2/4 |
-| `NovitaAI/tb21-systems-security` | 6 | 4/6 | 66.7% | `fix-code-vulnerability`, `openssl-selfsigned-cert`, `constraints-scheduling`, `sqlite-with-gcov` pass; `largest-eigenval` 23/27 |
-| `NovitaAI/tb21-file-recovery` | 4 | 1/4 | 25.0% | `log-summary-date-ranges` pass; `financial-document-processor` 6/7 |
-| `NovitaAI/tb21-data-science` | 4 | 2/4 | 50.0% | `modernize-scientific-stack`, `portfolio-optimization` pass; `mteb-retrieve` 1/2 |
-| **Total** | **20** | **8/20** | **40.0%** | **67.1% partial pytest**, 0 exceptions, 95.4% KV-cache hit rate (94.7% steady, 5 drops), 331k uncached prompt / 164k completion tokens |
+| Dataset | Tasks | `s42` (`t=0`) | `s101` (`t=0`) | Combined (`k=2`, 40 trials) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `NovitaAI/tb21-code-debug` | 6 | 1/6 (16.7%) | 0/6 (0.0%) | 1/12 (8.3%) | `pypi-server` pass (s42); `cancel-async-tasks` 5/6 (both), `build-pmars` 3/4 & 2/4, `prove-plus-comm` 2/4 (both), `torch-pipeline-parallelism` 2/4 (both) |
+| `NovitaAI/tb21-systems-security` | 6 | 4/6 (66.7%) | 2/6 (33.3%) | 6/12 (50.0%) | `fix-code-vulnerability` & `sqlite-with-gcov` 2/2; `openssl-selfsigned-cert` & `constraints-scheduling` 1/2; `largest-eigenval` 23/27 (s42) |
+| `NovitaAI/tb21-file-recovery` | 4 | 1/4 (25.0%) | 0/4 (0.0%) | 1/8 (12.5%) | `log-summary-date-ranges` 1/2; `financial-document-processor` 6/7 (s42) |
+| `NovitaAI/tb21-data-science` | 4 | 2/4 (50.0%) | 1/4 (25.0%) | 3/8 (37.5%) | `modernize-scientific-stack` 2/2; `portfolio-optimization` 1/2; `mteb-retrieve` 1/2 (s42) |
+| **Total** | **20** | **8/20 (40.0%)** | **3/20 (15.0%)** | **11/40 (27.5%)** | **`pass@2 = 40.0%`**, **`pass^2 = 15.0%`**, **54.2% mean partial**, 0 exceptions, 95.2% KV hit (94.6% steady, 12 drops), 760k uncached prompt / 369k completion tokens |
 
 ## Tier-1 host micro-bench (`v0.2.12` to `v0.2.17`)
 

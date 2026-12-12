@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "build-pmars__cWrfmQ2",
+  "task": "build-pmars",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 2,
+    "errors": 0,
+    "total": 4,
+    "ratio": 0.5
+  },
+  "partial_score": 0.5,
+  "timing_s": {
+    "env_setup": 0.888,
+    "agent": 132.109,
+    "verifier": 3.796
+  },
+  "llm": {
+    "calls": 46,
+    "retry_calls": 0,
+    "prompt_tokens": 465319,
+    "cached_tokens": 446541,
+    "uncached_prompt_tokens": 18778,
+    "completion_tokens": 7005,
+    "peak_prompt_tokens": 19583,
+    "call1_prompt_tokens": 1961,
+    "kv_cache_hit_rate": 0.9596,
+    "kv_cache_steady_hit_rate": 0.9616,
+    "kv_cache_drops": 0,
+    "prefill_ms": 9098.0,
+    "decode_ms": 83743.0,
+    "tool_and_overhead_ms": 39268.0
+  },
+  "tools": {
+    "calls": 57,
+    "mix": {
+      "bash": 53,
+      "read_file": 4
+    },
+    "errors": 0,
+    "non_zero_exits": 4,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 1,
+    "by_type": {
+      "workspace_progress_nudge": 1
+    }
+  },
+  "timed_out": false
+}

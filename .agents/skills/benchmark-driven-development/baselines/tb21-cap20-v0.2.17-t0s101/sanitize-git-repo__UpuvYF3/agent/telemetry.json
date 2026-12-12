@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "trial_id": "sanitize-git-repo__UpuvYF3",
+  "task": "sanitize-git-repo",
+  "dataset": "tb21-systems-security",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 1,
+    "failed": 2,
+    "errors": 0,
+    "total": 3,
+    "ratio": 0.3333
+  },
+  "partial_score": 0.3333,
+  "timing_s": {
+    "env_setup": 1.084,
+    "agent": 240.164,
+    "verifier": 3.918
+  },
+  "llm": {
+    "calls": 50,
+    "retry_calls": 1,
+    "prompt_tokens": 694708,
+    "cached_tokens": 634201,
+    "uncached_prompt_tokens": 60507,
+    "completion_tokens": 17029,
+    "peak_prompt_tokens": 21295,
+    "call1_prompt_tokens": 2033,
+    "kv_cache_hit_rate": 0.9129,
+    "kv_cache_steady_hit_rate": 0.9142,
+    "kv_cache_drops": 2,
+    "prefill_ms": 21871.0,
+    "decode_ms": 207688.0,
+    "tool_and_overhead_ms": 10605.0
+  },
+  "tools": {
+    "calls": 55,
+    "mix": {
+      "bash": 50,
+      "read_file": 1,
+      "read_and_patch": 4
+    },
+    "errors": 1,
+    "non_zero_exits": 1,
+    "command_thrash": 5
+  },
+  "warnings": {
+    "total": 8,
+    "by_type": {
+      "thinking_degen_loop": 1,
+      "stuck_recovery": 3,
+      "workspace_progress_nudge": 3,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

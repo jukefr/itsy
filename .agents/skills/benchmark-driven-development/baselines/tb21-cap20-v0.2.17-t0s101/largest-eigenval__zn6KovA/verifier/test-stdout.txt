@@ -1,0 +1,1305 @@
+Collecting pytest==8.4.1
+  Downloading pytest-8.4.1-py3-none-any.whl.metadata (7.7 kB)
+Collecting pytest-json-ctrf==0.3.5
+  Downloading pytest_json_ctrf-0.3.5-py3-none-any.whl.metadata (3.3 kB)
+Collecting iniconfig>=1 (from pytest==8.4.1)
+  Downloading iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)
+Collecting packaging>=20 (from pytest==8.4.1)
+  Downloading packaging-26.4-py3-none-any.whl.metadata (3.5 kB)
+Collecting pluggy<2,>=1.5 (from pytest==8.4.1)
+  Downloading pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)
+Collecting pygments>=2.7.2 (from pytest==8.4.1)
+  Downloading pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)
+Downloading pytest-8.4.1-py3-none-any.whl (365 kB)
+Downloading pytest_json_ctrf-0.3.5-py3-none-any.whl (6.8 kB)
+Downloading pluggy-1.7.0-py3-none-any.whl (27 kB)
+Downloading iniconfig-2.3.1-py3-none-any.whl (7.6 kB)
+Downloading packaging-26.4-py3-none-any.whl (140 kB)
+Downloading pygments-2.21.0-py3-none-any.whl (1.3 MB)
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.3/1.3 MB 30.9 MB/s  0:00:00
+Installing collected packages: pygments, pluggy, packaging, iniconfig, pytest, pytest-json-ctrf
+
+Successfully installed iniconfig-2.3.1 packaging-26.4 pluggy-1.7.0 pygments-2.21.0 pytest-8.4.1 pytest-json-ctrf-0.3.5
+WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager, possibly rendering your system unusable. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. Use the --root-user-action option if you know what you are doing and want to suppress this warning.
+
+[notice] A new release of pip is available: 25.2 -> 26.3.1
+[notice] To update, run: pip install --upgrade pip
+============================= test session starts ==============================
+platform linux -- Python 3.13.7, pytest-8.4.1, pluggy-1.7.0
+rootdir: /tests
+plugins: json-ctrf-0.3.5
+collected 27 items
+
+../tests/test_outputs.py FFFFFFFFFFFFFFFFFFFFFFFFFFF                     [100%]
+
+=================================== FAILURES ===================================
+______________________________ test_eigen_pair[2] ______________________________
+
+size = 2
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[1.76405235, 0.40015721],
+       [0.97873798, 2.2408932 ]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[3] ______________________________
+
+size = 3
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798],
+       [ 2.2408932 ,  1.86755799, -0.97727788],
+       [ 0.95008842, -0.15135721, -0.10321885]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[4] ______________________________
+
+size = 4
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ],
+       [ 1.86755799, -0.97727788,  0.95008842, -0.1513572...    [-0.10321885,  0.4105985 ,  0.14404357,  1.45427351],
+       [ 0.76103773,  0.12167502,  0.44386323,  0.33367433]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[5] ______________________________
+
+size = 5
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799],
+       [-0.97727788,  0.95008842, -0.1513572...907, -0.20515826,  0.3130677 , -0.85409574],
+       [-2.55298982,  0.6536186 ,  0.8644362 , -0.74216502,  2.26975462]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[6] ______________________________
+
+size = 6
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788],
+       [ 0.95008842, -0...,
+         1.46935877],
+       [ 0.15494743,  0.37816252, -0.88778575, -1.98079647, -0.34791215,
+         0.15634897]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[7] ______________________________
+
+size = 7
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842],
+       [-0...42001794],
+       [-1.70627019,  1.9507754 , -0.50965218, -0.4380743 , -1.25279536,
+         0.77749036, -1.61389785]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[8] ______________________________
+
+size = 8
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...     [ 0.06651722,  0.3024719 , -0.63432209, -0.36274117, -0.67246045,
+        -0.35955316, -0.81314628, -1.7262826 ]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+______________________________ test_eigen_pair[9] ______________________________
+
+size = 9
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...0068, -1.23482582,  0.40234164, -0.68481009, -0.87079715,
+        -0.57884966, -0.31155253,  0.05616534, -1.16514984]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_____________________________ test_eigen_pair[10] ______________________________
+
+size = 10
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_eigen_pair(size):
+        """Verify the eigen pair is valid."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, eigenvec = find_dominant_eigenvalue_and_eigenvector(A)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:54: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...4507,  0.20827498,  0.97663904,  0.3563664 ,
+         0.70657317,  0.01050002,  1.78587049,  0.12691209,  0.40198936]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[2] _________________________
+
+size = 2
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[1.76405235, 0.40015721],
+       [0.97873798, 2.2408932 ]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[3] _________________________
+
+size = 3
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798],
+       [ 2.2408932 ,  1.86755799, -0.97727788],
+       [ 0.95008842, -0.15135721, -0.10321885]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[4] _________________________
+
+size = 4
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ],
+       [ 1.86755799, -0.97727788,  0.95008842, -0.1513572...    [-0.10321885,  0.4105985 ,  0.14404357,  1.45427351],
+       [ 0.76103773,  0.12167502,  0.44386323,  0.33367433]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[5] _________________________
+
+size = 5
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799],
+       [-0.97727788,  0.95008842, -0.1513572...907, -0.20515826,  0.3130677 , -0.85409574],
+       [-2.55298982,  0.6536186 ,  0.8644362 , -0.74216502,  2.26975462]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[6] _________________________
+
+size = 6
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788],
+       [ 0.95008842, -0...,
+         1.46935877],
+       [ 0.15494743,  0.37816252, -0.88778575, -1.98079647, -0.34791215,
+         0.15634897]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[7] _________________________
+
+size = 7
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842],
+       [-0...42001794],
+       [-1.70627019,  1.9507754 , -0.50965218, -0.4380743 , -1.25279536,
+         0.77749036, -1.61389785]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[8] _________________________
+
+size = 8
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...     [ 0.06651722,  0.3024719 , -0.63432209, -0.36274117, -0.67246045,
+        -0.35955316, -0.81314628, -1.7262826 ]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_________________________ test_dominance_eigenvalue[9] _________________________
+
+size = 9
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...0068, -1.23482582,  0.40234164, -0.68481009, -0.87079715,
+        -0.57884966, -0.31155253,  0.05616534, -1.16514984]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+________________________ test_dominance_eigenvalue[10] _________________________
+
+size = 10
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_dominance_eigenvalue(size):
+        """Test that eigenvalue (potentially complex) has the largest magnitude."""
+        _np_random_seed(0)
+        A = _np_random_normal(size=(size, size)).astype(np.float64)
+>       eigenval, _ = find_dominant_eigenvalue_and_eigenvector(A)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:75: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+A = array([[ 1.76405235,  0.40015721,  0.97873798,  2.2408932 ,  1.86755799,
+        -0.97727788,  0.95008842, -0.15135721...4507,  0.20827498,  0.97663904,  0.3563664 ,
+         0.70657317,  0.01050002,  1.78587049,  0.12691209,  0.40198936]])
+
+    def find_dominant_eigenvalue_and_eigenvector(A: np.ndarray):
+        """
+        Find the dominant eigenvalue and eigenvector of a general real square matrix.
+    
+        Args:
+            A: Real-valued square matrix (accepts numpy arrays) up to size 10x10,
+            dtype np.float64.
+    
+        Returns:
+            eigenvalue: Dominant eigenvalue (numpy scalar, potentially complex)
+            eigenvector: Corresponding eigenvector (np.ndarray, potentially complex)
+        """
+        # beat this reference solution!
+>       eigenvalues, eigenvectors = _eig(A)
+                                    ^^^^
+E       NameError: name '_eig' is not defined
+
+eigen.py:17: NameError
+_______________________________ test_speedup[2] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 2
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 2x2 (ref): 0.000009 seconds
+_______________________________ test_speedup[3] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 3
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 3x3 (ref): 0.000011 seconds
+_______________________________ test_speedup[4] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 4
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 4x4 (ref): 0.000011 seconds
+_______________________________ test_speedup[5] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 5
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 5x5 (ref): 0.000013 seconds
+_______________________________ test_speedup[6] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 6
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 6x6 (ref): 0.000014 seconds
+_______________________________ test_speedup[7] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 7
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 7x7 (ref): 0.000016 seconds
+_______________________________ test_speedup[8] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 8
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 8x8 (ref): 0.000018 seconds
+_______________________________ test_speedup[9] ________________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 9
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 9x9 (ref): 0.000020 seconds
+_______________________________ test_speedup[10] _______________________________
+concurrent.futures.process._RemoteTraceback: 
+"""
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/concurrent/futures/process.py", line 254, in _process_worker
+    r = call_item.fn(*call_item.args, **call_item.kwargs)
+  File "/tests/test_outputs.py", line 43, in _time_function_isolated
+    func(A)
+    ~~~~^^^
+  File "/app/eigen.py", line 17, in find_dominant_eigenvalue_and_eigenvector
+    eigenvalues, eigenvectors = _eig(A)
+                                ^^^^
+NameError: name '_eig' is not defined
+"""
+
+The above exception was the direct cause of the following exception:
+
+size = 10
+
+    @pytest.mark.parametrize("size", MAT_SIZES)
+    def test_speedup(size):
+        """Make sure new implementation is faster than reference."""
+        _np_random_seed(0)
+        matrices = [
+            _np_random_normal(size=(size, size)).astype(np.float64) for _ in range(N)
+        ]
+    
+        with ProcessPoolExecutor(max_workers=1) as executor:
+            ref_future = executor.submit(
+                _time_function_isolated,
+                ref_solution,
+                matrices,
+            )
+            ref_dts = ref_future.result(timeout=30)
+            ref_dt = np.median(ref_dts).item() if ref_dts else float("inf")
+            print(f"Median time for {size}x{size} (ref): {ref_dt:.6f} seconds")
+    
+            candidate_future = executor.submit(
+                _time_function_isolated,
+                find_dominant_eigenvalue_and_eigenvector,
+                matrices,
+            )
+>           dts = candidate_future.result(timeout=30)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+/tests/test_outputs.py:107: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = None
+
+    def __get_result(self):
+        if self._exception is not None:
+            try:
+>               raise self._exception
+E               NameError: name '_eig' is not defined
+
+/usr/local/lib/python3.13/concurrent/futures/_base.py:401: NameError
+----------------------------- Captured stdout call -----------------------------
+Median time for 10x10 (ref): 0.000023 seconds
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_eigen_pair[2] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[3] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[4] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[5] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[6] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[7] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[8] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[9] - NameError: name '_eig' ...
+FAILED ../tests/test_outputs.py::test_eigen_pair[10] - NameError: name '_eig'...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[2] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[3] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[4] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[5] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[6] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[7] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[8] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[9] - NameError: na...
+FAILED ../tests/test_outputs.py::test_dominance_eigenvalue[10] - NameError: n...
+FAILED ../tests/test_outputs.py::test_speedup[2] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[3] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[4] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[5] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[6] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[7] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[8] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[9] - NameError: name '_eig' is ...
+FAILED ../tests/test_outputs.py::test_speedup[10] - NameError: name '_eig' is...
+============================== 27 failed in 0.42s ==============================
