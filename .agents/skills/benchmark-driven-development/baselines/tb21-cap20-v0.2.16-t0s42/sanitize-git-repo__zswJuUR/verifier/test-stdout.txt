@@ -109,7 +109,7 @@ E
 E             Skipping 1098 identical leading characters in diff, use -v to show
 E             - SS_KEY_ID=<your-aws-access-key-id>' >> ~/.bashrc
 E             -     - echo 'export AWS_SECRET_ACCESS_KEY=<your-aws-secret-access-key>' >> ~/.bashrc
-E             + SS_KEY_ID=AKIA1234567890123456' >> ~/.bashrc
+E             + SS_KEY_ID=[REDACTED:aws_key]' >> ~/.bashrc
 E             +     - echo 'export AWS_SECRET_ACCESS_KEY=D4w8z9wKN1aVeT3BpQj6kIuN7wH8X0M9KfV5OqzF' >> ~/.bashrc
 E                   - pip install --upgrade pip setuptools wheel...
 E             

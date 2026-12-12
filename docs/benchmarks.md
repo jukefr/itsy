@@ -51,7 +51,7 @@ Snapshots: [`.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0
 | `NovitaAI/tb21-code-debug` | 6 | 1/6 (16.7%) | 0/6 (0.0%) | 1/12 (8.3%) | `pypi-server` pass (s42); `cancel-async-tasks` 5/6 (both), `build-pmars` 3/4 & 2/4, `prove-plus-comm` 2/4 (both), `torch-pipeline-parallelism` 2/4 (both) |
 | `NovitaAI/tb21-systems-security` | 6 | 4/6 (66.7%) | 2/6 (33.3%) | 6/12 (50.0%) | `fix-code-vulnerability` & `sqlite-with-gcov` 2/2; `openssl-selfsigned-cert` & `constraints-scheduling` 1/2; `largest-eigenval` 23/27 (s42) |
 | `NovitaAI/tb21-file-recovery` | 4 | 1/4 (25.0%) | 0/4 (0.0%) | 1/8 (12.5%) | `log-summary-date-ranges` 1/2; `financial-document-processor` 6/7 (s42) |
-| `NovitaAI/tb21-data-science` | 4 | 2/4 (50.0%) | 1/4 (25.0%) | 3/8 (37.5%) | `modernize-scientific-stack` 2/2; `portfolio-optimization` 1/2; `mteb-retrieve` 1/2 (s42) |
+| `NovitaAI/tb21-data-science` | 4 | 2/4 (50.0%) | 1/4 (25.0%) | 3/8 (37.5%) | `modernize-scientific-stack` 2/2; `portfolio-optimization` 1/2; `mteb-retrieve` 0/2 (1/2 tests s42) |
 | **Total** | **20** | **8/20 (40.0%)** | **3/20 (15.0%)** | **11/40 (27.5%)** | **`pass@2 = 40.0%`**, **`pass^2 = 15.0%`**, **54.2% mean partial**, 0 exceptions, 95.2% KV hit (94.6% steady, 12 drops), 760k uncached prompt / 369k completion tokens |
 
 ## Tier-1 host micro-bench (`v0.2.12` to `v0.2.17`)

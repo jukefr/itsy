@@ -1213,3 +1213,231 @@ sys.exit(proc.returncode if proc.returncode is not None else 1)
     assert_eq!(on_disk.tools.bash_timeout, 60, "transient --set tools.bash_timeout must not persist");
     assert!(!on_disk.tools.web_browse, "transient --set tools.web_browse must not persist");
 }
+
+/// End-to-end privacy & opt-in verification for local telemetry:
+/// 1. Default invocation creates ZERO telemetry directories/files and makes ZERO
+///    outbound telemetry network calls.
+/// 2. Explicit opt-in via `--set telemetry.enabled=true` writes strictly
+///    anonymised numeric/categorical JSONL locally (`0600` on Unix) containing
+///    zero prompts, file paths, file contents, model names, endpoints, or args.
+#[tokio::test]
+async fn telemetry_defaults_off_and_opt_in_writes_anonymised_local_metrics() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::Respond;
+
+    struct ToolThenReply {
+        calls: Arc<AtomicUsize>,
+        secret_file: String,
+    }
+    impl Respond for ToolThenReply {
+        fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n % 2 == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": format!("cmpl-tool-{n}"),
+                    "model": "private-local-model-9b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": format!("call_{n}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": serde_json::to_string(&json!({"path": self.secret_file})).unwrap()
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "prompt_tokens_details": {"cached_tokens": 900},
+                        "completion_tokens": 24,
+                        "total_tokens": 1224
+                    },
+                    "timings": {"prompt_ms": 42.5, "predicted_ms": 180.0}
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": format!("cmpl-done-{n}"),
+                    "model": "private-local-model-9b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Done inspecting secret-vault-payload-777"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1350,
+                        "prompt_tokens_details": {"cached_tokens": 1190},
+                        "completion_tokens": 18,
+                        "total_tokens": 1368
+                    },
+                    "timings": {"prompt_ms": 15.0, "predicted_ms": 120.5}
+                }))
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let workdir = tempfile::tempdir().unwrap();
+    let secret_file = workdir.path().join("super_secret_payroll.txt");
+    std::fs::write(&secret_file, "CEO_SALARY=9999999\nAPI_KEY=sk-live-neverlogthis999999\n").unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "private-local-model-9b", "context_length": 32768}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ToolThenReply {
+            calls: Arc::new(AtomicUsize::new(0)),
+            secret_file: secret_file.to_string_lossy().into_owned(),
+        })
+        .mount(&server)
+        .await;
+
+    let endpoint = format!("{}/v1", server.uri());
+
+    // 1. Default run (telemetry OFF): must create zero telemetry dirs/files.
+    let home_off = tempfile::tempdir().unwrap();
+    let out_off = Command::new(itsy_bin())
+        .current_dir(workdir.path())
+        .env("ITSY_HOME", home_off.path())
+        .env("ITSY_NO_UPDATE_CHECK", "1")
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "private-local-model-9b",
+            "--auto-approve",
+            "--classic",
+            "--set",
+            "features.clarifier=false",
+            "--set",
+            "code_graph.disable=true",
+            "--set",
+            "traces.disable=true",
+            "-p",
+            "Read super_secret_payroll.txt for alice@corp.example",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("spawn default-off itsy");
+    assert!(
+        out_off.status.success(),
+        "default-off run failed: stderr={}",
+        String::from_utf8_lossy(&out_off.stderr)
+    );
+    assert!(
+        !home_off.path().join("telemetry").exists(),
+        "default-OFF run must NOT create telemetry directory"
+    );
+    assert!(
+        !workdir.path().join(".itsy").exists(),
+        "must never write .itsy/ into project tree"
+    );
+
+    // 2. Explicit opt-in run (`--set telemetry.enabled=true`): writes strictly anonymised JSONL.
+    let home_on = tempfile::tempdir().unwrap();
+    let out_on = Command::new(itsy_bin())
+        .current_dir(workdir.path())
+        .env("ITSY_HOME", home_on.path())
+        .env("ITSY_NO_UPDATE_CHECK", "1")
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--model",
+            "private-local-model-9b",
+            "--auto-approve",
+            "--classic",
+            "--set",
+            "features.clarifier=false",
+            "--set",
+            "code_graph.disable=true",
+            "--set",
+            "traces.disable=true",
+            "--set",
+            "telemetry.enabled=true",
+            "-p",
+            "Read super_secret_payroll.txt for alice@corp.example",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("spawn opt-in itsy");
+    assert!(
+        out_on.status.success(),
+        "opt-in run failed: stderr={}",
+        String::from_utf8_lossy(&out_on.stderr)
+    );
+
+    let telemetry_dir = home_on.path().join("telemetry");
+    assert!(telemetry_dir.is_dir(), "opt-in run must create telemetry dir");
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(&telemetry_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    assert_eq!(files.len(), 1, "expected exactly 1 daily telemetry JSONL file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "telemetry file must be 0600, got {:o}", mode);
+    }
+
+    let raw = std::fs::read_to_string(&files[0]).unwrap();
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSONL event"))
+        .collect();
+    assert!(
+        events.iter().filter(|e| e["event"] == "llm_call").count() >= 2,
+        "expected >=2 llm_call events in {raw}"
+    );
+    assert!(
+        events.iter().any(|e| e["event"] == "tool_call" && e["tool"] == "read_file" && e["outcome"] == "ok"),
+        "expected read_file tool_call event in {raw}"
+    );
+    assert!(raw.contains("\"cached_tokens\":900"));
+    assert!(raw.contains("\"prefill_ms\":42.5"));
+    assert!(raw.contains("\"decode_ms\":180.0"));
+
+    // Verify ZERO PII, paths, prompts, replies, model names, endpoints, or file contents leaked.
+    for forbidden in [
+        "super_secret_payroll",
+        "CEO_SALARY",
+        "sk-live-neverlogthis",
+        "alice@corp.example",
+        "secret-vault-payload-777",
+        "private-local-model-9b",
+        &endpoint,
+        &workdir.path().to_string_lossy(),
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "opt-in telemetry leaked forbidden token `{forbidden}` in:\n{raw}"
+        );
+    }
+
+    // Verify zero unexpected network paths (strictly local-only telemetry — only
+    // standard LLM completion and local context-window probe endpoints are allowed).
+    for req in server.received_requests().await.unwrap() {
+        let p = req.url.path();
+        assert!(
+            matches!(p, "/v1/models" | "/v1/chat/completions" | "/props" | "/api/ps" | "/api/show" | "/slots"),
+            "unexpected HTTP request path: {p}"
+        );
+    }
+}

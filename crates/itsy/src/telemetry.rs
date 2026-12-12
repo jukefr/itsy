@@ -190,10 +190,18 @@ pub fn salted_repeat_sig(tool_name: &str, args: &Value, salt: &[u8; 32]) -> Stri
 pub fn classify_tool_outcome(result: &Value) -> ToolOutcomeBucket {
     let err = result.get("error").and_then(|v| v.as_str()).unwrap_or("");
     let out = result.get("output").and_then(|v| v.as_str()).unwrap_or("");
-    if err.contains("[LOOP DETECTED]") || err.contains("cycle-blocked") {
+    let res = result.get("result").and_then(|v| v.as_str()).unwrap_or("");
+    if err.contains("[LOOP DETECTED]")
+        || err.contains("cycle-blocked")
+        || res.contains("[LOOP DETECTED]")
+        || res.contains("cycle-blocked")
+    {
         return ToolOutcomeBucket::Blocked;
     }
-    if err.contains("Timed out") || out.contains("Timed out (killed after") {
+    if err.contains("Timed out")
+        || out.contains("Timed out (killed after")
+        || res.contains("Timed out (killed after")
+    {
         return ToolOutcomeBucket::Timeout;
     }
     if !err.is_empty() {
@@ -276,23 +284,29 @@ pub fn is_enabled() -> bool {
     crate::settings::get().telemetry_enabled
 }
 
-fn pick_path() -> Option<PathBuf> {
+fn candidate_paths() -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(2);
     let bench = PathBuf::from("/logs/agent");
     if bench.is_dir() {
-        return Some(bench.join("telemetry.jsonl"));
+        out.push(bench.join("telemetry.jsonl"));
     }
     let dir = crate::paths::telemetry_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
     let day = chrono::Utc::now().format("%Y%m%d");
-    Some(dir.join(format!("metrics-{day}.jsonl")))
+    out.push(dir.join(format!("metrics-{day}.jsonl")));
+    out
 }
 
 fn open_telemetry_file(path: &Path) -> Option<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.is_dir() {
+            std::fs::create_dir_all(parent).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -304,9 +318,12 @@ fn open_telemetry_file(path: &Path) -> Option<File> {
 }
 
 pub fn write_event_to(event: &TelemetryEvent, writer: &mut impl Write) -> std::io::Result<()> {
-    let line = serde_json::to_string(event)
+    let mut line = serde_json::to_string(event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    writeln!(writer, "{line}")?;
+    line.push('\n');
+    // Single write_all call keeps <PIPE_BUF JSONL lines atomic under O_APPEND
+    // when multiple itsy processes append concurrently.
+    writer.write_all(line.as_bytes())?;
     writer.flush()
 }
 
@@ -314,18 +331,24 @@ fn emit(event: TelemetryEvent) {
     if !is_enabled() {
         return;
     }
-    let Some(path) = pick_path() else { return };
+    let candidates = candidate_paths();
     let mut guard = SINK.lock();
-    let needs_open = match guard.as_ref() {
-        Some((existing, _)) => existing != &path,
-        None => true,
-    };
-    if needs_open {
-        *guard = open_telemetry_file(&path).map(|f| (path, f));
+    let already_open = guard
+        .as_ref()
+        .is_some_and(|(existing, _)| candidates.iter().any(|c| c == existing));
+    if !already_open {
+        *guard = candidates
+            .into_iter()
+            .find_map(|p| open_telemetry_file(&p).map(|f| (p, f)));
     }
     if let Some((_, file)) = guard.as_mut() {
         let _ = write_event_to(&event, file);
     }
+}
+
+#[cfg(test)]
+fn reset_sink_for_test() {
+    *SINK.lock() = None;
 }
 
 /// Record an anonymised LLM completion metrics event (no-op unless opted in).
@@ -349,6 +372,20 @@ pub fn record_tool_call(tool_name: &str, args: &Value, result: &Value, duration_
         duration_ms,
         process_salt(),
     ));
+}
+
+/// Record an anonymised blocked tool call (loop/cycle/patch guard, no-op unless opted in).
+pub fn record_tool_blocked(tool_name: &str, args: &Value) {
+    if !is_enabled() {
+        return;
+    }
+    emit(TelemetryEvent::ToolCall {
+        v: SCHEMA_VERSION,
+        tool: anonymise_tool_name(tool_name).to_string(),
+        duration_ms: 0,
+        outcome: ToolOutcomeBucket::Blocked,
+        repeat_sig: salted_repeat_sig(tool_name, args, process_salt()),
+    });
 }
 
 /// Record an anonymised harness guard/warning signal (no-op unless opted in).
@@ -397,6 +434,7 @@ mod tests {
             115,
         );
         crate::settings::init(prev);
+        reset_sink_for_test();
 
         let dir = crate::paths::telemetry_dir();
         assert!(dir.is_dir(), "opted-in telemetry should create local telemetry dir");
@@ -549,5 +587,119 @@ mod tests {
         drop(f);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "telemetry file must be 0600; got {:o}", mode);
+    }
+
+    #[test]
+    fn builtin_tools_allowlist_covers_all_defined_tools() {
+        for tool in crate::tools::TOOLS
+            .iter()
+            .chain(crate::tools::COMPOUND_TOOLS.iter())
+        {
+            let name = tool
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .expect("tool schema has /function/name");
+            assert_eq!(
+                anonymise_tool_name(name),
+                name,
+                "built-in tool `{name}` must be listed in telemetry::BUILTIN_TOOLS"
+            );
+        }
+        assert_eq!(anonymise_tool_name("select_category"), "select_category");
+        assert_eq!(anonymise_tool_name("custom_mcp_secret"), "external");
+    }
+
+    #[test]
+    fn write_event_to_uses_single_atomic_write_call() {
+        struct CountingWriter {
+            writes: usize,
+            buf: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = CountingWriter {
+            writes: 0,
+            buf: Vec::new(),
+        };
+        write_event_to(
+            &TelemetryEvent::HarnessSignal {
+                v: SCHEMA_VERSION,
+                kind: SignalKind::CycleBlocked,
+            },
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(
+            w.writes, 1,
+            "JSONL line + newline must be written in a single write() syscall for O_APPEND atomicity"
+        );
+        assert!(w.buf.ends_with(b"\n"));
+        let parsed: TelemetryEvent = serde_json::from_slice(&w.buf).unwrap();
+        assert_eq!(
+            parsed,
+            TelemetryEvent::HarnessSignal {
+                v: SCHEMA_VERSION,
+                kind: SignalKind::CycleBlocked
+            }
+        );
+    }
+
+    #[test]
+    fn record_tool_blocked_emits_anonymised_blocked_event() {
+        let lock = crate::paths::env_lock();
+        let td = tempfile::tempdir().unwrap();
+        let _home = crate::paths::ScopedEnvVar::set_locked("ITSY_HOME", td.path(), &lock);
+        reset_sink_for_test();
+
+        let prev = crate::settings::snapshot();
+        crate::settings::update(|s| s.telemetry_enabled = true);
+        record_tool_blocked(
+            "my_private_mcp_tool",
+            &json!({"path": "/home/alice/secret.key", "token": "sk-secret123456"}),
+        );
+        crate::settings::init(prev);
+        reset_sink_for_test();
+
+        let dir = crate::paths::telemetry_dir();
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(files.len(), 1);
+        let content = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(content.contains("\"outcome\":\"blocked\""));
+        assert!(content.contains("\"tool\":\"external\""));
+        assert!(!content.contains("my_private_mcp_tool"));
+        assert!(!content.contains("/home/alice/secret.key"));
+        assert!(!content.contains("sk-secret123456"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telemetry_readonly_home_does_not_panic() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = crate::paths::env_lock();
+        let td = tempfile::tempdir().unwrap();
+        // Make ITSY_HOME read-only so telemetry/ subdir cannot be created.
+        std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _home = crate::paths::ScopedEnvVar::set_locked("ITSY_HOME", td.path(), &lock);
+        reset_sink_for_test();
+
+        let prev = crate::settings::snapshot();
+        crate::settings::update(|s| s.telemetry_enabled = true);
+        record_signal(SignalKind::StuckRecovery);
+        crate::settings::init(prev);
+        reset_sink_for_test();
+
+        // Restore perms so tempdir cleans up cleanly.
+        std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

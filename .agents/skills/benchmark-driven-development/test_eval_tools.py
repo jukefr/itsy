@@ -209,6 +209,39 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(m["command_thrash"], 1)
         self.assertEqual(m["non_zero_exits_jsonl"], 1)
         self.assertEqual(m["signals_by_type_jsonl"]["thinking_degen_loop"], 1)
+        self.assertEqual(m["llm_wall_ms"], 540 + 350 + 340)
+        self.assertEqual(m["tool_duration_ms"], 45)
+
+    def test_extract_trial_uses_structured_jsonl_and_parallel_batch_thrash(self):
+        # Verify:
+        # 1) Alternating parallel batches [A, B] -> [A, B] count as command_thrash == 2
+        # 2) Structured JSONL tool_error / blocked / duration_ms / signals work even without itsy.txt
+        events = [
+            {"event": "llm_call", "v": 1, "seq": 0, "attempt": 1, "prompt_tokens": 1000, "cached_tokens": 0, "completion_tokens": 40, "prefill_ms": 50.0, "decode_ms": 100.0, "wall_ms": 160, "tool_call_count": 2, "finish_reason": "tool_calls"},
+            {"event": "tool_call", "v": 1, "tool": "read_file", "duration_ms": 12, "outcome": "tool_error", "repeat_sig": "aaaaaaaaaaaaaaaa"},
+            {"event": "tool_call", "v": 1, "tool": "bash", "duration_ms": 30, "outcome": "exit_non_zero", "repeat_sig": "bbbbbbbbbbbbbbbb"},
+            {"event": "llm_call", "v": 1, "seq": 1, "attempt": 1, "prompt_tokens": 1200, "cached_tokens": 980, "completion_tokens": 40, "prefill_ms": 20.0, "decode_ms": 90.0, "wall_ms": 120, "tool_call_count": 2, "finish_reason": "tool_calls"},
+            {"event": "tool_call", "v": 1, "tool": "read_file", "duration_ms": 0, "outcome": "blocked", "repeat_sig": "aaaaaaaaaaaaaaaa"},
+            {"event": "tool_call", "v": 1, "tool": "bash", "duration_ms": 25, "outcome": "ok", "repeat_sig": "bbbbbbbbbbbbbbbb"},
+            {"event": "harness_signal", "v": 1, "kind": "cycle_blocked"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            tdir = _make_trial(job, "jsonl_only", "1", reward=0.0, itsy_txt="")
+            (tdir / "agent" / "itsy.txt").unlink()
+            (tdir / "agent" / "telemetry.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n"
+            )
+            rec = extract_trial_telemetry(tdir, prefer_cached=False)
+        self.assertEqual(rec["tools"]["calls"], 4)
+        self.assertEqual(rec["tools"]["errors"], 1)
+        self.assertEqual(rec["tools"]["non_zero_exits"], 1)
+        self.assertEqual(rec["tools"]["blocked"], 1)
+        self.assertEqual(rec["tools"]["duration_ms"], 67)
+        self.assertEqual(rec["tools"]["command_thrash"], 2)
+        self.assertEqual(rec["llm"]["wall_ms"], 280)
+        self.assertEqual(rec["warnings"]["total"], 1)
+        self.assertEqual(rec["warnings"]["by_type"]["cycle_blocked"], 1)
 
 
 class StatsAndCompareTests(unittest.TestCase):
@@ -311,6 +344,109 @@ class StatsAndCompareTests(unittest.TestCase):
             rep_drop = compare_job_sets([base_dir], [drop_dir], n_bootstrap=200)
             self.assertEqual(rep_drop["verdict"], "REGRESSION")
             self.assertEqual(rep_drop["exit_code"], 1)
+
+    def test_compare_rejects_harbor_exception_and_partial_drop_efficiency_win(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir, err_dir, quit_early_dir = root / "base", root / "err", root / "early"
+            for i in range(4):
+                # Baseline: 0/4 pass, 75% partial score, 100s, high tokens
+                _make_trial(
+                    base_dir, f"t{i}", "1", reward=0.0, agent_secs=100.0,
+                    pytest_line="=== 3 passed, 1 failed in 0.50s ===",
+                    chat_calls=[_chat_entry(0, 2000, 0, 100), _chat_entry(1, 2500, 1800, 100)],
+                )
+                # Candidate 1: gives up early (saves >40% tokens & time) but tanks partial score to 25%
+                _make_trial(
+                    quit_early_dir, f"t{i}", "1", reward=0.0, agent_secs=30.0,
+                    pytest_line="=== 1 passed, 3 failed in 0.50s ===",
+                    chat_calls=[_chat_entry(0, 1000, 0, 40), _chat_entry(1, 1100, 950, 40)],
+                )
+                # Candidate 2: crashes with a Harbor exception on t0 while looking faster
+                tdir = _make_trial(
+                    err_dir, f"t{i}", "1", reward=0.0, agent_secs=20.0,
+                    pytest_line="=== 3 passed, 1 failed in 0.50s ===",
+                    chat_calls=[_chat_entry(0, 1000, 0, 40)],
+                )
+                if i == 0:
+                    rj = json.loads((tdir / "result.json").read_text())
+                    rj["exception_info"] = {"exception_type": "NonZeroAgentExitCodeError"}
+                    (tdir / "result.json").write_text(json.dumps(rj))
+
+            rep_early = compare_job_sets([base_dir], [quit_early_dir], n_bootstrap=200)
+            self.assertNotEqual(rep_early["verdict"], "EFFICIENCY_WIN")
+            self.assertEqual(rep_early["exit_code"], 2)
+
+            rep_err = compare_job_sets([base_dir], [err_dir], n_bootstrap=200)
+            self.assertEqual(rep_err["verdict"], "REGRESSION")
+            self.assertEqual(rep_err["exit_code"], 1)
+
+    def test_pass_at_k_uneven_seeds_uses_k_min_slice(self):
+        # Task t1 fails seed 0 and passes seed 1; task t2 only has seed 0 (fail).
+        # At k_min=1, pass@1 must only inspect outcomes[:1], giving 0.0 (not 0.5).
+        by_task = {"t1": [False, True], "t2": [False]}
+        p_at, p_pow, k = compute_pass_at_and_pow_k(by_task)
+        self.assertEqual(k, 1)
+        self.assertEqual(p_at, 0.0)
+        self.assertEqual(p_pow, 0.0)
+
+    def test_micro_bench_compare_fails_on_zero_matched_tasks(self):
+        fast_eval_scripts = BENCH_DIR.parent / "fast-eval-loop" / "scripts"
+        if str(fast_eval_scripts) not in sys.path:
+            sys.path.insert(0, str(fast_eval_scripts))
+        import micro_bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_p = Path(tmp) / "base.json"
+            base_p.write_text(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "name": "task_a",
+                                "seed": 42,
+                                "passed": True,
+                                "assertions_passed": 2,
+                                "assertions_total": 2,
+                                "duration_s": 5.0,
+                                "tool_calls": 3,
+                                "warnings": 0,
+                                "tool_errors": 0,
+                            }
+                        ]
+                    }
+                )
+            )
+            cur = {
+                "results": [
+                    {
+                        "name": "task_unrelated",
+                        "seed": 42,
+                        "passed": True,
+                        "assertions_passed": 2,
+                        "assertions_total": 2,
+                        "duration_s": 5.0,
+                        "tool_calls": 3,
+                        "warnings": 0,
+                        "tool_errors": 0,
+                    }
+                ]
+            }
+            rc = micro_bench.evaluate_comparison(base_p, cur)
+            self.assertEqual(rc, 1)
+
+    def test_run_capability_bench_rejects_unknown_flags(self):
+        import subprocess
+
+        script = TB21_DIR / "run_capability_bench.sh"
+        res = subprocess.run(
+            [str(script), "--unknown-bogus-flag"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("unknown option", res.stderr)
 
 
 class SuiteManifestTests(unittest.TestCase):

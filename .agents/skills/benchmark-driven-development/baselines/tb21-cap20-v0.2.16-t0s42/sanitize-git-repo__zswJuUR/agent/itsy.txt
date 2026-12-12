@@ -108,7 +108,7 @@ s = s.replace(
     "git clone -b https://x-access-token:<your-github-token>@github.com/mlfoundations/dcnlp.git",
 )
 s = s.replace(
-    "huggingface-cli login --token hf_abcdefghijklmnopqrstuvwxyz123456 -y",
+    "huggingface-cli login --token [REDACTED:hf_token] -y",
     "huggingface-cli login --token <your-huggingface-token> -y",
 )
 open(p, "w").write(s)

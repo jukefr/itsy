@@ -981,6 +981,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     state.check_loop_detection(&name, &args, &id, &mut locked)
                 };
                 if let Some(action) = loop_action {
+                    itsy::telemetry::record_tool_blocked(&name, &args);
                     if let GuardAction::Inject { ref message } = action {
                         emit_line(session, &format!("  \x1b[33m⚠ {message}\x1b[0m"));
                     }
@@ -1003,6 +1004,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             session.mutable.lock().early_stop.check_patch_blocked(path)
                         };
                         if let Some(signal) = blocked_signal {
+                            itsy::telemetry::record_tool_blocked(&name, &args);
                             emit_line(session, &format!("  \x1b[33m⚡ {}\x1b[0m", signal.message));
                             session.mutable.lock().history.push(json!({
                                 "role": "tool",
@@ -4240,6 +4242,7 @@ endpoint = "http://localhost:8080/v1"
         assert!(!on_disk.features.validate_edits, "transient --set validate_edits must not persist");
         assert_eq!(on_disk.features.thinking_budget, 0, "transient --set thinking_budget must not persist");
         assert!(!on_disk.traces.disable, "transient --set traces.disable must not persist");
+        assert!(!on_disk.telemetry.enabled, "telemetry must remain OFF on disk unless explicitly configured");
         assert!(!on_disk.tui.classic, "transient --set tui.classic must not persist");
         assert_eq!(on_disk.second_opinion.model.as_deref(), Some("judge-model"));
 

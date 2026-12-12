@@ -56,7 +56,7 @@ Keep everyday iteration fast, reproducible, and strictly sequential (`--n-concur
    ITSY_SEEDS="42 101" ./.agents/skills/terminal-bench-2-1/run_capability_bench.sh feat-<name>-cap20
    python3 .agents/skills/benchmark-driven-development/eval_compare.py \
        --base .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42 \
-       --base .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s101 \
+       --base .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.17-t0s101 \
        --cand jobs/feat-<name>-cap20-s42 \
        --cand jobs/feat-<name>-cap20-s101
    ```

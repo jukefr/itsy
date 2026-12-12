@@ -45,7 +45,15 @@ while [ $# -gt 0 ]; do
             sed -n '4,20p' "$0"
             exit 0
             ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            exit 2
+            ;;
         *)
+            if [ -n "$JOB_PREFIX" ]; then
+                echo "error: unexpected extra argument: $1" >&2
+                exit 2
+            fi
             JOB_PREFIX="$1"
             shift
             ;;
@@ -130,12 +138,20 @@ print(f"{total_tasks} tasks across {len(datasets)} datasets")
 PYEOF
 }
 
+TMP_CFGS=()
+cleanup_tmp_cfgs() {
+    if [ "${#TMP_CFGS[@]}" -gt 0 ]; then
+        rm -f "${TMP_CFGS[@]}"
+    fi
+}
+trap cleanup_tmp_cfgs EXIT
+
 run_one_seed() {
     local job_name="$1"
     local cur_seed="$2"
     local tmp_cfg
     tmp_cfg="$(mktemp /tmp/harbor-cap-XXXXXX.json)"
-    trap 'rm -f "$tmp_cfg"' RETURN
+    TMP_CFGS+=("$tmp_cfg")
 
     local summary_line
     summary_line="$(build_harbor_config "$job_name" "$tmp_cfg")"

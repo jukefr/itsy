@@ -216,9 +216,9 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let mut length_retried = false;
     let mut output_loop_retried = false;
     let mut thinking_overflowed = false;
+    let mut call_started = std::time::Instant::now();
     loop {
         attempt += 1;
-        let call_started = std::time::Instant::now();
         let res = match HTTP_CLIENT
             .post(&url)
             .timeout(ctx.timeout)
@@ -371,6 +371,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         {
             length_retried = true;
             thinking_overflowed = true;
+            crate::telemetry::record_signal(crate::telemetry::SignalKind::ThinkingBudgetOverflow);
             emit_client_stderr(
                 "  \x1b[33m⚠ finish_reason=length with thinking enabled — \
                  retrying with thinking disabled\x1b[0m",
@@ -381,6 +382,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 .and_then(|v| v.as_str())
                 .filter(|r| !reasoning_is_looping(r));
             prepare_thinking_disabled_retry(&mut body, ctx.base_url, tokens, true, partial);
+            call_started = std::time::Instant::now();
             continue;
         }
 
@@ -551,8 +553,8 @@ pub async fn chat_completion_streaming(
     let mut output_loop_retried = false;
     let mut thinking_overflowed = false;
 
+    let call_started = std::time::Instant::now();
     let (mut value, call_wall_ms) = loop {
-        let call_started = std::time::Instant::now();
         let res = match HTTP_CLIENT
             .post(&url)
             .timeout(ctx.timeout)

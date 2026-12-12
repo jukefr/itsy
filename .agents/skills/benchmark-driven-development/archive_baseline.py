@@ -77,8 +77,8 @@ def archive_job(src_job: Path, dst_dir: Path, overwrite: bool = False) -> dict:
                 df = t_dst / rel
                 df.parent.mkdir(parents=True, exist_ok=True)
                 if rel in ("agent/itsy.txt", "verifier/test-stdout.txt"):
-                    raw = sf.read_text(encoding="utf-8", errors="replace")
-                    df.write_text(redact_archived_text(raw), encoding="utf-8")
+                    raw = sf.read_bytes().decode("utf-8", errors="replace")
+                    df.write_bytes(redact_archived_text(raw).encode("utf-8"))
                 else:
                     shutil.copy2(sf, df)
 

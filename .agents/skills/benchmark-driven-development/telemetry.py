@@ -61,7 +61,8 @@ BUDGET_WARNING_KEYS = {
 
 TOOL_ERROR_RE = re.compile(
     r"✗ (?:Patch failed|old_str|Target not found|Missing|Invalid|Refused|"
-    r"read_and_patch rejected|write_file rejected|Blocking command detected)"
+    r"read_and_patch rejected|write_file rejected|read_file rejected|append_file rejected|"
+    r"Blocking command detected|Failed to parse args|File not found|File already exists)"
 )
 NON_ZERO_EXIT_RE = re.compile(r"✗ Exit code \d+")
 TOOL_LINE_RE = re.compile(r"⚙\s+(\S+)")
@@ -115,8 +116,12 @@ def _normalize_tool_sig(tc: dict[str, Any]) -> tuple[str, str]:
     return (name, norm)
 
 
-def parse_telemetry_jsonl(jsonl_path: Path) -> dict[str, Any]:
-    """Parse opt-in anonymised `telemetry.jsonl` emitted by itsy (`--set telemetry.enabled=true`)."""
+def parse_telemetry_jsonl_paths(jsonl_paths: list[Path]) -> dict[str, Any]:
+    """Parse one or more opt-in anonymised `telemetry.jsonl` / `metrics-*.jsonl` files."""
+    existing = [p for p in jsonl_paths if p.is_file()]
+    if not existing:
+        return _empty_log_metrics()
+
     llm_calls = 0
     retry_calls = 0
     prompt_tokens = 0
@@ -134,96 +139,109 @@ def parse_telemetry_jsonl(jsonl_path: Path) -> dict[str, Any]:
     prefill_ms = 0.0
     decode_ms = 0.0
     has_timings = False
+    llm_wall_ms = 0
+    tool_duration_ms = 0
 
     tool_mix: Counter[str] = Counter()
     tool_calls_log = 0
     tool_errors = 0
     non_zero_exits = 0
+    tool_blocked = 0
     bash_timeouts = 0
     command_thrash = 0
-    prev_repeat_sig: str | None = None
+    prev_batch_sigs: set[str] = set()
+    cur_batch_sigs: set[str] = set()
     prev_prompt_tokens: int | None = None
     signals_by_type: Counter[str] = Counter()
 
-    if not jsonl_path.is_file():
-        return _empty_log_metrics()
+    for jsonl_path in existing:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
 
-    with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(ev, dict):
-                continue
+                kind = ev.get("event")
+                if kind == "llm_call":
+                    if cur_batch_sigs:
+                        prev_batch_sigs = cur_batch_sigs
+                        cur_batch_sigs = set()
+                    llm_calls += 1
+                    attempt = ev.get("attempt", 1)
+                    if isinstance(attempt, int) and attempt > 1:
+                        retry_calls += 1
+                    pt = int(ev.get("prompt_tokens") or 0)
+                    ct = int(ev.get("completion_tokens") or 0)
+                    prompt_tokens += pt
+                    completion_tokens += ct
+                    if pt > peak_prompt_tokens:
+                        peak_prompt_tokens = pt
+                    if call1_prompt_tokens is None and pt > 0:
+                        call1_prompt_tokens = pt
 
-            kind = ev.get("event")
-            if kind == "llm_call":
-                llm_calls += 1
-                attempt = ev.get("attempt", 1)
-                if isinstance(attempt, int) and attempt > 1:
-                    retry_calls += 1
-                pt = int(ev.get("prompt_tokens") or 0)
-                ct = int(ev.get("completion_tokens") or 0)
-                prompt_tokens += pt
-                completion_tokens += ct
-                if pt > peak_prompt_tokens:
-                    peak_prompt_tokens = pt
-                if call1_prompt_tokens is None and pt > 0:
-                    call1_prompt_tokens = pt
+                    cached_val = ev.get("cached_tokens")
+                    if cached_val is not None:
+                        has_cached_reporting = True
+                        cached = int(cached_val)
+                        cached_tokens += cached
+                        cached_prompt_denom += pt
+                        uncached_prompt_tokens += max(0, pt - cached)
+                        if llm_calls >= 2:
+                            steady_cached += cached
+                            steady_prompt += pt
+                            if prev_prompt_tokens and prev_prompt_tokens >= 500 and cached < 0.5 * prev_prompt_tokens:
+                                kv_cache_drops += 1
+                    else:
+                        uncached_prompt_tokens += pt
 
-                cached_val = ev.get("cached_tokens")
-                if cached_val is not None:
-                    has_cached_reporting = True
-                    cached = int(cached_val)
-                    cached_tokens += cached
-                    cached_prompt_denom += pt
-                    uncached_prompt_tokens += max(0, pt - cached)
-                    if llm_calls >= 2:
-                        steady_cached += cached
-                        steady_prompt += pt
-                        if prev_prompt_tokens and prev_prompt_tokens >= 500 and cached < 0.5 * prev_prompt_tokens:
-                            kv_cache_drops += 1
-                else:
-                    uncached_prompt_tokens += pt
+                    if pt > 0:
+                        prev_prompt_tokens = pt
 
-                if pt > 0:
-                    prev_prompt_tokens = pt
+                    pm = ev.get("prefill_ms")
+                    dm = ev.get("decode_ms")
+                    if pm is not None or dm is not None:
+                        has_timings = True
+                        if isinstance(pm, (int, float)):
+                            prefill_ms += float(pm)
+                        if isinstance(dm, (int, float)):
+                            decode_ms += float(dm)
+                    wm = ev.get("wall_ms")
+                    if isinstance(wm, (int, float)):
+                        llm_wall_ms += int(wm)
 
-                pm = ev.get("prefill_ms")
-                dm = ev.get("decode_ms")
-                if pm is not None or dm is not None:
-                    has_timings = True
-                    if isinstance(pm, (int, float)):
-                        prefill_ms += float(pm)
-                    if isinstance(dm, (int, float)):
-                        decode_ms += float(dm)
+                elif kind == "tool_call":
+                    tname = str(ev.get("tool") or "")
+                    if tname:
+                        tool_mix[tname] += 1
+                        tool_calls_log += 1
+                    dm_t = ev.get("duration_ms")
+                    if isinstance(dm_t, (int, float)):
+                        tool_duration_ms += int(dm_t)
+                    outcome = ev.get("outcome")
+                    if outcome == "tool_error":
+                        tool_errors += 1
+                    elif outcome == "exit_non_zero":
+                        non_zero_exits += 1
+                    elif outcome == "timeout":
+                        bash_timeouts += 1
+                    elif outcome == "blocked":
+                        tool_blocked += 1
+                    sig = ev.get("repeat_sig")
+                    if isinstance(sig, str) and sig:
+                        if sig in prev_batch_sigs or sig in cur_batch_sigs:
+                            command_thrash += 1
+                        cur_batch_sigs.add(sig)
 
-            elif kind == "tool_call":
-                tname = str(ev.get("tool") or "")
-                if tname:
-                    tool_mix[tname] += 1
-                    tool_calls_log += 1
-                outcome = ev.get("outcome")
-                if outcome == "tool_error":
-                    tool_errors += 1
-                elif outcome == "exit_non_zero":
-                    non_zero_exits += 1
-                elif outcome == "timeout":
-                    bash_timeouts += 1
-                sig = ev.get("repeat_sig")
-                if isinstance(sig, str) and sig:
-                    if prev_repeat_sig == sig:
-                        command_thrash += 1
-                    prev_repeat_sig = sig
-
-            elif kind == "harness_signal":
-                sk = ev.get("kind")
-                if isinstance(sk, str) and sk:
-                    signals_by_type[sk] += 1
+                elif kind == "harness_signal":
+                    sk = ev.get("kind")
+                    if isinstance(sk, str) and sk:
+                        signals_by_type[sk] += 1
 
     if bash_timeouts:
         signals_by_type["bash_timeout"] += bash_timeouts
@@ -240,6 +258,7 @@ def parse_telemetry_jsonl(jsonl_path: Path) -> dict[str, Any]:
     )
 
     return {
+        "has_jsonl": True,
         "llm_calls": llm_calls,
         "retry_calls": retry_calls,
         "prompt_tokens": prompt_tokens,
@@ -253,13 +272,21 @@ def parse_telemetry_jsonl(jsonl_path: Path) -> dict[str, Any]:
         "kv_cache_drops": kv_cache_drops if has_cached_reporting else None,
         "prefill_ms": round(prefill_ms, 1) if has_timings else None,
         "decode_ms": round(decode_ms, 1) if has_timings else None,
+        "llm_wall_ms": llm_wall_ms if llm_calls > 0 else None,
+        "tool_duration_ms": tool_duration_ms if tool_calls_log > 0 else 0,
         "tool_calls_log": tool_calls_log,
         "tool_mix_log": dict(tool_mix),
         "command_thrash": command_thrash,
         "tool_errors_jsonl": tool_errors,
         "non_zero_exits_jsonl": non_zero_exits,
+        "tool_blocked_jsonl": tool_blocked,
         "signals_by_type_jsonl": dict(signals_by_type),
     }
+
+
+def parse_telemetry_jsonl(jsonl_path: Path) -> dict[str, Any]:
+    """Parse opt-in anonymised `telemetry.jsonl` emitted by itsy (`--set telemetry.enabled=true`)."""
+    return parse_telemetry_jsonl_paths([jsonl_path])
 
 
 def parse_itsy_log(log_path: Path) -> dict[str, Any]:
@@ -406,6 +433,7 @@ def parse_itsy_log(log_path: Path) -> dict[str, Any]:
 
 def _empty_log_metrics() -> dict[str, Any]:
     return {
+        "has_jsonl": False,
         "llm_calls": 0,
         "retry_calls": 0,
         "prompt_tokens": 0,
@@ -419,6 +447,8 @@ def _empty_log_metrics() -> dict[str, Any]:
         "kv_cache_drops": None,
         "prefill_ms": None,
         "decode_ms": None,
+        "llm_wall_ms": None,
+        "tool_duration_ms": None,
         "tool_calls_log": 0,
         "tool_mix_log": {},
         "command_thrash": 0,
@@ -595,7 +625,9 @@ def extract_trial_telemetry(trial_dir: Path, prefer_cached: bool = True) -> dict
         partial_score = float(reward) if reward is not None else 0.0
 
     log_m = parse_telemetry_jsonl(jsonl_path) if jsonl_path.is_file() else parse_itsy_log(log_path)
-    txt_m = parse_itsy_txt(trial_dir / "agent" / "itsy.txt")
+    txt_path = trial_dir / "agent" / "itsy.txt"
+    has_txt = txt_path.is_file()
+    txt_m = parse_itsy_txt(txt_path)
 
     # Compute server vs tool/overhead time split when server timings exist.
     tool_and_overhead_ms: float | None = None
@@ -607,6 +639,28 @@ def extract_trial_telemetry(trial_dir: Path, prefer_cached: bool = True) -> dict
 
     tool_calls = txt_m["tool_calls_txt"] if txt_m["tool_calls_txt"] > 0 else log_m["tool_calls_log"]
     tool_mix = txt_m["tool_mix_txt"] if txt_m["tool_calls_txt"] > 0 else log_m["tool_mix_log"]
+
+    # Prefer structured JSONL outcomes over fragile stdout regexes when telemetry.jsonl exists.
+    if log_m.get("has_jsonl"):
+        tool_errors = int(log_m.get("tool_errors_jsonl", 0))
+        non_zero_exits = int(log_m.get("non_zero_exits_jsonl", 0))
+        tool_blocked = int(log_m.get("tool_blocked_jsonl", 0))
+        if has_txt:
+            warnings_by_type = dict(txt_m["warnings_by_type"])
+            # Backfill any structured signal not matched in txt (e.g. stream_stalled).
+            for k, v in (log_m.get("signals_by_type_jsonl") or {}).items():
+                if k in BUDGET_WARNING_KEYS and v > warnings_by_type.get(k, 0):
+                    warnings_by_type[k] = v
+            warnings_total = sum(v for k, v in warnings_by_type.items() if k in BUDGET_WARNING_KEYS)
+        else:
+            warnings_by_type = dict(log_m.get("signals_by_type_jsonl") or {})
+            warnings_total = sum(v for k, v in warnings_by_type.items() if k in BUDGET_WARNING_KEYS)
+    else:
+        tool_errors = txt_m["tool_errors"]
+        non_zero_exits = txt_m["non_zero_exits"]
+        tool_blocked = None
+        warnings_by_type = txt_m["warnings_by_type"]
+        warnings_total = txt_m["warnings_total"]
 
     return {
         "schema_version": 1,
@@ -637,18 +691,21 @@ def extract_trial_telemetry(trial_dir: Path, prefer_cached: bool = True) -> dict
             "kv_cache_drops": log_m["kv_cache_drops"],
             "prefill_ms": log_m["prefill_ms"],
             "decode_ms": log_m["decode_ms"],
+            "wall_ms": log_m.get("llm_wall_ms"),
             "tool_and_overhead_ms": tool_and_overhead_ms,
         },
         "tools": {
             "calls": tool_calls,
             "mix": tool_mix,
-            "errors": txt_m["tool_errors"],
-            "non_zero_exits": txt_m["non_zero_exits"],
+            "errors": tool_errors,
+            "non_zero_exits": non_zero_exits,
+            "blocked": tool_blocked,
+            "duration_ms": log_m.get("tool_duration_ms"),
             "command_thrash": log_m["command_thrash"],
         },
         "warnings": {
-            "total": txt_m["warnings_total"],
-            "by_type": txt_m["warnings_by_type"],
+            "total": warnings_total,
+            "by_type": warnings_by_type,
         },
         "timed_out": txt_m["timed_out"],
     }
@@ -723,6 +780,10 @@ def aggregate_trials(records: list[dict[str, Any]]) -> dict[str, Any]:
         if r["llm"].get("tool_and_overhead_ms") is not None
     ]
     total_overhead_ms = round(sum(oh_vals), 1) if oh_vals else None
+    llm_wall_vals = [r["llm"]["wall_ms"] for r in llm_records if r["llm"].get("wall_ms") is not None]
+    total_llm_wall_ms = sum(llm_wall_vals) if llm_wall_vals else None
+    tool_dur_vals = [r["tools"]["duration_ms"] for r in records if r["tools"].get("duration_ms") is not None]
+    total_tool_duration_ms = sum(tool_dur_vals) if tool_dur_vals else None
 
     total_tool_calls = sum(r["tools"]["calls"] for r in records)
     total_tool_errors = sum(r["tools"]["errors"] for r in records)
@@ -756,6 +817,8 @@ def aggregate_trials(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_kv_drops": total_kv_drops,
         "total_prefill_ms": total_prefill_ms,
         "total_decode_ms": total_decode_ms,
+        "total_llm_wall_ms": total_llm_wall_ms,
+        "total_tool_duration_ms": total_tool_duration_ms,
         "total_tool_overhead_ms": total_overhead_ms,
         "total_tool_calls": total_tool_calls,
         "total_tool_errors": total_tool_errors,
@@ -789,11 +852,26 @@ def print_summary(label: str, records: list[dict[str, Any]], agg: dict[str, Any]
     if agg.get("avg_agent_s") is not None:
         line = f"  Wall time:   {agg['total_agent_s']:.1f}s total ({agg['avg_agent_s']:.1f}s/trial)"
         if agg.get("total_prefill_ms") is not None:
-            line += (
-                f"  [prefill {agg['total_prefill_ms']/1000:.1f}s, "
-                f"decode {agg['total_decode_ms']/1000:.1f}s, "
-                f"tools/oh {(agg['total_tool_overhead_ms'] or 0)/1000:.1f}s]"
-            )
+            if agg.get("total_tool_duration_ms") is not None:
+                unmeasured_ms = max(
+                    0.0,
+                    agg["total_agent_s"] * 1000.0
+                    - agg["total_prefill_ms"]
+                    - agg["total_decode_ms"]
+                    - agg["total_tool_duration_ms"],
+                )
+                line += (
+                    f"  [prefill {agg['total_prefill_ms']/1000:.1f}s, "
+                    f"decode {agg['total_decode_ms']/1000:.1f}s, "
+                    f"tools {agg['total_tool_duration_ms']/1000:.1f}s, "
+                    f"retry/oh {unmeasured_ms/1000:.1f}s]"
+                )
+            else:
+                line += (
+                    f"  [prefill {agg['total_prefill_ms']/1000:.1f}s, "
+                    f"decode {agg['total_decode_ms']/1000:.1f}s, "
+                    f"tools/oh {(agg['total_tool_overhead_ms'] or 0)/1000:.1f}s]"
+                )
         print(line)
     if agg.get("n_with_llm_telemetry"):
         kv_s = f"{agg['kv_cache_hit_rate']*100:.1f}%" if agg.get("kv_cache_hit_rate") is not None else "n/a"

@@ -38,7 +38,7 @@ _BENCH_DIR = Path(__file__).resolve().parent.parent.parent / "benchmark-driven-d
 if str(_BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(_BENCH_DIR))
 
-from telemetry import parse_itsy_log, parse_telemetry_jsonl  # noqa: E402
+from telemetry import parse_itsy_log, parse_telemetry_jsonl_paths  # noqa: E402
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -1082,7 +1082,11 @@ def run_task(
         # Extract opt-in anonymised LLM/KV-cache/timing telemetry before cleanup.
         jsonl_files = sorted(home_dir.rglob("metrics-*.jsonl"))
         if jsonl_files:
-            log_m = parse_telemetry_jsonl(jsonl_files[-1])
+            log_m = parse_telemetry_jsonl_paths(jsonl_files)
+            if logs_dir is not None:
+                suffix = f"-s{seed}" if seed is not None else ""
+                merged = "".join(p.read_text(encoding="utf-8", errors="replace") for p in jsonl_files)
+                (logs_dir / f"{task.name}{suffix}.telemetry.jsonl").write_text(merged, encoding="utf-8")
         else:
             log_files = sorted(home_dir.rglob("itsy-*.log"))
             log_m = parse_itsy_log(log_files[-1]) if log_files else parse_itsy_log(home_dir / "_missing.log")
@@ -1150,6 +1154,10 @@ def evaluate_comparison(base_path: Path, cur: dict) -> int:
             f"{bw:2d}->{cw:2d} ({dw:+2d}) "
             f"{be:2d}->{ce:2d} ({de:+2d})"
         )
+
+    if not matched_b:
+        print("\nGATE: FAIL — 0 matched tasks between baseline and current run")
+        return 1
 
     b_tasks_ok = sum(1 for x in matched_b if x["passed"])
     c_tasks_ok = sum(1 for x in matched_c if x["passed"])

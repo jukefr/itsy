@@ -147,14 +147,18 @@ def compute_pass_at_and_pow_k(
 ) -> tuple[float, float, int]:
     """Compute pass@k (any pass) and pass^k (all pass) across tasks.
 
+    Evaluates each task over its first `k_min` matched seeds so uneven seed
+    counts never bias `pass@k` upward for tasks with extra trials.
     Returns `(pass_at_k, pass_pow_k, k_min)`.
     """
     if not by_task:
         return (0.0, 0.0, 0)
     n_tasks = len(by_task)
-    any_pass = sum(1 for outcomes in by_task.values() if any(outcomes))
-    all_pass = sum(1 for outcomes in by_task.values() if outcomes and all(outcomes))
     k_min = min(len(v) for v in by_task.values())
+    if k_min == 0:
+        return (0.0, 0.0, 0)
+    any_pass = sum(1 for outcomes in by_task.values() if any(outcomes[:k_min]))
+    all_pass = sum(1 for outcomes in by_task.values() if all(outcomes[:k_min]))
     return (any_pass / n_tasks, all_pass / n_tasks, k_min)
 
 
@@ -323,7 +327,14 @@ def compare_job_sets(
         if sum(cand_outcomes_by_task[t]) > sum(base_outcomes_by_task[t])
     ]
 
-    if delta_pass <= -threshold:
+    if cand_agg["n_errored"] > base_agg["n_errored"]:
+        verdict = "REGRESSION"
+        reason = (
+            f"Harbor exceptions increased {base_agg['n_errored']} -> {cand_agg['n_errored']} "
+            f"(Δpass={delta_pass*100:+.1f}pp)"
+        )
+        exit_code = 1
+    elif delta_pass <= -threshold:
         verdict = "REGRESSION"
         reason = f"pass rate dropped {delta_pass*100:+.1f}pp (n01={n01}, n10={n10}, McNemar p={mcnemar_p:.4f})"
         exit_code = 1
@@ -347,7 +358,7 @@ def compare_job_sets(
                 f"confirm with additional seeds for statistical significance"
             )
         exit_code = 0
-    elif not regressed_tasks and delta_pass >= 0.0 and eff_win_reasons:
+    elif not regressed_tasks and delta_pass >= 0.0 and delta_partial > -0.05 and eff_win_reasons:
         verdict = "EFFICIENCY_WIN"
         reason = f"held pass rate ({cand_agg['pass_rate']*100:.1f}%) with {', '.join(eff_win_reasons)}"
         exit_code = 0

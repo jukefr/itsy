@@ -223,10 +223,18 @@ class ItsyAgent(BaseInstalledAgent):
             bench_dir = Path(__file__).resolve().parent.parent / "benchmark-driven-development"
             if str(bench_dir) not in sys.path:
                 sys.path.insert(0, str(bench_dir))
-            from telemetry import parse_itsy_log, parse_itsy_txt, parse_telemetry_jsonl
+            from telemetry import BUDGET_WARNING_KEYS, parse_itsy_log, parse_itsy_txt, parse_telemetry_jsonl
             jsonl_p = self.logs_dir / "telemetry.jsonl"
             log_m = parse_telemetry_jsonl(jsonl_p) if jsonl_p.is_file() else parse_itsy_log(self.logs_dir / "itsy.log")
             txt_m = parse_itsy_txt(out)
+            tool_calls = txt_m["tool_calls_txt"] if txt_m["tool_calls_txt"] > 0 else log_m["tool_calls_log"]
+            if out.exists():
+                warnings = txt_m["warnings_total"]
+            else:
+                warnings = sum(
+                    v for k, v in (log_m.get("signals_by_type_jsonl") or {}).items()
+                    if k in BUDGET_WARNING_KEYS
+                )
             context.metadata = context.metadata or {}
             context.metadata["itsy_telemetry"] = {
                 "llm_calls": log_m["llm_calls"],
@@ -239,8 +247,8 @@ class ItsyAgent(BaseInstalledAgent):
                 "kv_cache_drops": log_m["kv_cache_drops"],
                 "prefill_ms": log_m["prefill_ms"],
                 "decode_ms": log_m["decode_ms"],
-                "tool_calls": txt_m["tool_calls_txt"],
-                "warnings": txt_m["warnings_total"],
+                "tool_calls": tool_calls,
+                "warnings": warnings,
             }
         except Exception:
             pass
