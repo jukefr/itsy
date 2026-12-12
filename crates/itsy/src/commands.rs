@@ -625,6 +625,7 @@ mod tests {
             code_graph: Default::default(),
             tests: Default::default(),
             traces: Default::default(),
+            telemetry: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(),
             diag: Default::default(),

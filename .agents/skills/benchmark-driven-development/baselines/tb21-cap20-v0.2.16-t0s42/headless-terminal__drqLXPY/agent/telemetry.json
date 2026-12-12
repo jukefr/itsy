@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "trial_id": "headless-terminal__drqLXPY",
+  "task": "headless-terminal",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 5,
+    "errors": 0,
+    "total": 7,
+    "ratio": 0.2857
+  },
+  "partial_score": 0.2857,
+  "timing_s": {
+    "env_setup": 0.885,
+    "agent": 240.185,
+    "verifier": 18.938
+  },
+  "llm": {
+    "calls": 39,
+    "retry_calls": 1,
+    "prompt_tokens": 282526,
+    "cached_tokens": 269559,
+    "uncached_prompt_tokens": 12967,
+    "completion_tokens": 8367,
+    "peak_prompt_tokens": 13269,
+    "call1_prompt_tokens": 1962,
+    "kv_cache_hit_rate": 0.9541,
+    "kv_cache_steady_hit_rate": 0.9577,
+    "kv_cache_drops": 0,
+    "prefill_ms": 6754.0,
+    "decode_ms": 86033.0,
+    "tool_and_overhead_ms": 147398.0
+  },
+  "tools": {
+    "calls": 40,
+    "mix": {
+      "bash": 21,
+      "read_file": 5,
+      "write_file": 2,
+      "read_and_patch": 12
+    },
+    "errors": 1,
+    "non_zero_exits": 11,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 3,
+    "by_type": {
+      "thinking_budget_overflow": 1,
+      "bash_timeout": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

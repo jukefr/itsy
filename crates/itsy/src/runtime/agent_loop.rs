@@ -452,6 +452,7 @@ impl TurnState {
                 )
             };
             history.push(json!({"role": "user", "content": content}));
+            crate::telemetry::record_signal(crate::telemetry::SignalKind::WorkspaceProgressNudge);
             return Some(GuardAction::Inject {
                 message: format!(
                     "workspace-progress nudge: {count} tool rounds without workspace edits"
@@ -838,6 +839,7 @@ impl TurnState {
                 "tool_call_id": id,
                 "content": serde_json::to_string(&json!({"result": msg})).unwrap_or_default(),
             }));
+            crate::telemetry::record_signal(crate::telemetry::SignalKind::CycleBlocked);
             return Some(GuardAction::Inject {
                 message: format!("cycle-blocked: {name} re-entered a banned repeating cycle"),
             });

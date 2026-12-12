@@ -1,0 +1,133 @@
+  Connected: http://host.containers.internal:45731/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.16[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:45731/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -la /app/logs | head -50; echo "---"; ls /app/logs | wc -l[0m [90m13ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mhead -5 /app/logs/*.log 2>/dev/null | head -40[0m [90m5ms[0m
+  [90m[tokens] completion=280 thinking~100 (400chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python3 - <<'EOF'
+import os, re, collections
+from datetime import date, timedelta
+ref = date(2025,8,12)
+logs = sorted(os.listdir('logs'))
+print(len(logs), logs[0], logs[-1])
+# check filename date vs line date consistency
+mismatch=0
+for f in logs:
+    md = f.split('_')[0][:10]
+    with open('logs/'+f) as fh:
+        first = fh.readline().strip()
+        m = re.match(r'(\d{4}-\d{2}-\d{2})', first)
+        if m and m.group(1)!=md:
+            mismatch+=1
+print("mismatch", mismatch)
+EOF[0m [90m85ms[0m
+  [90m[tokens] completion=364 thinking~32 (128chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python3 - <<'EOF'
+import os, re, collections
+from datetime import date, timedelta
+ref = date(2025,8,12)
+sev = re.compile(r'\[(ERROR|WARNING|INFO)\]')
+ranges = {
+ 'today': (ref, ref),
+ 'last_7_days': (ref-timedelta(days=6), ref),
+ 'last_30_days': (ref-timedelta(days=29), ref),
+ 'month_to_date': (date(2025,8,1), ref),
+}
+counts = {p: collections.Counter() for p in ranges}
+counts['total'] = collections.Counter()
+files = sorted(os.listdir('logs'))
+for f in files:
+    d = date.fromisoformat(f.split('_')[0][:10])
+    with open('logs/'+f) as fh:
+        for line in fh:
+            m = sev.search(line)
+            if not m: continue
+            s = m.group(1)
+            if d <= ref:
+                for p,(lo,hi) in ranges.items():
+                    if lo <= d <= hi:
+                        counts[p][s]+=1
+                counts['total'][s]+=1
+            else:
+                print("future file", f)
+for p in ['today','last_7_days','last_30_days','month_to_date','total']:
+    print(p, dict(counts[p]))
+EOF[0m [90m123ms[0m
+  [90m[tokens] completion=331 thinking~23 (94chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && for s in ERROR WARNING INFO; do
+  t=$(grep -h "\[$s\]" logs/*.log | wc -l)
+  echo "$s total_grep=$t"
+done
+echo "--- spot check today (2025-08-12) ---"
+grep -h "\[ERROR\]" logs/2025-08-12_*.log | wc -l
+grep -h "\[WARNING\]" logs/2025-08-12_*.log | wc -l
+grep -h "\[INFO\]" logs/2025-08-12_*.log | wc -l
+echo "--- lines without severity ---"
+python3 -c "
+import os
+n=0
+for f in os.listdir('logs'):
+    for line in open('logs/'+f):
+        if not any(re.search(r'\[(ERROR|WARNING|INFO)\]', line) for _ in [0]): n+=1
+" 2>/dev/null || python3 -c "
+import os,re
+n=0
+for f in os.listdir('logs'):
+    for line in open('logs/'+f):
+        if not re.search(r'\[(ERROR|WARNING|INFO)\]', line): n+=1
+print('lines without severity:', n)
+"[0m [90m123ms[0m
+  [90m[tokens] completion=325 thinking~31 (127chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python3 - <<'EOF'
+import csv
+rows = [
+ ('today','ERROR',370),('today','WARNING',463),('today','INFO',1433),
+ ('last_7_days','ERROR',2969),('last_7_days','WARNING',4020),('last_7_days','INFO',12203),
+ ('last_30_days','ERROR',9594),('last_30_days','WARNING',12847),('last_30_days','INFO',38702),
+ ('month_to_date','ERROR',4682),('month_to_date','WARNING',6327),('month_to_date','INFO',19420),
+ ('total','ERROR',14160),('total','WARNING',18772),('total','INFO',56621),
+]
+with open('summary.csv','w',newline='') as fh:
+    w = csv.writer(fh)
+    w.writerow(['period','severity','count'])
+    w.writerows(rows)
+EOF
+cat /app/summary.csv[0m [90m19ms[0m
+Done. [33m/app/summary.csv[0m is written with the required header and 15 rows.
+
+[1mMethod:[0m Parsed all 164 log files (`2025-07-03` through `2025-08-12`, reference date 2025-08-12), extracted the severity token `[ERROR|WARNING|INFO]` from each line, and bucketed by the file's date against each range (today, 7/29-day windows, month-to-date from 2025-08-01).
+
+[1mVerification:[0m
+  [90m•[0m Filename dates match the first line's date in all 164 files (0 mismatches).
+  [90m•[0m No log lines fall after the reference date.
+- Independent [33mgrep -h[0m totals per severity match the Python counts exactly (ERROR 14160, WARNING 18772, INFO 56621).
+- Today's per-file counts (370/463/1433) match the [33mtoday[0m row.
+
+[1mResults:[0m
+
+| period | ERROR | WARNING | INFO |
+|---|---|---|---|
+| today | 370 | 463 | 1433 |
+| last_7_days | 2969 | 4020 | 12203 |
+| last_30_days | 9594 | 12847 | 38702 |
+| month_to_date | 4682 | 6327 | 19420 |
+| total | 14160 | 18772 | 56621 |
+
+Note: 4994 lines in the corpus contain no severity token and were excluded from all counts.
+
+[90m  ─── 6 tool calls this turn ───[0m

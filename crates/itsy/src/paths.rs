@@ -152,6 +152,12 @@ pub fn recordings_dir() -> PathBuf {
     config_dir().join("recordings")
 }
 
+/// Directory for opt-in local-only anonymised telemetry JSONL files
+/// (never created unless `[telemetry].enabled = true`).
+pub fn telemetry_dir() -> PathBuf {
+    config_dir().join("telemetry")
+}
+
 /// Project-keyed state root for `cwd`.
 pub fn project_dir(cwd: &Path) -> PathBuf {
     config_dir().join("projects").join(project_id(cwd))

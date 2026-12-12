@@ -803,6 +803,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                             ),
                         )
                     };
+                    itsy::telemetry::record_signal(itsy::telemetry::SignalKind::StuckRecovery);
                     emit_line(
                         session,
                         &format!("\n  \x1b[33m⚠ stuck — {warn_label}, injecting recovery directive ({used}/{max_used})\x1b[0m"),
@@ -831,6 +832,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                     state.recent_response_keys.clear();
                     continue;
                 }
+                itsy::telemetry::record_signal(itsy::telemetry::SignalKind::StuckTurnEnded);
                 emit_line(
                     session,
                     "\n  \x1b[31m⚠ stuck — repeating response/tool cycle after recovery, ending turn\x1b[0m",
@@ -1074,6 +1076,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                 );
                 let (rec_status, rec_summary) = tool_result_summary(&name, &result, elapsed_ms);
                 itsy::recorder::record_tool_call(&name, rec_status, &rec_summary, elapsed_ms);
+                itsy::telemetry::record_tool_call(&name, &args, &result, elapsed_ms);
 
                 // Fullscreen tool-call counter.
                 let fs_handle = session.mutable.lock().fullscreen.clone();
@@ -1568,6 +1571,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
                         && !itsy::tools_impl::dedup::bash_writes_workspace_file(&args)
                         && state.record_bash_outcome(command, &tool_content)
                     {
+                        itsy::telemetry::record_signal(itsy::telemetry::SignalKind::BashStagnation);
                         emit_line(
                             session,
                             "  \x1b[33m⚠ bash stagnation: 4 near-identical commands with identical output — injecting recovery directive\x1b[0m",
@@ -1830,6 +1834,7 @@ async fn handle_turn(prompt_in: &str, session: &AgentSession) -> Option<String> 
             && !available_verify_cmds.is_empty()
         {
             state.pre_completion_verify_nudges += 1;
+            itsy::telemetry::record_signal(itsy::telemetry::SignalKind::PreCompletionNudge);
             let cmds = available_verify_cmds.join(" or ");
             emit_line(
                 session,

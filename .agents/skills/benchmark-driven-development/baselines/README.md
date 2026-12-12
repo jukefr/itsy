@@ -1,38 +1,41 @@
 # baselines/
 
-Compact Harbor result snapshots for Terminal-Bench 2.1 regression comparisons.
+Compact git-friendly Harbor and Tier-1 snapshots for `itsy` regression guardrails and multi-dataset Capability Eval comparisons.
 
-Store only `result.json`, each trial's `result.json`, and each trial's `verifier/reward.txt` (never multi-MB agent chat logs):
+Every Harbor snapshot is created with `archive_baseline.py`, which stores `result.json`, `config.json`, per-trial `result.json`, `verifier/reward.txt`, `verifier/test-stdout.txt`, `agent/itsy.txt`, and `agent/telemetry.json` (~1–2 KiB/trial extracted from `agent/itsy.log` so full KV-cache, token, timing, and thrashing metrics survive without committing multi-MB raw chat logs).
+
+## Current `v0.2.16` baselines (exact `v0.2.13` `83f7446` runtime + SSE `timings` telemetry)
 
 ```text
 baselines/
-  tb21-fast-v0.2.0/         # v0.2.0 fast regression baseline (3 tasks x 1 attempt)
-  tb21-release-v0.2.0/      # v0.2.0 release baseline (5 difficulty-tiered tasks x 2 attempts)
-  tb21-fast-v0.2.7/         # v0.2.7 fast regression baseline (3/3, 4m 57s)
-  tb21-release-v0.2.7/      # v0.2.7 release baseline (7/10, 24m 29s)
-  tb21-fast-v0.2.9/         # v0.2.9 fast regression baseline (3/3, 3m 24s)
-  tb21-release-v0.2.9/      # v0.2.9 release baseline (7/10, 15m 44s)
-  tb21-release-post-v0.2.11/ # post-v0.2.11 main (1cba1e6) release baseline (8/10, 17m 04s)
+  tier1-micro-v0.2.16-t0s42.json      # Tier-1 host micro-bench (10/10, 40/40, KV & prefill/decode telemetry)
+  tier1-micro-v0.2.16-t0s42-101.json  # Tier-1 multi-seed (20/20, 80/80)
+  tb21-canary-v0.2.16-t0s42/          # Tier-2R 4-task regression floor (4/4, temp=0, seed=42)
+  tb21-canary-v0.2.16-t01s42/         # Tier-2R 4-task production-temp headroom (3/4, temp=0.1, seed=42)
+  tb21-cap20-v0.2.16-t0s42/           # Tier-2C 20-task multi-dataset Capability baseline (temp=0, seed=42)
+  tb21-release-v0.2.13/               # Tier-3 5-tier x 2-attempt Release baseline (8/10, 16m 00s)
 ```
+
+Historical baselines (`v0.2.0`, `v0.2.7`, `v0.2.9`, `post-v0.2.11`, superseded `v0.2.14` & `v0.2.15`) are preserved alongside them for longitudinal reference.
 
 ## Snapshot a run
 
 ```bash
-JOB=tb21-fast-my-branch
-mkdir -p ".agents/skills/benchmark-driven-development/baselines/$JOB"
-cp "jobs/$JOB/result.json" ".agents/skills/benchmark-driven-development/baselines/$JOB/"
-for d in "jobs/$JOB"/*/; do
-  name=$(basename "$d")
-  mkdir -p ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/verifier"
-  cp "$d/result.json" ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/"
-  [ -f "$d/verifier/reward.txt" ] && cp "$d/verifier/reward.txt" ".agents/skills/benchmark-driven-development/baselines/$JOB/$name/verifier/"
-done
+python3 .agents/skills/benchmark-driven-development/archive_baseline.py jobs/<job-name>
 ```
 
-## Compare two runs
+## Compare baseline vs candidate
 
 ```bash
-python3 .agents/skills/benchmark-driven-development/diff.py \
-  .agents/skills/benchmark-driven-development/baselines/tb21-release-v0.2.9 \
-  jobs/<new-job-name>
+# Single-seed or strict-subset (e.g. fast12 vs full20) comparison
+python3 .agents/skills/benchmark-driven-development/eval_compare.py \
+  .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42 \
+  jobs/<candidate-job>
+
+# Multi-seed comparison (pass@k, pass^k, exact McNemar p, task-clustered 95% CI)
+python3 .agents/skills/benchmark-driven-development/eval_compare.py \
+  --base .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42 \
+  --base .agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s101 \
+  --cand jobs/<cand>-s42 \
+  --cand jobs/<cand>-s101
 ```

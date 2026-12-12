@@ -15,6 +15,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SKILL_DIR="${REPO_ROOT}/.agents/skills/terminal-bench-2-1"
+BENCH_SKILL_DIR="${REPO_ROOT}/.agents/skills/benchmark-driven-development"
 
 MODEL="${ITSY_MODEL:-mimo-v2.6:latest}"
 BASE_URL="${ITSY_BASE_URL:-http://127.0.0.1:11434/v1}"
@@ -76,6 +77,9 @@ run_one_seed() {
         --n-concurrent 1 \
         --job-name "$job_name" \
         --jobs-dir "${REPO_ROOT}/jobs"
+
+    echo ""
+    python3 "${BENCH_SKILL_DIR}/telemetry.py" --write "${REPO_ROOT}/jobs/${job_name}"
 }
 
 if [ -n "$SEEDS" ]; then

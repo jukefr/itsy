@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "trial_id": "git-leak-recovery__VW3gGn3",
+  "task": "git-leak-recovery",
+  "dataset": "tb21-code-debug",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 5,
+    "failed": 0,
+    "errors": 0,
+    "total": 5,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 1.153,
+    "agent": 10.615,
+    "verifier": 6.019
+  },
+  "llm": {
+    "calls": 7,
+    "retry_calls": 0,
+    "prompt_tokens": 18705,
+    "cached_tokens": 16592,
+    "uncached_prompt_tokens": 2113,
+    "completion_tokens": 745,
+    "peak_prompt_tokens": 3154,
+    "call1_prompt_tokens": 1922,
+    "kv_cache_hit_rate": 0.887,
+    "kv_cache_steady_hit_rate": 0.9252,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 6,
+    "mix": {
+      "bash": 6
+    },
+    "errors": 0,
+    "non_zero_exits": 1,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "trial_id": "pypi-server__qQvRfiD",
+  "task": "pypi-server",
+  "dataset": "tb21-code-debug",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 1,
+    "failed": 0,
+    "errors": 0,
+    "total": 1,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 0.742,
+    "agent": 99.797,
+    "verifier": 4.141
+  },
+  "llm": {
+    "calls": 43,
+    "retry_calls": 0,
+    "prompt_tokens": 303129,
+    "cached_tokens": 291237,
+    "uncached_prompt_tokens": 11892,
+    "completion_tokens": 6675,
+    "peak_prompt_tokens": 12827,
+    "call1_prompt_tokens": 2009,
+    "kv_cache_hit_rate": 0.9608,
+    "kv_cache_steady_hit_rate": 0.9635,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 45,
+    "mix": {
+      "bash": 40,
+      "write_file": 5
+    },
+    "errors": 0,
+    "non_zero_exits": 7,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

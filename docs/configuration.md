@@ -47,6 +47,10 @@ auto_commit = false
 
 [updates]
 check = true
+
+[telemetry]
+# Strictly opt-in, local-only, entirely anonymised harness metrics (default: false).
+enabled = false
 ```
 
 ## Built-in themes
@@ -85,12 +89,22 @@ Most settings live in `~/.config/itsy/config.toml` and `Ctrl+,` (`/config`). Any
 
 When `[updates].check = true` (default), `itsy` checks GitHub Releases asynchronously when the fullscreen TUI launches. If a newer release exists, a badge appears in the top header bar (`↑ vX.Y.Z (Ctrl+U)`). Press `Ctrl+U` on an empty prompt (or run `/update install` or `itsy --update`) to verify SHA-256, smoke-test `--version`, and swap the binary atomically.
 
+## Opt-in local telemetry
+
+`itsy` collects **zero** telemetry by default (`[telemetry].enabled = false`) and **never** transmits telemetry over the network.
+
+If you explicitly opt in via `[telemetry].enabled = true` in `config.toml` or `--set telemetry.enabled=true` (for example during local benchmarking), `itsy` appends strictly anonymised JSONL metrics to `~/.config/itsy/telemetry/metrics-YYYYMMDD.jsonl` (`0600` permissions, local disk only):
+
+- **Recorded (numeric and closed-enum metrics only):** token counts (`prompt_tokens`, `cached_tokens`, `completion_tokens`), server prefill/decode timings (`prefill_ms`, `decode_ms`) and wall duration, allowlisted built-in tool names (plugin/MCP tools collapse to `"external"`), closed outcome buckets (`ok`, `tool_error`, `exit_non_zero`, `timeout`, `blocked`), harness guard signal enums, and an ephemeral per-process salted repeat hash for duplicate-call detection.
+- **Never recorded:** prompts, model replies, thinking text, code snippets, file contents, file paths, working directory names or hashes, usernames, hostnames, model names/URLs/endpoints, API keys, or tool/command arguments.
+
 ## Storage layout
 
 | Data | Location |
 | --- | --- |
 | Config file | `~/.config/itsy/config.toml` |
 | User skills & plugins | `~/.config/itsy/skills/`, `~/.config/itsy/plugins/` |
+| Opt-in local telemetry | `~/.config/itsy/telemetry/` (created only when `[telemetry].enabled = true`) |
 | Per-project state | `~/.config/itsy/projects/<hash>/` |
 | Memory & code graph DBs | `~/.config/itsy/projects/<hash>/memory.db`, `codegraph.db` |
 | Sessions, snapshots, traces | `sessions/`, `snapshots/`, `traces/` under the project directory |

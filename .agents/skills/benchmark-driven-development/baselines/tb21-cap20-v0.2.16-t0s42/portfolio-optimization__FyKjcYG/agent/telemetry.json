@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "trial_id": "portfolio-optimization__FyKjcYG",
+  "task": "portfolio-optimization",
+  "dataset": "tb21-data-science",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 6,
+    "failed": 0,
+    "errors": 0,
+    "total": 6,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 0.969,
+    "agent": 240.139,
+    "verifier": 55.795
+  },
+  "llm": {
+    "calls": 33,
+    "retry_calls": 3,
+    "prompt_tokens": 469645,
+    "cached_tokens": 450860,
+    "uncached_prompt_tokens": 18785,
+    "completion_tokens": 9881,
+    "peak_prompt_tokens": 20439,
+    "call1_prompt_tokens": 2021,
+    "kv_cache_hit_rate": 0.96,
+    "kv_cache_steady_hit_rate": 0.9618,
+    "kv_cache_drops": 0,
+    "prefill_ms": 8063.0,
+    "decode_ms": 100747.0,
+    "tool_and_overhead_ms": 131329.0
+  },
+  "tools": {
+    "calls": 34,
+    "mix": {
+      "read_file": 10,
+      "bash": 21,
+      "read_and_patch": 3
+    },
+    "errors": 2,
+    "non_zero_exits": 1,
+    "command_thrash": 2
+  },
+  "warnings": {
+    "total": 5,
+    "by_type": {
+      "thinking_budget_overflow": 1,
+      "thinking_degen_loop": 2,
+      "stuck_recovery": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

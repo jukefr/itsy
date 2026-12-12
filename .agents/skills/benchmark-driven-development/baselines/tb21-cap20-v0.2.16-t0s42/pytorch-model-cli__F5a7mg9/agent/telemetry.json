@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "trial_id": "pytorch-model-cli__F5a7mg9",
+  "task": "pytorch-model-cli",
+  "dataset": "tb21-data-science",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 0,
+    "failed": 6,
+    "errors": 0,
+    "total": 6,
+    "ratio": 0.0
+  },
+  "partial_score": 0.0,
+  "timing_s": {
+    "env_setup": 1.167,
+    "agent": 240.194,
+    "verifier": 73.406
+  },
+  "llm": {
+    "calls": 57,
+    "retry_calls": 2,
+    "prompt_tokens": 559809,
+    "cached_tokens": 541162,
+    "uncached_prompt_tokens": 18647,
+    "completion_tokens": 9487,
+    "peak_prompt_tokens": 19639,
+    "call1_prompt_tokens": 1922,
+    "kv_cache_hit_rate": 0.9667,
+    "kv_cache_steady_hit_rate": 0.9685,
+    "kv_cache_drops": 0,
+    "prefill_ms": 9846.0,
+    "decode_ms": 114677.0,
+    "tool_and_overhead_ms": 115671.0
+  },
+  "tools": {
+    "calls": 62,
+    "mix": {
+      "bash": 61,
+      "read_file": 1
+    },
+    "errors": 0,
+    "non_zero_exits": 16,
+    "command_thrash": 2
+  },
+  "warnings": {
+    "total": 4,
+    "by_type": {
+      "thinking_degen_loop": 2,
+      "stuck_recovery": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

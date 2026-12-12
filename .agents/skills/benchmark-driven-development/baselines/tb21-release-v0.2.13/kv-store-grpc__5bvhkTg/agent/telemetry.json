@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "kv-store-grpc__5bvhkTg",
+  "task": "kv-store-grpc",
+  "dataset": "tb21-code-debug",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 7,
+    "failed": 0,
+    "errors": 0,
+    "total": 7,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 1.062,
+    "agent": 60.728,
+    "verifier": 2.579
+  },
+  "llm": {
+    "calls": 26,
+    "retry_calls": 0,
+    "prompt_tokens": 161895,
+    "cached_tokens": 153158,
+    "uncached_prompt_tokens": 8737,
+    "completion_tokens": 3446,
+    "peak_prompt_tokens": 9740,
+    "call1_prompt_tokens": 2089,
+    "kv_cache_hit_rate": 0.946,
+    "kv_cache_steady_hit_rate": 0.9515,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 26,
+    "mix": {
+      "bash": 17,
+      "write_file": 2,
+      "read_file": 1,
+      "read_and_patch": 6
+    },
+    "errors": 0,
+    "non_zero_exits": 2,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

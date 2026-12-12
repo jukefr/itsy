@@ -1,0 +1,51 @@
+{
+  "name": "tb21-capability-20",
+  "description": "Unsaturated 20-task multi-dataset Terminal-Bench 2.1 Capability Eval Suite across all 4 Harbor datasets (target ~30-55% baseline pass rate on local 9B mimo-v2.6 so both capability gains and regressions have strong statistical signal). Includes a 12-task stratified strict subset (`fast: true`) for faster screening against the same 20-task archived baseline.",
+  "default_trial_timeout_secs": 240,
+  "datasets": [
+    {
+      "name": "NovitaAI/tb21-code-debug",
+      "ref": "sha256:dd0437022f9604fb3ed437097360bd49a2d698aa52c1481b0cbbf62546a6b7fb",
+      "tasks": [
+        {"name": "terminal-bench/pypi-server", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/cancel-async-tasks", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/torch-pipeline-parallelism", "fast": true, "band": "near-miss"},
+        {"name": "terminal-bench/headless-terminal", "fast": false, "band": "borderline"},
+        {"name": "terminal-bench/prove-plus-comm", "fast": false, "band": "borderline"},
+        {"name": "terminal-bench/build-pmars", "fast": false, "band": "anchor"}
+      ]
+    },
+    {
+      "name": "NovitaAI/tb21-systems-security",
+      "ref": "sha256:06d0634a5ca55fe8b8ef3ac184decb1a5a2cdd911d87802444ff212d115a5b20",
+      "tasks": [
+        {"name": "terminal-bench/fix-code-vulnerability", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/openssl-selfsigned-cert", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/constraints-scheduling", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/sqlite-with-gcov", "fast": true, "band": "near-miss"},
+        {"name": "terminal-bench/largest-eigenval", "fast": false, "band": "borderline"},
+        {"name": "terminal-bench/sanitize-git-repo", "fast": false, "band": "near-miss"}
+      ]
+    },
+    {
+      "name": "NovitaAI/tb21-file-recovery",
+      "ref": "sha256:783ef0f552a76f6fa2eea80ce433a8ae5e1dfee97f927d30807fa03cdb21723b",
+      "tasks": [
+        {"name": "terminal-bench/log-summary-date-ranges", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/multi-source-data-merger", "fast": true, "band": "borderline"},
+        {"name": "terminal-bench/financial-document-processor", "fast": true, "band": "near-miss"},
+        {"name": "terminal-bench/extract-elf", "fast": false, "band": "near-miss"}
+      ]
+    },
+    {
+      "name": "NovitaAI/tb21-data-science",
+      "ref": "sha256:654fa547936fd901954a3a50ebaa6001fa4f052f0946116923894209a2516723",
+      "tasks": [
+        {"name": "terminal-bench/modernize-scientific-stack", "fast": true, "band": "anchor"},
+        {"name": "terminal-bench/pytorch-model-cli", "fast": true, "band": "near-miss"},
+        {"name": "terminal-bench/portfolio-optimization", "fast": false, "band": "anchor"},
+        {"name": "terminal-bench/mteb-retrieve", "fast": false, "band": "borderline"}
+      ]
+    }
+  ]
+}

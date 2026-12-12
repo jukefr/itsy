@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "fix-git__ewX4vAH",
+  "task": "fix-git",
+  "dataset": "tb21-code-debug",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 0,
+    "errors": 0,
+    "total": 2,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 0.722,
+    "agent": 21.754,
+    "verifier": 5.175
+  },
+  "llm": {
+    "calls": 10,
+    "retry_calls": 0,
+    "prompt_tokens": 39971,
+    "cached_tokens": 35440,
+    "uncached_prompt_tokens": 4531,
+    "completion_tokens": 1601,
+    "peak_prompt_tokens": 5598,
+    "call1_prompt_tokens": 1850,
+    "kv_cache_hit_rate": 0.8866,
+    "kv_cache_steady_hit_rate": 0.9007,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 11,
+    "mix": {
+      "bash": 8,
+      "read_file": 1,
+      "write_file": 1,
+      "read_and_patch": 1
+    },
+    "errors": 1,
+    "non_zero_exits": 1,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

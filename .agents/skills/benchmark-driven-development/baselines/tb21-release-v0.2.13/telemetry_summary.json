@@ -1,0 +1,45 @@
+{
+  "label": "tb21-release-v0.2.13",
+  "summary": {
+    "n_trials": 10,
+    "n_passed": 8,
+    "pass_rate": 0.8,
+    "mean_partial_score": 0.8667,
+    "n_errored": 0,
+    "n_timed_out": 2,
+    "total_agent_s": 792.2,
+    "avg_agent_s": 79.22,
+    "n_with_llm_telemetry": 10,
+    "total_llm_calls": 197,
+    "total_retry_calls": 7,
+    "total_prompt_tokens": 1237845,
+    "total_cached_tokens": 1162733,
+    "total_uncached_prompt_tokens": 75112,
+    "total_completion_tokens": 42644,
+    "kv_cache_hit_rate": 0.9393,
+    "kv_cache_steady_hit_rate": 0.9359,
+    "total_kv_drops": 0,
+    "total_prefill_ms": null,
+    "total_decode_ms": null,
+    "total_tool_overhead_ms": null,
+    "total_tool_calls": 197,
+    "total_tool_errors": 1,
+    "total_non_zero_exits": 24,
+    "total_command_thrash": 5,
+    "tool_mix": {
+      "bash": 171,
+      "write_file": 12,
+      "read_and_patch": 8,
+      "read_file": 6
+    },
+    "total_warnings": 13,
+    "warnings_by_type": {
+      "thinking_degen_loop": 5,
+      "thinking_budget_overflow": 3,
+      "thinking_cooldown": 2,
+      "stuck_recovery": 2,
+      "trial_timeout": 2,
+      "cycle_blocked": 1
+    }
+  }
+}

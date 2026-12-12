@@ -1,0 +1,38 @@
+{
+  "label": "tb21-canary-v0.2.16-t0s42",
+  "summary": {
+    "n_trials": 4,
+    "n_passed": 4,
+    "pass_rate": 1.0,
+    "mean_partial_score": 1.0,
+    "n_errored": 0,
+    "n_timed_out": 0,
+    "total_agent_s": 207.0,
+    "avg_agent_s": 51.74,
+    "n_with_llm_telemetry": 4,
+    "total_llm_calls": 59,
+    "total_retry_calls": 0,
+    "total_prompt_tokens": 251120,
+    "total_cached_tokens": 232429,
+    "total_uncached_prompt_tokens": 18691,
+    "total_completion_tokens": 9432,
+    "kv_cache_hit_rate": 0.9256,
+    "kv_cache_steady_hit_rate": 0.9326,
+    "total_kv_drops": 0,
+    "total_prefill_ms": null,
+    "total_decode_ms": null,
+    "total_tool_overhead_ms": null,
+    "total_tool_calls": 63,
+    "total_tool_errors": 0,
+    "total_non_zero_exits": 11,
+    "total_command_thrash": 0,
+    "tool_mix": {
+      "bash": 57,
+      "write_file": 6
+    },
+    "total_warnings": 1,
+    "warnings_by_type": {
+      "bash_timeout": 1
+    }
+  }
+}

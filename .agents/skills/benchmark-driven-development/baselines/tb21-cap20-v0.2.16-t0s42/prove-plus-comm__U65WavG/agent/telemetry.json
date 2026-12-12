@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "trial_id": "prove-plus-comm__U65WavG",
+  "task": "prove-plus-comm",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 2,
+    "failed": 2,
+    "errors": 0,
+    "total": 4,
+    "ratio": 0.5
+  },
+  "partial_score": 0.5,
+  "timing_s": {
+    "env_setup": 1.01,
+    "agent": 240.207,
+    "verifier": 8.534
+  },
+  "llm": {
+    "calls": 42,
+    "retry_calls": 3,
+    "prompt_tokens": 224063,
+    "cached_tokens": 216668,
+    "uncached_prompt_tokens": 7395,
+    "completion_tokens": 15053,
+    "peak_prompt_tokens": 8876,
+    "call1_prompt_tokens": 1936,
+    "kv_cache_hit_rate": 0.967,
+    "kv_cache_steady_hit_rate": 0.9714,
+    "kv_cache_drops": 0,
+    "prefill_ms": 5693.0,
+    "decode_ms": 175233.0,
+    "tool_and_overhead_ms": 59281.0
+  },
+  "tools": {
+    "calls": 43,
+    "mix": {
+      "read_file": 4,
+      "bash": 25,
+      "write_file": 1,
+      "read_and_patch": 13
+    },
+    "errors": 3,
+    "non_zero_exits": 13,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 5,
+    "by_type": {
+      "thinking_degen_loop": 3,
+      "thinking_cooldown": 1,
+      "workspace_progress_nudge": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

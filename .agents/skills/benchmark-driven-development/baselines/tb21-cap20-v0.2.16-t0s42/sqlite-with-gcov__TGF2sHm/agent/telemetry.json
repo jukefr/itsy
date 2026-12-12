@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "sqlite-with-gcov__TGF2sHm",
+  "task": "sqlite-with-gcov",
+  "dataset": "tb21-systems-security",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 3,
+    "failed": 0,
+    "errors": 0,
+    "total": 3,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 1.521,
+    "agent": 171.308,
+    "verifier": 9.285
+  },
+  "llm": {
+    "calls": 31,
+    "retry_calls": 0,
+    "prompt_tokens": 198520,
+    "cached_tokens": 188680,
+    "uncached_prompt_tokens": 9840,
+    "completion_tokens": 3582,
+    "peak_prompt_tokens": 10584,
+    "call1_prompt_tokens": 1856,
+    "kv_cache_hit_rate": 0.9504,
+    "kv_cache_steady_hit_rate": 0.955,
+    "kv_cache_drops": 0,
+    "prefill_ms": 7389.0,
+    "decode_ms": 47589.0,
+    "tool_and_overhead_ms": 116330.0
+  },
+  "tools": {
+    "calls": 36,
+    "mix": {
+      "bash": 35,
+      "read_file": 1
+    },
+    "errors": 0,
+    "non_zero_exits": 2,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 1,
+    "by_type": {
+      "bash_timeout": 1
+    }
+  },
+  "timed_out": false
+}

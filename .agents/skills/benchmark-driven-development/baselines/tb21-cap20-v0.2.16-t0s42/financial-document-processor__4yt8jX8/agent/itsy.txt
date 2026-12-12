@@ -1,0 +1,205 @@
+  Connected: http://host.containers.internal:45731/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.16[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:45731/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -la /app/documents/ && echo "---" && ls /app/[0m [90m6ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython3 -c "import pdfplumber; print('pdfplumber ok')" 2>&1; python3 -c "import fitz; print('pymupdf ok')" 2>&1; python3 -c "import PyPDF2; print('pypdf2 ok')" 2>&1; python3 -c "import pypdf; print('pypdf ok')" 2>&1; python3 -c "import pytesseract; print('pytesseract ok')" 2>&1; python3 -c "import PIL; print('PIL ok')" 2>&1; python3 -c "import cv2; print('cv2 ok')" 2>&1[0m [90m3ms[0m
+  [31m✗[0m Exit code 127
+  [90m[tokens] completion=134 thinking~10 (42chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mwhich python python2 node npm pdftotext pdftoppm tesseract convert magick gs qpdf 2>&1; echo "---"; ls /usr/bin/ | head -100[0m [90m3ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/local/bin/ 2>&1; echo "---"; find / -name "python*" -type f 2>/dev/null | head -20[0m [90m102ms[0m
+  [90m[tokens] completion=125 thinking~48 (194chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/bin/ | tail -150[0m [90m3ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls /usr/lib/ 2>&1; echo "--- apt check ---"; apt-get install -y --dry-run python3 2>&1 | tail -5[0m [90m12ms[0m
+  [90m[tokens] completion=249 thinking~65 (260chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mtimeout 10 apt-get update 2>&1 | tail -5; echo "EXIT: $?"[0m [90m2811ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mperl -MImage::Magick -e 'print "magick ok\n"' 2>&1; perl -MPDF::ParseStream -e 'print "pdf ok\n"' 2>&1; perl -MImage::ExifTool -e 'print "exif ok\n"' 2>&1; perl -MIO::Uncompress -e 'print "uncompress ok\n"' 2>&1; perl -MCompress::Zlib -e 'print "zlib ok\n"' 2>&1; perl -MIO::Compress::Zlib -e 'print "zlib2 ok\n"' 2>&1[0m [90m7ms[0m
+  [31m✗[0m Exit code 2
+  [90m[tokens] completion=76 thinking~15 (60chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mtimeout 300 apt-get install -y python3 python3-pip poppler-utils 2>&1 | tail -15[0m [90m36491ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython3 -c "import pdfplumber; print('pdfplumber ok')" 2>&1; python3 -c "import fitz; print('pymupdf ok')" 2>&1; python3 -c "import PIL; print('PIL ok')" 2>&1; python3 -c "import pytesseract; print('pytesseract ok')" 2>&1; python3 -c "import cv2; print('cv2 ok')" 2>&1; which pdftotext pdftoppm[0m [90m33ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && for f in *.pdf; do echo "=== $f ==="; pdftotext -layout "$f" - 2>/dev/null | head -60; echo; done[0m [90m42ms[0m
+  [90m[tokens] completion=270 thinking~148 (595chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && for f in *.pdf; do echo "=== $f ==="; pdftotext -layout "$f" - 2>/dev/null; echo; done[0m [90m41ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mtimeout 300 pip3 install --break-system-packages pillow pytesseract 2>&1 | tail -8[0m [90m1041ms[0m
+  [90m[tokens] completion=141 thinking~61 (247chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mwhich tesseract; timeout 300 apt-get install -y tesseract-ocr 2>&1 | tail -5[0m [90m12481ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mtimeout 300 pip3 install --break-system-packages pdfplumber pymupdf 2>&1 | tail -5[0m [90m8245ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && mkdir -p /tmp/ocr && for f in *.jpg; do pdftoppm -r 300 -png "$f" /tmp/ocr 2>/dev/null; done; ls /tmp/ocr/ | head -20[0m [90m104ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && mkdir -p /tmp/ocr && for f in *.jpg; do pdftoppm -r 300 -png "$f" /tmp/ocr 2>/dev/null; done; ls /tmp/ocr/ | head -20[0m [90m92ms[0m
+  [90m[tokens] completion=122 thinking~22 (89chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && mkdir -p /tmp/ocr && python3 -c "
+from PIL import Image
+import glob, os
+for f in glob.glob('*.jpg'):
+    im = Image.open(f).convert('L')
+    im.save('/tmp/ocr/'+f.replace('.jpg','.png'))
+    print(f, im.size)
+"[0m [90m786ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+import glob
+for f in sorted(glob.glob('*.jpg')):
+    im = Image.open(f).convert('L')
+    txt = pytesseract.image_to_string(im, lang='eng')
+    print('===', f, '===')
+    print(txt)
+    print()
+" 2>&1 | head -200[0m [90m14562ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+import glob
+for f in sorted(glob.glob('*.jpg')):
+    im = Image.open(f).convert('L')
+    txt = pytesseract.image_to_string(im, lang='eng')
+    print('===', f, '===')
+    print(txt)
+    print()
+" 2>&1 | sed -n '200,500p'[0m [90m15465ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+import glob
+for f in sorted(glob.glob('*.jpg')):
+    im = Image.open(f).convert('L')
+    txt = pytesseract.image_to_string(im, lang='eng')
+    print('===', f, '===')
+    print(txt)
+    print()
+" 2>&1 | sed -n '500,900p'[0m [90m15681ms[0m
+  [90m[tokens] completion=1358 thinking~727 (2910chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+for f in ['F0oZMhSUm2dO.jpg','ivE2mt3HwvEO.jpg']:
+    im = Image.open(f).convert('L')
+    print('===', f, '===')
+    print(pytesseract.image_to_string(im, lang='eng'))
+    print()
+"[0m [90m1996ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && echo "=== dx0AWchV01ZJ.pdf FULL ===" && pdftotext -layout dx0AWchV01ZJ.pdf - 2>/dev/null[0m [90m12ms[0m
+  [90m[tokens] completion=1090 thinking~510 (2043chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+im = Image.open('F0oZMhSUm2dO.jpg')
+print(im.size)
+im2 = im.resize((im.width//2, im.height//2))
+print(pytesseract.image_to_string(im2, lang='eng'))
+"[0m [90m461ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import pytesseract
+from PIL import Image
+for f in ['2lgKzDuI4E4g.jpg','KrJiw0OZx7jf.jpg']:
+    im = Image.open(f)
+    im2 = im.resize((im.width//2, im.height//2))
+    print('===', f, '===')
+    print(pytesseract.image_to_string(im2, lang='eng'))
+    print()
+"[0m [90m3497ms[0m
+  [33m⚠ workspace-progress nudge: 14 tool rounds without workspace edits[0m
+  [90m[tokens] completion=1495 thinking~259 (1036chars)[0m
+  [36m⚙[0m [36mwrite_file[0m 
+  [32m✓[0m Created [1m/app/process.py[0m (97 lines) [90m4ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python3 process.py[0m [90m17681ms[0m
+  [33m⚠ thinking degeneration loop detected (~460 tokens with no output) — retrying with thinking disabled[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import glob, os
+for f in sorted(glob.glob('*.jpg')):
+    if f in ('F0oZMhSUm2dO.jpg',): continue
+    from PIL import Image
+    import pytesseract
+    im = Image.open(f).convert('L')
+    im = im.resize((im.width//2, im.height//2))
+    print('===', f, '===')
+    print(pytesseract.image_to_string(im, lang='eng'))
+    print()
+" 2>&1 | head -250[0m [90m25ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+import glob
+for f in sorted(glob.glob('*.jpg')):
+    if f in ('F0oZMhSUm2dO.jpg',): continue
+    from PIL import Image
+    import pytesseract
+    im = Image.open(f).convert('L')
+    im = im.resize((im.width//2, im.height//2))
+    print('===', f, '===')
+    print(pytesseract.image_to_string(im, lang='eng'))
+    print()
+" 2>&1 | head -250[0m [90m13ms[0m
+  [90m[tokens] completion=39 thinking~21 (87chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mecho hello[0m [90m1ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 << 'EOF'
+import glob
+for f in sorted(glob.glob('*.jpg')):
+    if f in ('F0oZMhSUm2dO.jpg',): continue
+    from PIL import Image
+    import pytesseract
+    im = Image.open(f).convert('L')
+    im = im.resize((im.width//2, im.height//2))
+    print('===', f, '===')
+    print(pytesseract.image_to_string(im, lang='eng'))
+    print()
+EOF[0m [90m13ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "print('hi')"[0m [90m9ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "print('hi')"[0m [90m9ms[0m
+  [90m[tokens] completion=142 thinking~37 (149chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app/documents && python3 -c "
+from PIL import Image
+import pytesseract
+im = Image.open('2lgKzDuI4E4g.jpg').convert('L')
+print('size', im.size)
+im2 = im.resize((im.width//2, im.height//2))
+print('resized', im2.size)
+print(pytesseract.image_to_string(im2, lang='eng'))
+"[0m [90m267ms[0m
+  [31m✗[0m Exit code 1
+  [90m[tokens] completion=119 thinking~16 (66chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mecho "=== /app/documents ==="; ls -la /app/documents/; echo; echo "=== /app/invoices ==="; ls -la /app/invoices/; echo; echo "=== /app/other ==="; ls -la /app/other/; echo; echo "=== summary.csv ==="; cat /app/invoices/summary.csv[0m [90m7ms[0m
+  [90m[tokens] completion=285 thinking~147 (588chars)[0m
+  [36m⚙[0m [36mbash[0m 
+[itsy-bench] trial timed out after 240s

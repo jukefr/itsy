@@ -48,6 +48,7 @@ pub mod session;
 pub mod session_log;
 pub mod verification;
 pub mod settings;
+pub mod telemetry;
 pub mod token_monitor;
 pub mod tools;
 pub mod tools_impl;

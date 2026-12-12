@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "trial_id": "mteb-retrieve__bMMokMf",
+  "task": "mteb-retrieve",
+  "dataset": "tb21-data-science",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 1,
+    "failed": 1,
+    "errors": 0,
+    "total": 2,
+    "ratio": 0.5
+  },
+  "partial_score": 0.5,
+  "timing_s": {
+    "env_setup": 0.908,
+    "agent": 180.363,
+    "verifier": 47.906
+  },
+  "llm": {
+    "calls": 31,
+    "retry_calls": 0,
+    "prompt_tokens": 181295,
+    "cached_tokens": 172527,
+    "uncached_prompt_tokens": 8768,
+    "completion_tokens": 4041,
+    "peak_prompt_tokens": 9333,
+    "call1_prompt_tokens": 1933,
+    "kv_cache_hit_rate": 0.9516,
+    "kv_cache_steady_hit_rate": 0.9571,
+    "kv_cache_drops": 0,
+    "prefill_ms": 4774.0,
+    "decode_ms": 47360.0,
+    "tool_and_overhead_ms": 128229.0
+  },
+  "tools": {
+    "calls": 30,
+    "mix": {
+      "bash": 30
+    },
+    "errors": 0,
+    "non_zero_exits": 0,
+    "command_thrash": 3
+  },
+  "warnings": {
+    "total": 1,
+    "by_type": {
+      "stuck_recovery": 1
+    }
+  },
+  "timed_out": false
+}

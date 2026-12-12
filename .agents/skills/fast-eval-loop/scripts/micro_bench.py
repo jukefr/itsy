@@ -34,6 +34,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
+_BENCH_DIR = Path(__file__).resolve().parent.parent.parent / "benchmark-driven-development"
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+
+from telemetry import parse_itsy_log, parse_telemetry_jsonl  # noqa: E402
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 WARNING_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -70,6 +76,17 @@ class TaskResult:
     wasted_calls: int
     timed_out: bool
     detail: str
+    llm_calls: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int | None = None
+    uncached_prompt_tokens: int = 0
+    completion_tokens: int = 0
+    kv_cache_hit_rate: float | None = None
+    kv_cache_steady_hit_rate: float | None = None
+    kv_cache_drops: int | None = None
+    prefill_ms: float | None = None
+    decode_ms: float | None = None
+    command_thrash: int = 0
 
 
 @dataclass
@@ -1024,6 +1041,8 @@ def run_task(
             "max_tool_calls_per_turn=120",
             "--set",
             "traces.disable=true",
+            "--set",
+            "telemetry.enabled=true",
         ]
         if disable_code_graph:
             cmd.extend(["--set", "code_graph.disable=true"])
@@ -1060,6 +1079,13 @@ def run_task(
         tool_calls, warnings, tool_errors = count_metrics(out)
         if timed_out:
             warnings += 1
+        # Extract opt-in anonymised LLM/KV-cache/timing telemetry before cleanup.
+        jsonl_files = sorted(home_dir.rglob("metrics-*.jsonl"))
+        if jsonl_files:
+            log_m = parse_telemetry_jsonl(jsonl_files[-1])
+        else:
+            log_files = sorted(home_dir.rglob("itsy-*.log"))
+            log_m = parse_itsy_log(log_files[-1]) if log_files else parse_itsy_log(home_dir / "_missing.log")
         a_ok, a_tot, detail = task.verify(work_dir)
         return TaskResult(
             name=task.name,
@@ -1074,6 +1100,17 @@ def run_task(
             wasted_calls=warnings + tool_errors,
             timed_out=timed_out,
             detail=detail,
+            llm_calls=log_m["llm_calls"],
+            prompt_tokens=log_m["prompt_tokens"],
+            cached_tokens=log_m["cached_tokens"],
+            uncached_prompt_tokens=log_m["uncached_prompt_tokens"],
+            completion_tokens=log_m["completion_tokens"],
+            kv_cache_hit_rate=log_m["kv_cache_hit_rate"],
+            kv_cache_steady_hit_rate=log_m["kv_cache_steady_hit_rate"],
+            kv_cache_drops=log_m["kv_cache_drops"],
+            prefill_ms=log_m["prefill_ms"],
+            decode_ms=log_m["decode_ms"],
+            command_thrash=log_m["command_thrash"],
         )
     finally:
         _cleanup_stray_processes(work_dir)
@@ -1086,11 +1123,15 @@ def evaluate_comparison(base_path: Path, cur: dict) -> int:
     b_map = {(r["name"], r.get("seed")): r for r in base["results"]}
     print(f"\n=== Delta vs {base_path} ===")
     print(f"{'Task':26s} {'Assert':>13s} {'Time':>15s} {'Calls':>11s} {'Warn':>10s} {'Err':>9s}")
+    matched_b: list[dict] = []
+    matched_c: list[dict] = []
     for r in cur["results"]:
         key = (r["name"], r.get("seed"))
         b = b_map.get(key) or b_map.get((r["name"], None))
         if not b:
             continue
+        matched_b.append(b)
+        matched_c.append(r)
         da = r["assertions_passed"] - b["assertions_passed"]
         dt = r["duration_s"] - b["duration_s"]
         dc = r["tool_calls"] - b["tool_calls"]
@@ -1110,26 +1151,57 @@ def evaluate_comparison(base_path: Path, cur: dict) -> int:
             f"{be:2d}->{ce:2d} ({de:+2d})"
         )
 
-    b_warn = base.get("total_warnings", base.get("total_wasted_calls", 0))
-    c_warn = cur["total_warnings"]
-    b_calls = base["total_tool_calls"]
-    c_calls = cur["total_tool_calls"]
+    b_tasks_ok = sum(1 for x in matched_b if x["passed"])
+    c_tasks_ok = sum(1 for x in matched_c if x["passed"])
+    b_tasks_tot = len(matched_b)
+    c_tasks_tot = len(matched_c)
+    b_assert_ok = sum(x["assertions_passed"] for x in matched_b)
+    b_assert_tot = sum(x["assertions_total"] for x in matched_b)
+    c_assert_ok = sum(x["assertions_passed"] for x in matched_c)
+    c_assert_tot = sum(x["assertions_total"] for x in matched_c)
+    b_dur = sum(x["duration_s"] for x in matched_b)
+    c_dur = sum(x["duration_s"] for x in matched_c)
+    b_warn = sum(x.get("warnings", x.get("wasted_calls", 0)) for x in matched_b)
+    c_warn = sum(x["warnings"] for x in matched_c)
+    b_calls = sum(x["tool_calls"] for x in matched_b)
+    c_calls = sum(x["tool_calls"] for x in matched_c)
     print(
-        f"\nTOTAL: tasks {base['tasks_passed']}/{base['tasks_total']} -> {cur['tasks_passed']}/{cur['tasks_total']}, "
-        f"assertions {base['assertions_passed']}/{base['assertions_total']} -> {cur['assertions_passed']}/{cur['assertions_total']}, "
-        f"time {base['total_duration_s']:.1f}s -> {cur['total_duration_s']:.1f}s ({cur['total_duration_s']-base['total_duration_s']:+.1f}s), "
+        f"\nTOTAL ({c_tasks_tot} matched): tasks {b_tasks_ok}/{b_tasks_tot} -> {c_tasks_ok}/{c_tasks_tot}, "
+        f"assertions {b_assert_ok}/{b_assert_tot} -> {c_assert_ok}/{c_assert_tot}, "
+        f"time {b_dur:.1f}s -> {c_dur:.1f}s ({c_dur - b_dur:+.1f}s), "
         f"calls {b_calls} -> {c_calls} ({c_calls - b_calls:+d}), "
         f"warnings {b_warn} -> {c_warn} ({c_warn - b_warn:+d})"
     )
+    bu_vals = [x.get("uncached_prompt_tokens") for x in matched_b if x.get("llm_calls")]
+    cu_vals = [x.get("uncached_prompt_tokens") for x in matched_c if x.get("llm_calls")]
+    b_kv_drops = sum(x["kv_cache_drops"] for x in matched_b if x.get("kv_cache_drops") is not None) if any(x.get("kv_cache_drops") is not None for x in matched_b) else None
+    c_kv_drops = sum(x["kv_cache_drops"] for x in matched_c if x.get("kv_cache_drops") is not None) if any(x.get("kv_cache_drops") is not None for x in matched_c) else None
+    if bu_vals and cu_vals and len(bu_vals) == len(matched_b) and len(cu_vals) == len(matched_c):
+        bu = sum(bu_vals)
+        cu = sum(cu_vals)
+        bcomp = sum(x.get("completion_tokens", 0) for x in matched_b)
+        ccomp = sum(x.get("completion_tokens", 0) for x in matched_c)
+        dr_str = f", KV drops {b_kv_drops} -> {c_kv_drops} ({c_kv_drops - b_kv_drops:+d})" if b_kv_drops is not None and c_kv_drops is not None else ""
+        print(
+            f"ECON:  uncached_prompt {bu:,} -> {cu:,} ({(cu-bu)/max(bu,1)*100:+.1f}%)"
+            f", completion {bcomp:,} -> {ccomp:,}{dr_str}"
+        )
 
     reasons: list[str] = []
-    if cur["assertions_passed"] < base["assertions_passed"]:
-        reasons.append(f"assertions dropped ({base['assertions_passed']} -> {cur['assertions_passed']})")
-    if cur["tasks_passed"] < base["tasks_passed"]:
-        reasons.append(f"tasks passed dropped ({base['tasks_passed']} -> {cur['tasks_passed']})")
+    if c_assert_ok < b_assert_ok:
+        reasons.append(f"assertions dropped ({b_assert_ok} -> {c_assert_ok})")
+    if c_tasks_ok < b_tasks_ok:
+        reasons.append(f"tasks passed dropped ({b_tasks_ok} -> {c_tasks_ok})")
     if c_warn > b_warn + 1:
         reasons.append(f"harness warnings spiked ({b_warn} -> {c_warn})")
-    if cur["assertions_passed"] <= base["assertions_passed"] and c_calls > int(b_calls * 1.15) + 3:
+    if (
+        b_kv_drops is not None
+        and c_kv_drops is not None
+        and c_kv_drops > b_kv_drops + 1
+        and c_assert_ok <= b_assert_ok
+    ):
+        reasons.append(f"KV-cache drops spiked ({b_kv_drops} -> {c_kv_drops})")
+    if c_assert_ok <= b_assert_ok and c_calls > int(b_calls * 1.15) + 3:
         reasons.append(f"tool calls inflated >15% without assertion gains ({b_calls} -> {c_calls})")
 
     if reasons:
@@ -1211,10 +1283,26 @@ def main() -> int:
             results.append(r)
             status = "PASS" if r.passed else ("TIME" if r.timed_out else "FAIL")
             s_lbl = f" [s{seed}]" if seed is not None else ""
+            kv_lbl = f"  kv={r.kv_cache_steady_hit_rate*100:4.0f}%" if r.kv_cache_steady_hit_rate is not None else ""
+            tok_lbl = f"  unc={r.uncached_prompt_tokens:5,d}" if r.llm_calls > 0 else ""
             print(
                 f"  [{status}] {r.name:25s}{s_lbl}  assert={r.assertions_passed}/{r.assertions_total}  "
-                f"time={r.duration_s:5.1f}s  calls={r.tool_calls:2d}  warn={r.warnings:2d}  err={r.tool_errors:2d}  ({r.detail})"
+                f"time={r.duration_s:5.1f}s  calls={r.tool_calls:2d}  warn={r.warnings:2d}  err={r.tool_errors:2d}"
+                f"{tok_lbl}{kv_lbl}  ({r.detail})"
             )
+
+    llm_rs = [r for r in results if r.llm_calls > 0]
+    cached_rs = [r for r in llm_rs if r.cached_tokens is not None]
+    total_prompt = sum(r.prompt_tokens for r in llm_rs)
+    total_cached = sum(r.cached_tokens for r in cached_rs) if cached_rs else None
+    cached_denom = sum(r.prompt_tokens for r in cached_rs) if cached_rs else 0
+    kv_hit_rate = round(total_cached / cached_denom, 4) if total_cached is not None and cached_denom > 0 else None
+    steady_vals = [r.kv_cache_steady_hit_rate for r in cached_rs if r.kv_cache_steady_hit_rate is not None]
+    kv_steady_rate = round(sum(steady_vals) / len(steady_vals), 4) if steady_vals else None
+    total_kv_drops = sum(r.kv_cache_drops for r in cached_rs if r.kv_cache_drops is not None) if cached_rs else None
+    timing_rs = [r for r in llm_rs if r.prefill_ms is not None and r.decode_ms is not None]
+    total_prefill_ms = round(sum(r.prefill_ms for r in timing_rs), 1) if timing_rs else None
+    total_decode_ms = round(sum(r.decode_ms for r in timing_rs), 1) if timing_rs else None
 
     summary = {
         "model": args.model,
@@ -1233,6 +1321,17 @@ def main() -> int:
         "total_warnings": sum(r.warnings for r in results),
         "total_tool_errors": sum(r.tool_errors for r in results),
         "total_wasted_calls": sum(r.wasted_calls for r in results),
+        "total_llm_calls": sum(r.llm_calls for r in llm_rs) if llm_rs else None,
+        "total_prompt_tokens": total_prompt if llm_rs else None,
+        "total_cached_tokens": total_cached,
+        "total_uncached_prompt_tokens": sum(r.uncached_prompt_tokens for r in llm_rs) if llm_rs else None,
+        "total_completion_tokens": sum(r.completion_tokens for r in llm_rs) if llm_rs else None,
+        "kv_cache_hit_rate": kv_hit_rate,
+        "kv_cache_steady_hit_rate": kv_steady_rate,
+        "total_kv_drops": total_kv_drops,
+        "total_prefill_ms": total_prefill_ms,
+        "total_decode_ms": total_decode_ms,
+        "total_command_thrash": sum(r.command_thrash for r in llm_rs) if llm_rs else None,
         "results": [asdict(r) for r in results],
     }
     print(
@@ -1242,6 +1341,21 @@ def main() -> int:
         f"{summary['total_tool_calls']} tool calls, "
         f"{summary['total_warnings']} warnings, {summary['total_tool_errors']} tool errors"
     )
+    if summary.get("total_llm_calls"):
+        kv_s = f"{kv_hit_rate*100:.1f}%" if kv_hit_rate is not None else "n/a"
+        kv2_s = f"{kv_steady_rate*100:.1f}%" if kv_steady_rate is not None else "n/a"
+        time_s = (
+            f", prefill={total_prefill_ms/1000:.1f}s decode={total_decode_ms/1000:.1f}s"
+            if total_prefill_ms is not None and total_decode_ms is not None
+            else ""
+        )
+        print(
+            f"ECONOMICS: {summary['total_llm_calls']} LLM calls, "
+            f"uncached_prompt={summary['total_uncached_prompt_tokens']:,}, "
+            f"completion={summary['total_completion_tokens']:,}, "
+            f"KV hit={kv_s} (steady={kv2_s}, drops={total_kv_drops}), "
+            f"thrash={summary['total_command_thrash']}{time_s}"
+        )
 
     if args.save:
         Path(args.save).parent.mkdir(parents=True, exist_ok=True)

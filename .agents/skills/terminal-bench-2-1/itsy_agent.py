@@ -186,6 +186,7 @@ class ItsyAgent(BaseInstalledAgent):
             "--set=request_timeout_ms=150000",
             f"--set=thinking_budget={shlex.quote(thinking_budget)}",
             "--set=features.clarifier=false",
+            "--set=telemetry.enabled=true",
             f"--set=max_tool_calls_per_turn={shlex.quote(max_tool_calls)}",
         ]
         temp = os.environ.get("ITSY_TEMPERATURE", "").strip()
@@ -214,3 +215,32 @@ class ItsyAgent(BaseInstalledAgent):
         out = self.logs_dir / self._OUTPUT_FILENAME
         if out.exists():
             context.metadata = context.metadata or {}
+        # Best-effort: attach LLM/KV-cache telemetry to Harbor's AgentContext
+        # (full telemetry.json including verifier/timing is written post-job by
+        # telemetry.py --write once verifier and result.json are finalized).
+        try:
+            import sys
+            bench_dir = Path(__file__).resolve().parent.parent / "benchmark-driven-development"
+            if str(bench_dir) not in sys.path:
+                sys.path.insert(0, str(bench_dir))
+            from telemetry import parse_itsy_log, parse_itsy_txt, parse_telemetry_jsonl
+            jsonl_p = self.logs_dir / "telemetry.jsonl"
+            log_m = parse_telemetry_jsonl(jsonl_p) if jsonl_p.is_file() else parse_itsy_log(self.logs_dir / "itsy.log")
+            txt_m = parse_itsy_txt(out)
+            context.metadata = context.metadata or {}
+            context.metadata["itsy_telemetry"] = {
+                "llm_calls": log_m["llm_calls"],
+                "prompt_tokens": log_m["prompt_tokens"],
+                "cached_tokens": log_m["cached_tokens"],
+                "uncached_prompt_tokens": log_m["uncached_prompt_tokens"],
+                "completion_tokens": log_m["completion_tokens"],
+                "kv_cache_hit_rate": log_m["kv_cache_hit_rate"],
+                "kv_cache_steady_hit_rate": log_m["kv_cache_steady_hit_rate"],
+                "kv_cache_drops": log_m["kv_cache_drops"],
+                "prefill_ms": log_m["prefill_ms"],
+                "decode_ms": log_m["decode_ms"],
+                "tool_calls": txt_m["tool_calls_txt"],
+                "warnings": txt_m["warnings_total"],
+            }
+        except Exception:
+            pass

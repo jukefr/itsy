@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "trial_id": "openssl-selfsigned-cert__2FMQVw4",
+  "task": "openssl-selfsigned-cert",
+  "dataset": "tb21-systems-security",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 6,
+    "failed": 0,
+    "errors": 0,
+    "total": 6,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 0.973,
+    "agent": 32.919,
+    "verifier": 6.144
+  },
+  "llm": {
+    "calls": 13,
+    "retry_calls": 0,
+    "prompt_tokens": 48313,
+    "cached_tokens": 43441,
+    "uncached_prompt_tokens": 4872,
+    "completion_tokens": 2511,
+    "peak_prompt_tokens": 5688,
+    "call1_prompt_tokens": 2129,
+    "kv_cache_hit_rate": 0.8992,
+    "kv_cache_steady_hit_rate": 0.9219,
+    "kv_cache_drops": 0,
+    "prefill_ms": 2292.0,
+    "decode_ms": 29363.0,
+    "tool_and_overhead_ms": 1264.0
+  },
+  "tools": {
+    "calls": 12,
+    "mix": {
+      "bash": 7,
+      "write_file": 2,
+      "read_and_patch": 3
+    },
+    "errors": 0,
+    "non_zero_exits": 3,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

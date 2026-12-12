@@ -40,17 +40,32 @@ For context, the table includes published scores from [`Doorman11991/smallcode`]
 
 An apples-to-apples audit of 210s Release Suite runs showed every release branch after `v0.2.13` regressed relative to `v0.2.13`. Four pre-`v0.2.14` runs (`v0.2.9` through `v0.2.13`) solved 31/32 (96.9%) non-COBOL trials with zero non-COBOL timeouts, and a follow-up 8-trial probe on `v0.2.13` (`83f7446`) added 7/8 (`15/16` = 93.8% combined, 4/4 on `pypi-server`, 0 non-COBOL timeouts). By contrast, `v0.2.14` dropped to 5/10 (28m 51s, 34/48 = 70.8% across six branch runs, Fisher exact `p = 0.0031`), `v0.2.15` scored 6/10 (18m 35s), and a `v0.2.16-rc` branch combining solo-tested candidates scored 4/10 (23m 45s, 0/2 on `kv-store-grpc`, 27 non-COBOL warnings). `v0.2.16` restores the exact `v0.2.13` (`83f7446`) source tree, prompts, and tool schemas, superseding both `v0.2.14` and `v0.2.15`.
 
-## Tier-1 host micro-bench (`v0.2.12` to `v0.2.16`)
+## Tier-2C Multi-Dataset Capability Eval Suite (`v0.2.16` / `v0.2.17` baseline)
 
-To track edit accuracy and per-call latency without container overhead, `itsy` also runs a 6-task containerless host micro-benchmark ([`micro_bench.py`](../.agents/skills/fast-eval-loop/scripts/micro_bench.py), 23 assertions):
+Because Tier-1 (`10/10`) and the 4-task Tier-2R guardrail (`4/4` on solvable tasks) are saturated at 100%, `v0.2.17` adds an unsaturated **20-task Capability Eval Suite** ([`capability-20.json`](../.agents/skills/terminal-bench-2-1/suites/capability-20.json)) spanning all four Harbor Terminal-Bench 2.1 datasets (`temp=0, seed=42`, `240s` cap, strictly sequential `--n-concurrent 1`) plus a stratified 12-task `--fast` subset and paired statistical evaluation (`pass@k`, `pass^k`, exact two-sided McNemar test, task-clustered bootstrap 95% CIs, KV-cache hit rate, and prefill/decode timings via opt-in anonymised local telemetry).
 
-| Version | Tasks | Assertions | Wall clock | Tool calls | Wasted calls |
+Snapshot: [`.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/`](../.agents/skills/benchmark-driven-development/baselines/tb21-cap20-v0.2.16-t0s42/).
+
+| Dataset | Tasks | Passed (`t=0, s=42`) | Pass rate | Notes |
+| --- | --- | --- | --- | --- |
+| `NovitaAI/tb21-code-debug` | 6 | 1/6 | 16.7% | `pypi-server` pass; `cancel-async-tasks` 5/6, `build-pmars` 3/4, `prove-plus-comm` 2/4, `torch-pipeline-parallelism` 2/4 |
+| `NovitaAI/tb21-systems-security` | 6 | 4/6 | 66.7% | `fix-code-vulnerability`, `openssl-selfsigned-cert`, `constraints-scheduling`, `sqlite-with-gcov` pass; `largest-eigenval` 23/27 |
+| `NovitaAI/tb21-file-recovery` | 4 | 1/4 | 25.0% | `log-summary-date-ranges` pass; `financial-document-processor` 6/7 |
+| `NovitaAI/tb21-data-science` | 4 | 2/4 | 50.0% | `modernize-scientific-stack`, `portfolio-optimization` pass; `mteb-retrieve` 1/2 |
+| **Total** | **20** | **8/20** | **40.0%** | **67.1% partial pytest**, 0 exceptions, 95.4% KV-cache hit rate (94.7% steady, 5 drops), 331k uncached prompt / 164k completion tokens |
+
+## Tier-1 host micro-bench (`v0.2.12` to `v0.2.17`)
+
+To track edit accuracy, KV-cache efficiency, and per-call latency without container overhead, `itsy` runs a 10-task containerless host micro-benchmark ([`micro_bench.py`](../.agents/skills/fast-eval-loop/scripts/micro_bench.py), 6 core + 4 stress tasks, 40 assertions; earlier versions ran the 6-task core subset, 23 assertions):
+
+| Version | Tasks | Assertions | Wall clock | Tool calls | Wasted / Warnings |
 | --- | --- | --- | --- | --- | --- |
-| `v0.2.12` | 6/6 | 23/23 | 104.2s | 48 | 0 |
-| `v0.2.13` / `v0.2.16` (`83f7446`, warm) | **6/6** | **23/23** | **78.1s** | **50** | **2** |
-| `v0.2.15` (superseded) | 6/6 | 23/23 | 84.3s | 40 | 0 |
+| `v0.2.12` (6-task core) | 6/6 | 23/23 | 104.2s | 48 | 0 |
+| `v0.2.13` / `v0.2.16` (6-task core, warm) | **6/6** | **23/23** | **78.1s** | **50** | **2** |
+| `v0.2.15` (superseded, 6-task core) | 6/6 | 23/23 | 84.3s | 40 | 0 |
+| `v0.2.16` / `v0.2.17` (10-task full, `t=0, s=42`) | **10/10** | **40/40** | **160.9s** | **86** | **0 warns, 0 errs, 90.8% steady KV, 0 drops** |
 
-KV-cache stabilization in `v0.2.13` cut Tier-1 wall clock by 25% (`104.2s` to `78.1s`). Although `v0.2.15` reduced tool calls on the host micro-bench, it degraded Release Suite accuracy to 6/10, so `v0.2.16` ships the exact `v0.2.13` binary.
+KV-cache stabilization in `v0.2.13` cut Tier-1 wall clock by 25% (`104.2s` to `78.1s`). Although `v0.2.15` reduced tool calls on the host micro-bench, it degraded Release Suite accuracy to 6/10, so `v0.2.16` and `v0.2.17` keep the proven `v0.2.13` agent runtime intact while adding opt-in local-only anonymised telemetry and unsaturated capability evals.
 
 ## Full 89-task Terminal-Bench 2.1 sweep and timeout escalations
 
@@ -74,7 +89,9 @@ Across all 10 trials in `tb21-release-post-v0.2.11` and `tb21-release-v0.2.9`, t
 - `cobol-modernization` (0/2): `mimo-v2.6` compiles and runs GnuCOBOL and inspects the binary `.DAT` layout, but does not finish a byte-identical Python port even when given a 600s timeout.
 - Run-to-run variance: a 9B model has substantial sampling variance on small suites and single-attempt slices. On the `1cba1e6` binary that scored 8/10 (2/2 on `fix-git`, `git-leak-recovery`, `pypi-server`, and `kv-store-grpc`) on the release suite, two 3-task fast runs at 120s landed at 2/3 (5m 26s, `pypi-server` timeout) and 1/3 (4m 12s, `fix-git` picked the wrong dangling commit and `pypi-server` timed out), while `d36ba6c` scored 3/3 in 3m 06s and the final review commit (`9da8cd2`) scored 3/3 in 2m 45s (0 exceptions). A 13-task final re-check across the three non-`code-debug` suites on `1cba1e6` at 300s passed 4/13 (`log-summary-date-ranges`, `nginx-request-logging`, `modernize-scientific-stack`, `portfolio-optimization`) with 0 exceptions.
 
-## Changes in `v0.2.13` to `v0.2.16`
+## Changes in `v0.2.13` to `v0.2.17`
+
+- **`v0.2.17` (evaluation & opt-in local telemetry infrastructure):** Added strictly opt-in, local-only, completely anonymised harness telemetry (`[telemetry].enabled = false` by default; zero network calls, zero prompts/paths/PII/args; records only numeric token/KV-cache/timing counts and closed enums), preserved Ollama SSE `timings` (`prompt_ms`/`predicted_ms`) in `model_client`, added the unsaturated 20-task multi-dataset Terminal-Bench 2.1 Capability Suite (`run_capability_bench.sh` + `--fast` 12-task subset), paired statistical comparison (`eval_compare.py`: `pass@k`, `pass^k`, exact two-sided McNemar, task-clustered paired bootstrap 95% CIs, KV-cache & token economics), and slim baseline archiving (`archive_baseline.py`). Zero changes to agent prompts, tool schemas, or loop behaviour relative to `v0.2.13`/`v0.2.16`.
 
 - **`v0.2.13` (KV-cache stabilization):** Started Direct mode (`>16k`) directly on the compact 14-tool `plan` schema from Call #1, cached static `messages[0]` per session with workspace bootstrap and capped `AGENTS.md`/`CLAUDE.md` instructions, pinned per-turn `<itsy:context>` by user-message index, disabled the default LLM clarifier, skipped background LLM auto-titling on local endpoints, and consolidated workspace-aware post-edit verification (`itsy.rs`, `prompts.rs`, `governor.rs`, `verification.rs`).
 - **`v0.2.14` and `v0.2.15` (superseded):** Experimental agent harness changes (`v0.2.14` at 5/10, `v0.2.15` partial revert at 6/10, and a follow-up `v0.2.16-rc` branch at 4/10) regressed against `v0.2.13` on the 210s Release Suite.
@@ -113,10 +130,13 @@ podman run --rm \
   docker.io/library/rust:alpine \
   sh -c 'apk add --no-cache musl-dev gcc && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-musl'
 
-# 2. Fast regression suite (<= 5 min)
-./.agents/skills/terminal-bench-2-1/run_fast_bench.sh
+# 2. Tier-2R 4-task regression guardrail (~4.5 min)
+./.agents/skills/terminal-bench-2-1/run_canary_bench.sh
 
-# 3. Release suite (5 tiers x 2 attempts)
+# 3. Tier-2C 20-task multi-dataset capability suite (--fast for 12-task subset)
+./.agents/skills/terminal-bench-2-1/run_capability_bench.sh
+
+# 4. Tier-3 release suite (5 tiers x 2 attempts)
 ./.agents/skills/terminal-bench-2-1/run_release_bench.sh
 ```
 

@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "trial_id": "cobol-modernization__NTT7c2H",
+  "task": "cobol-modernization",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 1,
+    "failed": 2,
+    "errors": 0,
+    "total": 3,
+    "ratio": 0.3333
+  },
+  "partial_score": 0.3333,
+  "timing_s": {
+    "env_setup": 0.728,
+    "agent": 210.108,
+    "verifier": 4.874
+  },
+  "llm": {
+    "calls": 12,
+    "retry_calls": 3,
+    "prompt_tokens": 91699,
+    "cached_tokens": 83167,
+    "uncached_prompt_tokens": 8532,
+    "completion_tokens": 7097,
+    "peak_prompt_tokens": 9641,
+    "call1_prompt_tokens": 2127,
+    "kv_cache_hit_rate": 0.907,
+    "kv_cache_steady_hit_rate": 0.9166,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 13,
+    "mix": {
+      "read_file": 1,
+      "bash": 12
+    },
+    "errors": 0,
+    "non_zero_exits": 0,
+    "command_thrash": 2
+  },
+  "warnings": {
+    "total": 6,
+    "by_type": {
+      "thinking_budget_overflow": 2,
+      "thinking_degen_loop": 2,
+      "thinking_cooldown": 1,
+      "stuck_recovery": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

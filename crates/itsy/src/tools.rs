@@ -245,6 +245,7 @@ mod tests {
             code_graph: crate::config::CodeGraphConfig::default(),
             tests: crate::config::TestsConfig::default(),
             traces: crate::config::TracesConfig::default(),
+            telemetry: crate::config::TelemetryConfig::default(),
             dedup: crate::config::DedupConfig::default(),
             plugins: crate::config::PluginsConfig::default(),
             diag: crate::config::DiagConfig::default(),

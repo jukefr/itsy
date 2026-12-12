@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "trial_id": "financial-document-processor__4yt8jX8",
+  "task": "financial-document-processor",
+  "dataset": "tb21-file-recovery",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 6,
+    "failed": 1,
+    "errors": 0,
+    "total": 7,
+    "ratio": 0.8571
+  },
+  "partial_score": 0.8571,
+  "timing_s": {
+    "env_setup": 0.997,
+    "agent": 240.251,
+    "verifier": 7.886
+  },
+  "llm": {
+    "calls": 28,
+    "retry_calls": 1,
+    "prompt_tokens": 339203,
+    "cached_tokens": 320331,
+    "uncached_prompt_tokens": 18872,
+    "completion_tokens": 7144,
+    "peak_prompt_tokens": 20021,
+    "call1_prompt_tokens": 2063,
+    "kv_cache_hit_rate": 0.9444,
+    "kv_cache_steady_hit_rate": 0.9476,
+    "kv_cache_drops": 0,
+    "prefill_ms": 7653.0,
+    "decode_ms": 85331.0,
+    "tool_and_overhead_ms": 147267.0
+  },
+  "tools": {
+    "calls": 36,
+    "mix": {
+      "bash": 35,
+      "write_file": 1
+    },
+    "errors": 0,
+    "non_zero_exits": 3,
+    "command_thrash": 2
+  },
+  "warnings": {
+    "total": 3,
+    "by_type": {
+      "thinking_degen_loop": 1,
+      "workspace_progress_nudge": 1,
+      "trial_timeout": 1
+    }
+  },
+  "timed_out": true
+}

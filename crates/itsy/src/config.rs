@@ -349,6 +349,16 @@ pub struct TracesConfig {
     pub disable: bool,
 }
 
+/// Opt-in, local-only, strictly anonymised telemetry metrics (disabled by default).
+///
+/// Never sends data over the network and never records prompts, code, file
+/// paths, usernames, hostnames, endpoints, or tool arguments.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 /// Tool-call deduplicator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupConfig {
@@ -523,6 +533,8 @@ pub struct Config {
     #[serde(default)]
     pub traces: TracesConfig,
     #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    #[serde(default)]
     pub dedup: DedupConfig,
     #[serde(default)]
     pub plugins: PluginsConfig,
@@ -575,6 +587,8 @@ pub struct ConfigFile {
     pub tests: Option<TestsConfig>,
     #[serde(default)]
     pub traces: Option<TracesConfig>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryConfig>,
     #[serde(default)]
     pub dedup: Option<DedupConfig>,
     #[serde(default)]
@@ -774,6 +788,9 @@ impl ConfigFile {
         if let Some(v) = self.traces.clone() {
             config.traces = v;
         }
+        if let Some(v) = self.telemetry.clone() {
+            config.telemetry = v;
+        }
         if let Some(v) = self.dedup.clone() {
             config.dedup = v;
         }
@@ -811,6 +828,11 @@ impl From<&Config> for ConfigFile {
             code_graph: Some(c.code_graph.clone()),
             tests: Some(c.tests.clone()),
             traces: Some(c.traces.clone()),
+            telemetry: if c.telemetry.enabled {
+                Some(c.telemetry.clone())
+            } else {
+                None
+            },
             dedup: Some(c.dedup.clone()),
             plugins: Some(c.plugins.clone()),
             diag: Some(c.diag.clone()),
@@ -886,6 +908,7 @@ fn base_default_config() -> Config {
         code_graph: CodeGraphConfig::default(),
         tests: TestsConfig::default(),
         traces: TracesConfig::default(),
+        telemetry: TelemetryConfig::default(),
         dedup: DedupConfig::default(),
         plugins: PluginsConfig::default(),
         diag: DiagConfig::default(),
@@ -1437,6 +1460,7 @@ temp_adapt = true
             security: Default::default(), diff: Default::default(), filetree: Default::default(),
             snapshots: Default::default(), code_graph: Default::default(),
             tests: Default::default(), traces: Default::default(),
+            telemetry: Default::default(),
             dedup: Default::default(),
             plugins: Default::default(), diag: Default::default(),
             updates: Default::default(),
@@ -1450,6 +1474,8 @@ temp_adapt = true
     #[test]
     fn default_constants_have_sensible_values() {
         assert!(default_max_tool_calls_per_turn() >= 50, "must allow meaningful tool budget");
+        assert!(!TelemetryConfig::default().enabled, "telemetry must default to OFF");
+        assert!(!base_default_config().telemetry.enabled, "base config telemetry must default to OFF");
         assert!(default_request_timeout_ms() >= 10_000, "timeout must allow real network calls");
         assert!(default_diff_lines() >= 1);
         assert!(default_diff_ratio() > 0.0 && default_diff_ratio() <= 1.0);

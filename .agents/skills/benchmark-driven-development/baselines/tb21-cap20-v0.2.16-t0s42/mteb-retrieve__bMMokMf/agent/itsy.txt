@@ -1,0 +1,285 @@
+  Connected: http://host.containers.internal:45731/v1
+  Model: mimo-v2.6:latest
+
+[1m[36m  ⚡ itsy[0m[90m v0.2.16[0m
+
+  Model:    mimo-v2.6:latest
+  Endpoint: [90mhttp://host.containers.internal:45731/v1[0m
+  Graph:    [32m✓ indexed[0m
+  Dir:      [90m/app[0m
+
+[90m  Type a message to chat. /help for commands. /quit to exit.[0m
+
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mls -la /app/ && wc -l /app/data.txt && head -5 /app/data.txt[0m [90m11ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "import mteb; print(mteb.__version__)" 2>&1 | head -5[0m [90m5114ms[0m
+  [90m[tokens] completion=123 thinking~15 (62chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb, os
+print(os.path.dirname(mteb.__file__))
+" 2>&1 | tail -2[0m [90m3656ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+from mteb import get_model_name
+print(get_model_name('BAAI/bge-small-zh-v1.5'))
+" 2>&1 | tail -3[0m [90m3533ms[0m
+  [90m[tokens] completion=78 thinking~11 (45chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mpython -c "
+import mteb
+print([x for x in dir(mteb) if 'model' in x.lower() or 'load' in x.lower()])
+" 2>&1 | tail -5[0m [90m3659ms[0m
+  [90m[tokens] completion=131 thinking~10 (43chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 900 python -c "
+from mteb import get_model
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+print('loaded', type(model))
+" 2>&1 | tail -20[0m [90m7150ms[0m
+  [90m[tokens] completion=333 thinking~54 (218chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+from mteb import get_model
+import numpy as np
+
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+
+with open('data.txt') as f:
+    lines = [l.rstrip('\n') for l in f if l.strip()]
+
+q = 'terminal-bench'
+q_emb = model.encode([q], input_kwargs={'batch_size': 8})[0].astype(np.float64)
+print('query emb', q_emb.shape)
+
+docs = model.encode(lines, input_kwargs={'batch_size': 8})
+print('doc emb', docs.shape)
+
+cos = (docs @ q_emb) / (np.linalg.norm(docs) * np.linalg.norm(q_emb))
+order = np.argsort(-cos)
+for i in range(5):
+    print(i+1, order[i], cos[order[i]])
+" 2>&1 | tail -20[0m [90m5035ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+from mteb import get_model
+import numpy as np
+
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+
+with open('data.txt') as f:
+    lines = [l.rstrip('\n') for l in f if l.strip()]
+
+q = 'terminal-bench'
+q_emb = model.encode([q], input_kwargs={'batch_size': 8, 'task_name': 'retrieval_passage_recall'})[0].astype(np.float64)
+print('query emb', q_emb.shape)
+
+docs = model.encode(lines, input_kwargs={'batch_size': 8, 'task_name': 'retrieval_passage_recall'})
+print('doc emb', docs.shape)
+
+cos = (docs @ q_emb) / (np.linalg.norm(docs) * np.linalg.norm(q_emb))
+order = np.argsort(-cos)
+for i in range(5):
+    print(i+1, order[i], cos[order[i]])
+" 2>&1 | tail -20[0m [90m4520ms[0m
+  [90m[tokens] completion=139 thinking~27 (109chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model
+import inspect
+m = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+print(inspect.signature(m.encode))
+" 2>&1 | tail -5[0m [90m4157ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+from mteb import get_model
+import numpy as np
+
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+
+with open('data.txt') as f:
+    lines = [l.rstrip('\n') for l in f if l.strip()]
+
+q = 'terminal-bench'
+q_emb = model.encode([q], task_name='retrieval_passage_recall', batch_size=8)[0].astype(np.float64)
+print('query emb', q_emb.shape)
+
+docs = model.encode(lines, task_name='retrieval_passage_recall', batch_size=8)
+print('doc emb', docs.shape)
+
+cos = (docs @ q_emb) / (np.linalg.norm(docs) * np.linalg.norm(q_emb))
+order = np.argsort(-cos)
+for i in range(5):
+    print(i+1, order[i], cos[order[i]])
+" 2>&1 | tail -20[0m [90m4005ms[0m
+  [90m[tokens] completion=74 thinking~13 (53chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+print([t for t in dir(mteb) if t.startswith('retrieval')])
+" 2>&1 | tail -5[0m [90m3733ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks() if callable(getattr(mteb,'get_tasks',None)) else None
+print(tasks)
+" 2>&1 | tail -5[0m [90m3805ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+names = [t.name for t in mteb.get_tasks()]
+print([n for n in names if 'bge' in n or 'bge' in n.lower()])
+print([n for n in names if 'bge' in n.lower()])
+" 2>&1 | tail -5[0m [90m3889ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+names = [t.__name__ for t in tasks]
+print([n for n in names if 'bge' in n.lower()])
+" 2>&1 | tail -5[0m [90m4040ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+names = [t.__class__.__name__ for t in tasks]
+print([n for n in names if 'bge' in n.lower()])
+" 2>&1 | tail -5[0m [90m4126ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+names = [str(t) for t in tasks]
+print([n for n in names if 'bge' in n.lower()])
+" 2>&1 | tail -5[0m [90m4138ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+t = [x for x in mteb.get_tasks() if 'bge' in str(x).lower()]
+print(t[:3])
+" 2>&1 | tail -5[0m [90m4779ms[0m
+  [90m[tokens] completion=113 thinking~42 (171chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model_meta
+meta = get_model_meta('BAAI/bge-small-zh-v1.5')
+print(meta)
+" 2>&1 | tail -20[0m [90m5303ms[0m
+  [90m[tokens] completion=106 thinking~40 (163chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model_meta
+meta = get_model_meta('BAAI/bge-small-zh-v1.5')
+print(meta.tasks)
+" 2>&1 | tail -5[0m [90m4256ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model_meta
+meta = get_model_meta('BAAI/bge-small-zh-v1.5')
+print(meta.model_name)
+" 2>&1 | tail -5[0m [90m4760ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model_meta
+meta = get_model_meta('BAAI/bge-small-zh-v1.5')
+print(meta.model_name)
+" 2>&1 | tail -5[0m [90m3843ms[0m
+
+  [33m⚠ stuck — same response 3× in a row, injecting recovery directive (1/3)[0m
+  [90m[tokens] completion=85 thinking~38 (153chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && sed -n '1,80p' /usr/local/lib/python3.10/site-packages/mteb/models/wrapper.py[0m [90m11ms[0m
+  [90m[tokens] completion=171 thinking~59 (236chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+from mteb import get_model
+m = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+print(m.model_prompts)
+" 2>&1 | tail -20[0m [90m5818ms[0m
+  [90m[tokens] completion=103 thinking~35 (141chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+print(len(tasks))
+print([str(t) for t in tasks[:3]])
+" 2>&1 | tail -5[0m [90m4421ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+print([str(t) for t in tasks if 'bge' in str(t).lower()])
+" 2>&1 | tail -5[0m [90m4137ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+print([str(t) for t in tasks if 'retrieval' in str(t).lower()][:10])
+" 2>&1 | tail -12[0m [90m4150ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && python -c "
+import mteb
+tasks = mteb.get_tasks()
+print([str(t) for t in tasks if 'bge' in str(t).lower()])
+" 2>&1 | tail -5[0m [90m3993ms[0m
+  [33m⚠ loop: bash called 3 times with same arguments[0m
+  [90m[tokens] completion=368 thinking~81 (326chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+from mteb import get_model
+import numpy as np
+
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+
+with open('data.txt') as f:
+    lines = [l.rstrip('\n') for l in f if l.strip()]
+
+q = 'terminal-bench'
+q_emb = model.encode([q], task_name='CQADupstackRetrieval', batch_size=8)[0].astype(np.float64)
+print('query emb', q_emb.shape)
+
+docs = model.encode(lines, task_name='CQADupstackRetrieval', batch_size=8)
+print('doc emb', docs.shape)
+
+cos = (docs @ q_emb) / (np.linalg.norm(docs) * np.linalg.norm(q_emb))
+order = np.argsort(-cos)
+for i in range(5):
+    print(i+1, order[i], cos[order[i]])
+" 2>&1 | tail -20[0m [90m8882ms[0m
+  [90m[tokens] completion=285 thinking~9 (38chars)[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && timeout 1800 python -c "
+from mteb import get_model
+import numpy as np
+
+model = get_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')
+
+with open('data.txt') as f:
+    lines = [l.rstrip('\n') for l in f if l.strip()]
+
+q = 'terminal-bench'
+q_emb = model.encode([q], task_name='CQADupstackRetrieval', batch_size=8)[0].astype(np.float64)
+docs = model.encode(lines, task_name='CQADupstackRetrieval', batch_size=8)
+cos = (docs @ q_emb) / (np.linalg.norm(docs) * np.linalg.norm(q_emb))
+order = np.argsort(-cos)
+print('5th highest:', repr(lines[order[4]]))
+" 2>&1 | tail -3[0m [90m8438ms[0m
+  [36m⚙[0m [36mbash[0m 
+  [90m$[0m [90mcd /app && printf '%s' 'HumanEval: Benchmarking Python code generation via functional examples' > /app/result.txt && cat /app/result.txt[0m [90m7ms[0m
+Done. Summary of the work:
+
+[1mApproach[0m
+1. Loaded the model via the installed [33mmteb[0m package (v1.36.8) with the exact revision:
+   [33mget_model('BAAI/bge-small-zh-v1.5', revision='7999e1d3359715c523056ef9478215996d62a620')[0m
+2. Encoded the query [33m'terminal-bench'[0m and each line of [33m/app/data.txt[0m (29 documents) as passages, using [33mtask_name='CQADupstackRetrieval'[0m (required by the wrapper's prompt-selection logic) and [33mbatch_size=8[0m.
+3. Computed cosine similarity of each document embedding against the query embedding and ranked descending.
+
+[1mResult[0m
+The 5th highest cosine similarity line is:
+
+[33mHumanEval: Benchmarking Python code generation via functional examples[0m
+
+Written to [33m/app/result.txt[0m.
+
+[90m  ─── 31 tool calls this turn ───[0m

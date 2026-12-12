@@ -218,6 +218,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
     let mut thinking_overflowed = false;
     loop {
         attempt += 1;
+        let call_started = std::time::Instant::now();
         let res = match HTTP_CLIENT
             .post(&url)
             .timeout(ctx.timeout)
@@ -301,6 +302,11 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 }) if !length_retried => {
                     length_retried = true;
                     thinking_overflowed = true;
+                    crate::telemetry::record_signal(if is_looping {
+                        crate::telemetry::SignalKind::ThinkingDegenLoop
+                    } else {
+                        crate::telemetry::SignalKind::ThinkingBudgetOverflow
+                    });
                     let label = if is_looping {
                         "thinking degeneration loop detected"
                     } else {
@@ -317,6 +323,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 }
                 Some(SseCompletion::StalledStream { elapsed_secs }) if !length_retried => {
                     length_retried = true;
+                    crate::telemetry::record_signal(crate::telemetry::SignalKind::StreamStalled);
                     emit_client_stderr(&format!(
                         "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
                          retrying with thinking disabled\x1b[0m"
@@ -326,6 +333,7 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
                 }
                 Some(SseCompletion::OutputLoopDetected { chars }) if !output_loop_retried => {
                     output_loop_retried = true;
+                    crate::telemetry::record_signal(crate::telemetry::SignalKind::OutputDegenLoop);
                     emit_client_stderr(&format!(
                         "  \x1b[33m⚠ output degeneration loop detected (~{} tokens) — \
                          retrying at higher temperature\x1b[0m",
@@ -343,6 +351,11 @@ pub async fn chat_completion(ctx: &ChatContext<'_>) -> Option<Value> {
         // INTENTIONAL: persist raw request + response for inspection.
         // No behaviour change; just observability.
         crate::model::chat_log::record(&body, &value, attempt);
+        crate::telemetry::record_llm_call(
+            &value,
+            attempt,
+            call_started.elapsed().as_millis() as u64,
+        );
 
         // If the model was cut off mid-thinking (finish_reason=length),
         // retry once with thinking disabled so it gets a real response out.
@@ -538,7 +551,8 @@ pub async fn chat_completion_streaming(
     let mut output_loop_retried = false;
     let mut thinking_overflowed = false;
 
-    let mut value = loop {
+    let (mut value, call_wall_ms) = loop {
+        let call_started = std::time::Instant::now();
         let res = match HTTP_CLIENT
             .post(&url)
             .timeout(ctx.timeout)
@@ -571,7 +585,7 @@ pub async fn chat_completion_streaming(
         let cap = if thinking_retried { 0 } else { reasoning_char_cap };
         let detect_output_loop = !output_loop_retried;
         match read_sse_completion(res, &body, ctx.model_name, cap, detect_output_loop, &mut on_event).await {
-            Some(SseCompletion::Complete(v)) => break v,
+            Some(SseCompletion::Complete(v)) => break (v, call_started.elapsed().as_millis() as u64),
             Some(SseCompletion::ThinkingBudgetExceeded {
                 reasoning_chars,
                 is_looping,
@@ -579,6 +593,11 @@ pub async fn chat_completion_streaming(
             }) if !thinking_retried => {
                 thinking_retried = true;
                 thinking_overflowed = true;
+                crate::telemetry::record_signal(if is_looping {
+                    crate::telemetry::SignalKind::ThinkingDegenLoop
+                } else {
+                    crate::telemetry::SignalKind::ThinkingBudgetOverflow
+                });
                 let label = if is_looping {
                     "thinking degeneration loop detected"
                 } else {
@@ -595,6 +614,7 @@ pub async fn chat_completion_streaming(
             }
             Some(SseCompletion::StalledStream { elapsed_secs }) if !thinking_retried => {
                 thinking_retried = true;
+                crate::telemetry::record_signal(crate::telemetry::SignalKind::StreamStalled);
                 emit_client_stderr(&format!(
                     "  \x1b[33m⚠ stream stalled for {elapsed_secs}s with no output — \
                      retrying with thinking disabled\x1b[0m"
@@ -604,6 +624,7 @@ pub async fn chat_completion_streaming(
             }
             Some(SseCompletion::OutputLoopDetected { chars }) if !output_loop_retried => {
                 output_loop_retried = true;
+                crate::telemetry::record_signal(crate::telemetry::SignalKind::OutputDegenLoop);
                 emit_client_stderr(&format!(
                     "  \x1b[33m⚠ output degeneration loop detected (~{} tokens) — \
                      retrying at higher temperature\x1b[0m",
@@ -629,6 +650,7 @@ pub async fn chat_completion_streaming(
 
     let attempts = 1 + u32::from(thinking_retried) + u32::from(output_loop_retried);
     crate::model::chat_log::record(&body, &value, attempts);
+    crate::telemetry::record_llm_call(&value, attempts, call_wall_ms);
     if thinking_overflowed {
         value["_itsy_thinking_aborted"] = json!(true);
     }
@@ -989,6 +1011,7 @@ async fn read_sse_completion(
     let mut tool_calls_acc: std::collections::BTreeMap<u64, ToolCallAcc> = Default::default();
     let mut think_state = ThinkSplitter::default();
     let mut usage: Option<Value> = None;
+    let mut timings: Option<Value> = None;
     let mut finish_reason: Option<String> = None;
     let mut model_name: Option<String> = None;
 
@@ -1059,6 +1082,11 @@ async fn read_sse_completion(
             if let Some(u) = chunk.get("usage") {
                 if !u.is_null() {
                     usage = Some(u.clone());
+                }
+            }
+            if let Some(t) = chunk.get("timings") {
+                if !t.is_null() {
+                    timings = Some(t.clone());
                 }
             }
             if let Some(fr) = chunk.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
@@ -1295,6 +1323,9 @@ async fn read_sse_completion(
             "completion_tokens": ct,
             "total_tokens": pt + ct,
         });
+    }
+    if let Some(t) = timings {
+        value["timings"] = t;
     }
     Some(SseCompletion::Complete(value))
 }
@@ -2862,7 +2893,7 @@ mod tests {
         let server = MockServer::start().await;
         let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\
                    data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\
-                   data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4210,\"completion_tokens\":38,\"total_tokens\":4248}}\n\
+                   data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4210,\"prompt_tokens_details\":{\"cached_tokens\":3900},\"completion_tokens\":38,\"total_tokens\":4248},\"timings\":{\"prompt_n\":4210,\"prompt_ms\":52.5,\"predicted_n\":38,\"predicted_ms\":410.0}}\n\
                    data: [DONE]\n";
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -2879,7 +2910,10 @@ mod tests {
             .await
             .expect("streaming response");
         assert_eq!(v["usage"]["prompt_tokens"], 4210);
+        assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 3900);
         assert_eq!(v["usage"]["completion_tokens"], 38);
+        assert_eq!(v["timings"]["prompt_ms"], 52.5);
+        assert_eq!(v["timings"]["predicted_ms"], 410.0);
 
         let reqs = server.received_requests().await.unwrap();
         let req_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();

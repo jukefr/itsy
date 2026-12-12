@@ -146,6 +146,9 @@ pub struct Settings {
     // ── traces (was ITSY_TRACES_DISABLE) ────────────────────────
     pub traces_disable: bool,
 
+    // ── telemetry (strictly opt-in, local-only, anonymised) ─────
+    pub telemetry_enabled: bool,
+
     // ── dedup (was ITSY_DEDUP_*) ────────────────────────────────
     pub dedup_enabled: bool,
     pub dedup_window: usize,
@@ -237,6 +240,7 @@ impl Settings {
             test_runner: None,
 
             traces_disable: false,
+            telemetry_enabled: false,
 
             dedup_enabled: true,
             dedup_window: 5,
@@ -431,6 +435,9 @@ impl Settings {
             // traces
             "traces.disable" => self.traces_disable = parse_bool(value)?,
 
+            // telemetry (opt-in, local-only, anonymised)
+            "telemetry.enabled" => self.telemetry_enabled = parse_bool(value)?,
+
             // dedup
             "dedup.enabled" => self.dedup_enabled = parse_bool(value)?,
             "dedup.window" => self.dedup_window = parse_usize(value)?,
@@ -521,6 +528,7 @@ impl Settings {
         cfg.tests.runner = self.test_runner.clone();
 
         cfg.traces.disable = self.traces_disable;
+        cfg.telemetry.enabled = self.telemetry_enabled;
 
         cfg.dedup.enabled = self.dedup_enabled;
         cfg.dedup.window = self.dedup_window;
@@ -624,6 +632,8 @@ pub fn from_full_config(cfg: &Config) -> Settings {
     s.test_runner = cfg.tests.runner.clone();
     // traces
     s.traces_disable = cfg.traces.disable;
+    // telemetry
+    s.telemetry_enabled = cfg.telemetry.enabled;
     // dedup
     s.dedup_enabled = cfg.dedup.enabled;
     s.dedup_window = cfg.dedup.window;
@@ -657,6 +667,7 @@ mod tests {
         assert!(d.max_tool_calls_per_turn >= 50, "default budget must be meaningful");
         assert!(d.request_timeout_ms >= 5_000, "default timeout must allow real network");
         assert!(d.bash_timeout >= 10, "default bash timeout must be reasonable");
+        assert!(!d.telemetry_enabled, "telemetry must default to OFF");
         // The public-endpoints gate is OFF by default — anti-regression for the
         // SSRF default. (allow_outside_paths is intentionally true for now so
         // home-dir refs work; that's pinned by the next test.)

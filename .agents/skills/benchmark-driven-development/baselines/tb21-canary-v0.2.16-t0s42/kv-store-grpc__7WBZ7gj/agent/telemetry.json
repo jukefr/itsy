@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "trial_id": "kv-store-grpc__7WBZ7gj",
+  "task": "kv-store-grpc",
+  "dataset": "tb21-code-debug",
+  "reward": 1.0,
+  "passed": true,
+  "exception_type": null,
+  "partial": {
+    "passed": 7,
+    "failed": 0,
+    "errors": 0,
+    "total": 7,
+    "ratio": 1.0
+  },
+  "partial_score": 1.0,
+  "timing_s": {
+    "env_setup": 1.092,
+    "agent": 105.588,
+    "verifier": 2.851
+  },
+  "llm": {
+    "calls": 15,
+    "retry_calls": 0,
+    "prompt_tokens": 65216,
+    "cached_tokens": 60027,
+    "uncached_prompt_tokens": 5189,
+    "completion_tokens": 2676,
+    "peak_prompt_tokens": 6046,
+    "call1_prompt_tokens": 2089,
+    "kv_cache_hit_rate": 0.9204,
+    "kv_cache_steady_hit_rate": 0.9364,
+    "kv_cache_drops": 0,
+    "prefill_ms": null,
+    "decode_ms": null,
+    "tool_and_overhead_ms": null
+  },
+  "tools": {
+    "calls": 15,
+    "mix": {
+      "bash": 13,
+      "write_file": 2
+    },
+    "errors": 0,
+    "non_zero_exits": 1,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 1,
+    "by_type": {
+      "bash_timeout": 1
+    }
+  },
+  "timed_out": false
+}

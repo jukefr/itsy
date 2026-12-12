@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "trial_id": "build-pmars__i2Qwfkr",
+  "task": "build-pmars",
+  "dataset": "tb21-code-debug",
+  "reward": 0.0,
+  "passed": false,
+  "exception_type": null,
+  "partial": {
+    "passed": 3,
+    "failed": 1,
+    "errors": 0,
+    "total": 4,
+    "ratio": 0.75
+  },
+  "partial_score": 0.75,
+  "timing_s": {
+    "env_setup": 0.987,
+    "agent": 110.792,
+    "verifier": 6.686
+  },
+  "llm": {
+    "calls": 40,
+    "retry_calls": 0,
+    "prompt_tokens": 464042,
+    "cached_tokens": 445572,
+    "uncached_prompt_tokens": 18470,
+    "completion_tokens": 6377,
+    "peak_prompt_tokens": 19178,
+    "call1_prompt_tokens": 1961,
+    "kv_cache_hit_rate": 0.9602,
+    "kv_cache_steady_hit_rate": 0.9624,
+    "kv_cache_drops": 0,
+    "prefill_ms": 9323.0,
+    "decode_ms": 78601.0,
+    "tool_and_overhead_ms": 22868.0
+  },
+  "tools": {
+    "calls": 42,
+    "mix": {
+      "bash": 37,
+      "read_file": 3,
+      "read_and_patch": 2
+    },
+    "errors": 2,
+    "non_zero_exits": 3,
+    "command_thrash": 0
+  },
+  "warnings": {
+    "total": 0,
+    "by_type": {}
+  },
+  "timed_out": false
+}

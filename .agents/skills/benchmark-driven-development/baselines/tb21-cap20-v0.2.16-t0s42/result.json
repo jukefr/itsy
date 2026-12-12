@@ -1,0 +1,118 @@
+{
+    "schema_version": 1,
+    "id": "b4571de1-ce6c-4fd6-94c3-d90dc82a54b3",
+    "started_at": "2026-12-12T00:54:46.140598",
+    "updated_at": "2026-12-12T02:04:39.879892",
+    "finished_at": "2026-12-12T02:04:39.879892",
+    "n_total_trials": 20,
+    "stats": {
+        "n_completed_trials": 20,
+        "n_errored_trials": 0,
+        "n_running_trials": 0,
+        "n_pending_trials": 0,
+        "n_cancelled_trials": 0,
+        "n_retries": 0,
+        "evals": {
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-code-debug": {
+                "n_trials": 6,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.16666666666666666
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "pypi-server__v6rMxZF"
+                        ],
+                        "0.0": [
+                            "torch-pipeline-parallelism__5eG34ZL",
+                            "cancel-async-tasks__8mEZP2P",
+                            "prove-plus-comm__U65WavG",
+                            "build-pmars__i2Qwfkr",
+                            "headless-terminal__drqLXPY"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-systems-security": {
+                "n_trials": 6,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.6666666666666666
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "openssl-selfsigned-cert__2FMQVw4",
+                            "sqlite-with-gcov__TGF2sHm",
+                            "constraints-scheduling__JtwVbjy",
+                            "fix-code-vulnerability__DYqF3MN"
+                        ],
+                        "0.0": [
+                            "sanitize-git-repo__zswJuUR",
+                            "largest-eigenval__qAwwhXU"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-file-recovery": {
+                "n_trials": 4,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.25
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "log-summary-date-ranges__PA26ZZo"
+                        ],
+                        "0.0": [
+                            "extract-elf__fYd9CW5",
+                            "financial-document-processor__4yt8jX8",
+                            "multi-source-data-merger__FawZDqS"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            },
+            "itsy__mimo-v2.6:latest__NovitaAI/tb21-data-science": {
+                "n_trials": 4,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.5
+                    }
+                ],
+                "pass_at_k": {},
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "mteb-retrieve__bMMokMf",
+                            "pytorch-model-cli__F5a7mg9"
+                        ],
+                        "1.0": [
+                            "modernize-scientific-stack__jf8pV7C",
+                            "portfolio-optimization__FyKjcYG"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        },
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null
+    }
+}
